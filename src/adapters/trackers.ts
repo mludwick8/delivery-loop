@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import {
   credentialFetch,
   githubEndpointClass,
@@ -9,6 +8,8 @@ import { liveCredential, reacquireEnv } from "../engine/credentials.ts";
 import { figmaUrlsFromText } from "../engine/design-gate.ts";
 import type { IssueBlocker, LinearProgramSnapshot } from "../engine/linear-harness-policy.js";
 import type { JiraConfig } from "../schema/pack.ts";
+import { jiraComment, jiraIssueKey, jiraIssueToTicket, jiraList, jiraObject, jiraString } from "./jira-ticket.ts";
+import { criteriaRevision, isJsonValue } from "./ticket-revision.ts";
 import type {
   DeliveryState,
   FetchLike,
@@ -20,13 +21,6 @@ import type {
   TrackerAdapter,
   TrackerStateStore,
 } from "./types.js";
-
-function isJsonValue(value: unknown): value is JsonValue {
-  if (value === null || typeof value === "string" || typeof value === "boolean") return true;
-  if (typeof value === "number") return Number.isFinite(value);
-  if (Array.isArray(value)) return value.every(isJsonValue);
-  return Boolean(value) && typeof value === "object" && Object.values(value).every(isJsonValue);
-}
 
 function emptyDeliveryState(): DeliveryState {
   return { schemaVersion: 2, markers: [], stageReceipts: [] };
@@ -202,66 +196,6 @@ function commentStateStore(
       await addComment(identifier, `<!-- delivery-loop-state:v2:${encoded} -->`);
     },
   };
-}
-
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value) ?? "null";
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  const object = value as Record<string, unknown>;
-  return `{${Object.keys(object).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(object[key])}`).join(",")}}`;
-}
-
-function normalizeText(value: string): string {
-  return value.replace(/\r\n?/g, "\n").replace(/[ \t]+\n/g, "\n").trim();
-}
-
-function criteriaRevision(input: {
-  title: string;
-  description: string;
-  issueType: string | null;
-  issueTypeIdentity?: string | null;
-  fieldValues: Record<string, JsonValue>;
-  links: unknown[];
-  attachments: TicketAttachment[];
-}): string {
-  const links = input.links.map(canonicalJson).sort();
-  const attachments = input.attachments
-    .map(({ id, filename, mimeType }) => ({ id, filename, mimeType }))
-    .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
-  const content = {
-    title: normalizeText(input.title),
-    description: normalizeText(input.description),
-    issueType: input.issueType,
-    issueTypeIdentity: input.issueTypeIdentity ?? null,
-    fields: input.fieldValues,
-    links,
-    attachments,
-  };
-  return createHash("sha256").update(canonicalJson(content)).digest("hex");
-}
-
-function jsonField(fields: Record<string, unknown>, name: string): JsonValue {
-  if (!Object.prototype.hasOwnProperty.call(fields, name)) throw new Error(`Jira issue is missing configured field ${name}`);
-  const value = fields[name];
-  if (!isJsonValue(value)) throw new Error(`Jira configured field ${name} is not JSON`);
-  return value;
-}
-
-function jiraText(value: unknown): string {
-  if (typeof value === "string") return value;
-  if (!value || typeof value !== "object") return "";
-  if (Array.isArray(value)) return value.map(jiraText).join("");
-  const node = value as Record<string, unknown>;
-  if (typeof node.text === "string") return node.text;
-  if (node.type === "hardBreak") return "\n";
-  const content = Array.isArray(node.content) ? node.content.map(jiraText).join("") : "";
-  return ["paragraph", "heading", "listItem", "codeBlock", "blockquote"].includes(String(node.type))
-    ? `${content}\n`
-    : content;
-}
-
-function jiraFieldRecord(fields: Record<string, unknown>, id: string): Record<string, JsonValue> {
-  return { [id]: jsonField(fields, id) };
 }
 
 function jiraApiBase(config: JiraConfig): string {
@@ -889,26 +823,10 @@ export function jiraTracker(opts: JiraConfig & {
     return response.json();
   }
 
-  function object(value: unknown, label: string): Record<string, unknown> {
-    if (!value || typeof value !== "object" || Array.isArray(value)) {
-      throw new Error(`Jira issue is missing ${label}`);
-    }
-    return value as Record<string, unknown>;
-  }
-
-  function text(value: unknown, label: string): string {
-    if (typeof value !== "string" || !value.trim()) throw new Error(`Jira issue is missing ${label}`);
-    return value;
-  }
-
-  function list(value: unknown, label: string): unknown[] {
-    if (!Array.isArray(value)) throw new Error(`Jira issue is missing ${label}`);
-    return value;
-  }
-
-  function issueKey(issue: unknown): string {
-    return text(object(issue, "issue data").key, "issue key");
-  }
+  const object = jiraObject;
+  const text = jiraString;
+  const list = jiraList;
+  const issueKey = jiraIssueKey;
 
   async function fetchIssue(identifier: string): Promise<Record<string, unknown>> {
     const query = new URLSearchParams({ fields: fields.join(",") });
@@ -927,14 +845,7 @@ export function jiraTracker(opts: JiraConfig & {
         typeof page.total !== "number" || !Number.isInteger(page.total) || page.total < 0) {
         throw new Error("Jira comments pagination returned invalid page metadata");
       }
-      for (const row of rows) {
-        const comment = object(row, "comment");
-        if (!Object.prototype.hasOwnProperty.call(comment, "body")) throw new Error("Jira comment is missing body");
-        comments.push({
-          body: jiraText(comment.body),
-          createdAt: typeof comment.created === "string" ? comment.created : undefined,
-        });
-      }
+      for (const row of rows) comments.push(jiraComment(row));
       if (startAt + rows.length >= page.total) {
         comments.sort((a, b) => Date.parse(a.createdAt ?? "") - Date.parse(b.createdAt ?? ""));
         return comments;
@@ -945,95 +856,7 @@ export function jiraTracker(opts: JiraConfig & {
   }
 
   function toTicket(issue: Record<string, unknown>, comments: TicketComment[]): Ticket {
-    const key = issueKey(issue);
-    const id = text(issue.id, "issue ID");
-    const issueFields = object(issue.fields, "issue fields");
-    if (!Object.prototype.hasOwnProperty.call(issueFields, "description")) {
-      throw new Error("Jira issue is missing description field");
-    }
-    const title = text(issueFields.summary, "summary");
-    const body = jiraText(issueFields.description);
-    const issueTypeField = object(issueFields.issuetype, "issue type");
-    const issueType = text(issueTypeField.name, "issue type name");
-    const issueTypeId = text(issueTypeField.id, "issue type ID");
-    const stateName = text(object(issueFields.status, "status").name, "status name");
-    if (!Object.prototype.hasOwnProperty.call(issueFields, "assignee")) {
-      throw new Error("Jira issue is missing assignee field");
-    }
-    const assignee = issueFields.assignee === null ? null : object(issueFields.assignee, "assignee");
-    const assigneeValue = assignee && [assignee.accountId, assignee.key, assignee.name, assignee.id]
-      .find((value) => typeof value === "string" || typeof value === "number");
-    if (assignee && assigneeValue === undefined) throw new Error("Jira assignee is missing an identifier");
-    const labels = list(issueFields.labels, "labels").map((label) => text(label, "label"));
-    const approval = jiraFieldRecord(issueFields, opts.approvalFieldId);
-    const attachments: TicketAttachment[] = list(issueFields.attachment, "attachments").map((value) => {
-      const attachment = object(value, "attachment metadata");
-      const rawId = attachment.id;
-      if (typeof rawId !== "string" && typeof rawId !== "number") throw new Error("Jira attachment is missing ID");
-      return {
-        id: String(rawId),
-        filename: text(attachment.filename, "attachment filename"),
-        mimeType: text(attachment.mimeType, "attachment MIME type"),
-        sourceUrl: text(attachment.content, "attachment source URL"),
-      };
-    });
-    const links: JsonValue[] = [];
-    const blockedBy: Ticket["blockedBy"] = [];
-    const seenBlockers = new Set<string>();
-    for (const value of list(issueFields.issuelinks, "issue links")) {
-      const link = object(value, "issue link");
-      const rawId = link.id;
-      if (typeof rawId !== "string" && typeof rawId !== "number") throw new Error("Jira issue link is missing ID");
-      const type = object(link.type, "issue link type");
-      const typeName = text(type.name, "issue link type name");
-      const inward = text(type.inward, "inward link name");
-      const outward = text(type.outward, "outward link name");
-      const inwardIssue = link.inwardIssue === undefined ? null : object(link.inwardIssue, "inward linked issue");
-      const outwardIssue = link.outwardIssue === undefined ? null : object(link.outwardIssue, "outward linked issue");
-      if (Boolean(inwardIssue) === Boolean(outwardIssue)) throw new Error("Jira issue link has ambiguous direction");
-      const direction = inwardIssue ? "inward" : "outward";
-      const linkedIssue = inwardIssue ?? outwardIssue!;
-      const linkedKey = text(linkedIssue.key, "linked issue key");
-      const relation = direction === "inward" ? inward : outward;
-      links.push({
-        id: String(rawId),
-        type: typeName,
-        direction,
-        relation,
-        issueKey: linkedKey,
-      });
-      if (["is blocked by", "blocked by"].includes(relation.trim().toLowerCase())) {
-        const linkedFields = object(linkedIssue.fields, "blocking issue fields");
-        const blockerStatus = text(object(linkedFields.status, "blocking issue status").name, "blocking issue status name");
-        if (!seenBlockers.has(linkedKey)) {
-          seenBlockers.add(linkedKey);
-          blockedBy.push({ identifier: linkedKey, stateName: blockerStatus });
-        }
-      }
-    }
-    return {
-      id,
-      identifier: key,
-      title,
-      body,
-      stateName,
-      labels,
-      issueType,
-      assigneeId: assigneeValue === undefined ? null : String(assigneeValue),
-      fieldValues: approval,
-      attachments,
-      criteriaRevision: criteriaRevision({
-        title,
-        description: body,
-        issueType,
-        issueTypeIdentity: issueTypeId,
-        fieldValues: approval,
-        links,
-        attachments,
-      }),
-      blockedBy,
-      comments,
-    };
+    return jiraIssueToTicket(issue, comments, { approvalFieldId: opts.approvalFieldId });
   }
 
   async function get(identifier: string): Promise<Ticket> {

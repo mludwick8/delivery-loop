@@ -9,7 +9,9 @@
   "exports": {
     ".": "./src/cli/main.ts",
     "./engine/policy": "./src/engine/linear-harness-policy.ts",
-    "./schema/pack": "./src/schema/pack.ts"
+    "./schema/pack": "./src/schema/pack.ts",
+    "./adapters/jira-ticket": "./src/adapters/jira-ticket.ts",
+    "./adapters/workers": "./src/adapters/workers.ts"
   },
   "scripts": {
     "test": "tsx --test src/engine/*.test.ts src/cli/*.test.ts src/adapters/*.test.ts src/schema/*.test.ts src/connectors/*.test.ts"

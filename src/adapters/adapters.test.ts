@@ -1206,6 +1206,20 @@ describe("adapters", () => {
     });
   });
 
+  it("reads omitted attachment and link lists as empty only when the client opts in", async () => {
+    await withJiraAuth(async () => {
+      const issue = jiraIssue("APP-1") as { fields: Record<string, unknown> };
+      delete issue.fields.attachment;
+      delete issue.fields.issuelinks;
+      const fetch = async (url: unknown) =>
+        new URL(String(url)).pathname.endsWith("/comment") ? jsonResponse(jiraCommentPage()) : jsonResponse(issue);
+      await assert.rejects(() => jiraTracker({ ...JIRA_CONFIG, fetch }).get("APP-1"), /missing/);
+      const ticket = await jiraTracker({ ...JIRA_CONFIG, fetch, omittedEmptyLists: true }).get("APP-1");
+      assert.deepEqual(ticket.attachments, []);
+      assert.deepEqual(ticket.blockedBy, []);
+    });
+  });
+
   it("adds a Linear label and keeps labels already on the issue", async () => {
     const calls: { query: string; variables: Record<string, unknown> }[] = [];
     const linear = linearTracker({

@@ -790,6 +790,7 @@ const JIRA_STATE_PROPERTY = "delivery-loop.state.v2";
 export function jiraTracker(opts: JiraConfig & {
   fetch?: FetchLike;
   credentialNote?: CredentialNoteFn;
+  omittedEmptyLists?: boolean;
 }): TrackerAdapter {
   const baseUrl = jiraApiBase(opts);
   const authHeader = process.env[opts.authHeaderEnv];
@@ -856,7 +857,10 @@ export function jiraTracker(opts: JiraConfig & {
   }
 
   function toTicket(issue: Record<string, unknown>, comments: TicketComment[]): Ticket {
-    return jiraIssueToTicket(issue, comments, { approvalFieldId: opts.approvalFieldId });
+    return jiraIssueToTicket(issue, comments, {
+      approvalFieldId: opts.approvalFieldId,
+      omittedEmptyLists: opts.omittedEmptyLists,
+    });
   }
 
   async function get(identifier: string): Promise<Ticket> {

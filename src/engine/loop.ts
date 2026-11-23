@@ -1577,7 +1577,7 @@ async function runWithTransient<T extends { status: number | null; output: strin
 
 
 type StageProblem = {
-  outcome: "blocked" | "parked" | "failed" | "broken" | "waiting" | "needs-step";
+  outcome: "blocked" | "parked" | "failed" | "broken" | "waiting" | "needs-step" | "prerequisite";
   stage: PromotionStage;
   reason: string;
   evidence: string[];
@@ -1836,6 +1836,7 @@ function stageRunFrom(problems: StageProblem[]): StageRun {
   const rank: Record<StageProblem["outcome"], number> = {
     broken: 0,
     failed: 1,
+    prerequisite: 1.5,
     blocked: 2,
     waiting: 3,
     "needs-step": 4,
@@ -2034,6 +2035,23 @@ async function runOneStage(
   const commandTimeout = continuing ? stage.continue?.timeoutMs : stage.promote?.timeoutMs;
   if (!command) return { outcome: "failed", stage, reason: `stage ${stage.id} has no continueCommand`, evidence: [] };
   const releaseSet = options.releaseSet ?? releaseSetFrom(landedHere);
+  if (stage.preflightCommand) {
+    const checked = await runStageCommand(deps, stage.preflightCommand, repos[0]!.spec!, {
+      phase: "preflight",
+      ticketId: ticket.identifier,
+      stageId: stage.id,
+      target: stage.target,
+      criteriaRevision: ticket.criteriaRevision,
+      landedShas: landedHere,
+      releaseSet,
+    }, stage.preflight?.timeoutMs);
+    if (checked.timedOut || checked.failed) {
+      const reason = checked.timedOut
+        ? `preflight timed out after ${stage.preflight!.timeoutMs}ms`
+        : `preflight failed: ${checked.failed}`;
+      return { outcome: "prerequisite", stage, reason, evidence: [] };
+    }
+  }
   if (authorization === "ship") {
     const planRepo = repos[0]!;
     const planSha = scoped.find((item) => item.repo === planRepo.name)!.sha;
@@ -2973,13 +2991,14 @@ async function settleTrunk(
   if (order) {
   let stages = await runPromotionStages(deps, ticket, "deliver", candidates, order.criteria);
   // Read a failed delivery stage again before editing its owner. A timeout already spent its budget.
-  if (stages.outcome !== "complete" && stages.problems.every((problem) => problem.timedOut !== true)) {
+  if (stages.outcome !== "complete" && stages.problems.every((problem) => problem.timedOut !== true && problem.outcome !== "prerequisite")) {
     stages = await runPromotionStages(deps, ticket, "deliver", candidates, order.criteria);
   }
   if (stages.outcome !== "complete") {
     await writeMarker(deps, ticket, "land-resume", JSON.stringify({ kind: "wait", hold, rows: candidates, declared, receipt: carried } satisfies LandResume));
     let resumed = false;
     for (const problem of stages.problems) {
+      if (problem.outcome === "prerequisite") continue;
       const signature = shipNoSignature(problem.reason) || problem.reason;
       const verdict = await applyOwnerHeal(deps, ticket, `heal:promote:${problem.stage.id}:${signature}`, stageProblemText(problem));
       if (verdict === "edit") resumed = true;
@@ -2993,6 +3012,9 @@ async function settleTrunk(
         outcome: "land-blocked",
         detail: "The procedure owner was edited. The next page resumes this branch.",
       };
+    }
+    if (stages.outcome === "prerequisite") {
+      return { identifier: ticket.identifier, outcome: "blocked", detail: `stage ${stages.stage.id} needs its prerequisite: ${stages.reason}`, reasonCode: "prerequisite" };
     }
     if (stages.outcome === "failed") {
       return { identifier: ticket.identifier, outcome: "quality-failed", detail: `stage ${stages.stage.id}: ${stages.reason}` };

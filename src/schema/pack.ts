@@ -180,6 +180,14 @@ export type PromotionStage = {
   id: string;
   target: string;
   authorization: "deliver" | "ship";
+  /**
+   * Optional command that checks what this stage needs from its environment, such as a login.
+   * It runs with `phase: "preflight"` before promotion. A failure blocks the stage as a missing
+   * prerequisite and does not spend a heal attempt.
+   */
+  preflightCommand?: string;
+  /** Timeout for `preflightCommand`. Absent means that command has no timeout. */
+  preflight?: StageCommandTimeout;
   promoteCommand: string;
   repos: string[];
   refs?: Record<string, string[]>;
@@ -582,6 +590,14 @@ function loadPromotionStages(value: unknown, path: string): PromotionStage[] {
       Object.values(stage.refs).some((refs) => !Array.isArray(refs) || refs.some((ref) => typeof ref !== "string" || !ref.trim())))) {
       throw new Error(`${path} promotionStages[${index}].refs must map repos to ref lists`);
     }
+    if (stage.preflightCommand !== undefined &&
+      (typeof stage.preflightCommand !== "string" || !stage.preflightCommand.trim())) {
+      throw new Error(`${path} promotionStages[${index}].preflightCommand must be non-empty`);
+    }
+    if (stage.preflightCommand === undefined && stage.preflight !== undefined) {
+      throw new Error(`${path} promotionStages[${index}].preflight needs preflightCommand`);
+    }
+    const preflight = loadCommandTimeout(stage.preflight, path, index, "preflight");
     if (stage.fixtureCommand !== undefined &&
       (typeof stage.fixtureCommand !== "string" || !stage.fixtureCommand.trim())) {
       throw new Error(`${path} promotionStages[${index}].fixtureCommand must be non-empty`);
@@ -603,6 +619,8 @@ function loadPromotionStages(value: unknown, path: string): PromotionStage[] {
       repos: stage.repos.map((repo) => repo.trim()),
       ...(promote ? { promote } : { promote: undefined }),
       ...(verify ? { verify } : { verify: undefined }),
+      ...(stage.preflightCommand !== undefined ? { preflightCommand: stage.preflightCommand.trim() } : {}),
+      ...(preflight ? { preflight } : { preflight: undefined }),
       ...(stage.fixtureCommand !== undefined ? { fixtureCommand: stage.fixtureCommand.trim() } : {}),
       ...(fixture ? { fixture } : { fixture: undefined }),
       ...(continued ? { continue: continued } : { continue: undefined }),
@@ -680,7 +698,7 @@ function loadCommandTimeout(
   value: unknown,
   path: string,
   index: number,
-  name: "promote" | "verify" | "continue" | "fixture",
+  name: "promote" | "verify" | "continue" | "fixture" | "preflight",
 ): { timeoutMs: number } | undefined {
   if (value === undefined) return undefined;
   const where = `${path} promotionStages[${index}].${name}`;

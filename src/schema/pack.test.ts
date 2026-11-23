@@ -400,6 +400,26 @@ journeyCommand: node scripts/journey-proof.mjs
     assert.equal(loaded.promotionStages[0]?.promote, undefined);
   });
 
+  it("accepts a preflight command with its own timeout and rejects a timeout without one", () => {
+    const stage = `promotionStages:
+  - id: dev
+    target: dev
+    authorization: deliver
+    preflightCommand: ./scripts/preflight.sh
+    preflight:
+      timeoutMs: 2000
+    promoteCommand: ./scripts/promote.sh
+    repos:
+      - api
+    verifyCommand: ./scripts/verify.sh`;
+    const loaded = loadPack(write(base.replace("promotionStages: []", stage)));
+    assert.equal(loaded.promotionStages[0]?.preflightCommand, "./scripts/preflight.sh");
+    assert.deepEqual(loaded.promotionStages[0]?.preflight, { timeoutMs: 2000 });
+    assert.throws(() => loadPack(write(base.replace("promotionStages: []", stage.replace("    preflightCommand: ./scripts/preflight.sh\n", "")))), /preflight needs preflightCommand/);
+    assert.throws(() => loadPack(write(base.replace("promotionStages: []", stage.replace("./scripts/preflight.sh", "''")))), /preflightCommand must be non-empty/);
+    assert.throws(() => loadPack(write(base.replace("promotionStages: []", stage.replace("timeoutMs: 2000", "timeoutMs: 0")))), /preflight\.timeoutMs/);
+  });
+
   it("accepts a fixture command with its own timeout and rejects a timeout without one", () => {
     const stage = `promotionStages:
   - id: dev

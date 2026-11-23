@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 
@@ -1610,6 +1610,40 @@ describe("loop", () => {
     const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
     assert.equal(JSON.parse(lease?.body ?? "{}").released, true);
     assert.equal(env.comments.some((body) => body.includes("DELIVERY_LEASE")), false);
+  });
+
+  it("releases a lease whose local owner process is gone and keeps one that is alive", async () => {
+    const run = async (alive: boolean, host: string) => {
+      const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+      env.deps.processAlive = () => alive;
+      const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+      await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
+        ...env.deliveryState(),
+        markers: [{
+          kind: "delivery-lease",
+          body: JSON.stringify({ schemaVersion: 2, expiresAt: future, ghaRunId: null, cursorAgentId: null, cursorRunId: "run-9", cursorPhase: "build", owner: { host, pid: 4242 } }),
+          createdAt: new Date(0).toISOString(),
+        }],
+      });
+      return (await runTicket(env.deps, ticket())).outcome;
+    };
+    const here = hostname();
+    assert.equal(await run(false, here), "verdict");
+    assert.equal(await run(true, here), "skipped-lease");
+    assert.equal(await run(false, "another-host"), "skipped-lease");
+  });
+
+  it("stamps the local owner on a lease while the run holds it", async () => {
+    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const start = env.deps.worker.start.bind(env.deps.worker);
+    let held: { owner?: { host: string; pid: number } } = {};
+    env.deps.worker.start = async (input) => {
+      const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
+      held = JSON.parse(lease?.body ?? "{}");
+      return start(input);
+    };
+    await runTicket(env.deps, ticket());
+    assert.deepEqual(held.owner, { host: hostname(), pid: process.pid });
   });
 
   it("keeps a v2 lease whose Actions run is still live", async () => {

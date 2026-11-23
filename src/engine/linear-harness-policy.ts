@@ -506,6 +506,8 @@ export type DeliveryLeaseStamp = {
   cursorAgentId: string | null;
   cursorRunId: string | null;
   cursorPhase: CursorLeasePhase | null;
+  /** The local process that holds the lease. A dead process on this host no longer holds it. */
+  owner: { host: string; pid: number } | null;
 };
 
 const CURSOR_LEASE_PHASES: Record<CursorLeasePhase, true> = { ground: true, build: true, cifix: true };
@@ -514,6 +516,13 @@ function parseCursorLeasePhase(raw: unknown): CursorLeasePhase | null {
   if (typeof raw !== "string") return null;
   const phase = raw.trim().toLowerCase();
   return Object.hasOwn(CURSOR_LEASE_PHASES, phase) ? phase as CursorLeasePhase : null;
+}
+
+function parseLeaseOwner(raw: unknown): DeliveryLeaseStamp["owner"] {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const { host, pid } = raw as { host?: unknown; pid?: unknown };
+  if (typeof host !== "string" || !host.trim() || typeof pid !== "number" || !Number.isInteger(pid) || pid < 1) return null;
+  return { host, pid };
 }
 
 export function parseDeliveryLeaseStamp(body: string): DeliveryLeaseStamp | null {
@@ -531,7 +540,7 @@ export function parseDeliveryLeaseStamp(body: string): DeliveryLeaseStamp | null
       ? parsed.cursorAgentId
       : null;
     const cursorRun = "cursorRunId" in parsed && typeof parsed.cursorRunId === "string" ? parsed.cursorRunId : null;
-    return { expiresAt, ghaRunId: gha, cursorAgentId: cursorAgent, cursorRunId: cursorRun, cursorPhase: "cursorPhase" in parsed ? parseCursorLeasePhase(parsed.cursorPhase) : null };
+    return { expiresAt, ghaRunId: gha, cursorAgentId: cursorAgent, cursorRunId: cursorRun, cursorPhase: "cursorPhase" in parsed ? parseCursorLeasePhase(parsed.cursorPhase) : null, owner: parseLeaseOwner("owner" in parsed ? parsed.owner : null) };
   } catch {
     return null;
   }
@@ -544,6 +553,7 @@ export function emptyDeliveryLeaseStamp(): DeliveryLeaseStamp {
     cursorAgentId: null,
     cursorRunId: null,
     cursorPhase: null,
+    owner: null,
   };
 }
 

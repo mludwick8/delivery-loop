@@ -42,6 +42,10 @@ A criterion may name `Stages`, `Repos`, or both in the acceptance table. An empt
 
 The worker's acceptance matrix is grounded once as ordered criteria with stable IDs, text, and source. Build and stage verification reuse those IDs and text; clients own the product meaning of each criterion. Do not replace criterion-level proof with a health check or a general claim that the deployment succeeded.
 
+### Delivery lease
+
+A run stamps its delivery lease with the host and process id that hold it. A later run on the same host signals that process. A lease whose process is gone is released at once and does not wait for its two-hour expiry. A lease from another host, or one written without an owner, still holds until it expires or its Actions run ends.
+
 ## State and criteria changes
 
 ### Owner repairs

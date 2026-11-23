@@ -1,6 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -101,6 +101,8 @@ export type LoopDeps = {
   program?: CompileProgramResult | null;
   /** Override for tests. Default asks `gh` whether the stamped run is still live. */
   githubRunActive?: (runId: string | null) => boolean | null;
+  /** Override for tests. Default signals the pid on this host. A dead owner releases its lease. */
+  processAlive?: (pid: number) => boolean;
   /** Override for tests. Default is `git ls-remote` for refs/heads/<branch>. */
   lookupHead?: (repoUrl: string, branch: string) => string | null;
   /** Override for tests. Default waits 30s between quality checks. */
@@ -387,7 +389,17 @@ function leaseMarkerBody(nowMs: number, phase: string, runId: string): string {
     cursorAgentId: /^bc-[a-z0-9-]+$/i.test(runId) ? runId : null,
     cursorRunId: runId,
     cursorPhase: phase,
+    owner: /^\d+$/.test(gha) ? null : { host: hostname(), pid: process.pid },
   });
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as { code?: string }).code === "EPERM";
+  }
 }
 
 const RELEASE_LEASE = JSON.stringify({ schemaVersion: 2, released: true });
@@ -400,6 +412,9 @@ function previousOwnerActive(
   if (stamp.ghaRunId) {
     const ask = deps.githubRunActive ?? ((id) => isGithubActionsRunActive(id));
     return ask(stamp.ghaRunId);
+  }
+  if (stamp.owner && stamp.owner.host === hostname()) {
+    return (deps.processAlive ?? processAlive)(stamp.owner.pid);
   }
   if (stamp.cursorRunId === "pending") return false;
   return null;

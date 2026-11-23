@@ -79,6 +79,18 @@ export function lookupRemoteHead(repoUrl: string, branch: string): string | null
   return /^[0-9a-f]{7,40}$/i.test(sha) ? sha : null;
 }
 
+/**
+ * The remote trunk tip for a checkout, fetched without moving any local branch.
+ * Null means the fetch failed and the caller must decide what a stale local trunk means.
+ */
+export function fetchTrunkTip(dir: string, trunk: string): string | null {
+  const fetched = spawnSync("git", ["-C", dir, "fetch", "--quiet", "origin", trunk], { encoding: "utf8" });
+  if (fetched.status !== 0) return null;
+  const head = spawnSync("git", ["-C", dir, "rev-parse", "--verify", "FETCH_HEAD^{commit}"], { encoding: "utf8" });
+  const sha = head.status === 0 ? head.stdout.trim() : "";
+  return /^[0-9a-f]{40}$/i.test(sha) ? sha : null;
+}
+
 function sameRepo(a: string, b: string): boolean {
   const normalize = (value: string) => {
     const match = value.match(/github\.com[:/]([^/]+)\/([^/.]+)/i);

@@ -3007,6 +3007,35 @@ describe("loop", () => {
     assert.equal(env.state(), "Dev Complete");
   });
 
+  it("recognizes shipped work that only the remote trunk has", async () => {
+    const root = mkdtempSync(join(tmpdir(), "dl-stale-trunk-"));
+    const git = (dir: string, ...args: string[]) => {
+      const run = spawnSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { encoding: "utf8" });
+      assert.equal(run.status, 0, run.stderr);
+    };
+    const remote = join(root, "remote.git");
+    const seed = join(root, "seed");
+    git(root, "init", "--bare", "-b", "main", remote);
+    git(root, "clone", remote, seed);
+    git(seed, "commit", "--allow-empty", "-m", "base");
+    git(seed, "push", "origin", "HEAD:main");
+    git(root, "clone", remote, join(root, "api"));
+    git(seed, "commit", "--allow-empty", "-m", "API-1 shipped");
+    git(seed, "push", "origin", "HEAD:main");
+    const env = harness([
+      "**Verdict:** ALREADY SHIPPED",
+      "**Repos:** `api`",
+      "**Outside grant:** none",
+      "**Journey evidence:** not-applicable",
+      "**Prior request:** none",
+    ].join("\n"));
+    env.deps.cwd = root;
+    env.deps.lookupHead = () => "shipped";
+    const result = await runTicket(env.deps, ticket());
+    rmSync(root, { recursive: true, force: true });
+    assert.equal(result.outcome, "landed");
+    assert.equal(result.detail, "already on trunk");
+  });
 
   it("records route proof on an exact-SHA-verified delivery ref", async () => {
     const env = harness(BUILDABLE);

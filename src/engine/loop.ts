@@ -42,7 +42,7 @@ import {
   type CompileProgramResult,
   type DeliveryLeaseStamp,
 } from "./linear-harness-policy.js";
-import { confirmLandBranches, lookupRemoteHead, renderBranch } from "./land-branches.js";
+import { confirmLandBranches, fetchTrunkTip, lookupRemoteHead, renderBranch } from "./land-branches.js";
 import {
   citedCommitShas,
   invariantExists,
@@ -716,8 +716,9 @@ function landingTargets(
   return targets.length ? targets : null;
 }
 
-function trunkCommitSha(dir: string, trunk: string, identifier: string, text: string): string | null {
+function trunkCommitSha(dir: string, localTrunk: string, identifier: string, text: string): string | null {
   if (!existsSync(join(dir, ".git"))) return null;
+  const trunk = fetchTrunkTip(dir, localTrunk) ?? localTrunk;
   const named = spawnSync(
     "git",
     ["-C", dir, "log", trunk, "--grep", identifier, "-1", "--format=%H"],

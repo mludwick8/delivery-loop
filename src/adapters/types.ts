@@ -94,6 +94,8 @@ export type WorkerResult = {
   head?: string;
   /** Every repo the agent pushed. Land matches these to the work order. */
   branches?: { repoUrl: string; branch: string }[];
+  /** The model the run actually used, when the worker reports it. */
+  model?: string;
   text: string;
 };
 

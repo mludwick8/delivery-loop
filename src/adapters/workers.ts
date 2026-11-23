@@ -205,6 +205,28 @@ function pendingWorkerRecord(input: {
   });
 }
 
+/**
+ * A finished run that used another model than the one requested is failed.
+ * A worker that reports no model passes unless the client requires the echo.
+ */
+export function modelAccountability(
+  result: WorkerResult,
+  requested: string | undefined,
+  requireEcho = false,
+): WorkerResult {
+  const want = requested?.trim() ?? "";
+  if (!want || result.status !== "finished") return result;
+  if (result.model === undefined) {
+    return requireEcho
+      ? { status: "failed", text: `worker did not report its model; requested ${want}` }
+      : result;
+  }
+  if (result.model !== want) {
+    return { status: "failed", text: `worker used model ${result.model}; requested ${want}` };
+  }
+  return result;
+}
+
 /** A terminal result, or null while the status is still pending or running. */
 function classifyHttpResult(parsed: unknown): WorkerResult | null {
   const result = workerResultFromStatusBody(parsed);
@@ -229,6 +251,7 @@ export function workerResultFromStatusBody(body: unknown): WorkerResult | null {
     branch: typeof record.branch === "string" ? record.branch : undefined,
     head: typeof record.head === "string" ? record.head : undefined,
     branches: parseBranches(record.branches),
+    ...(typeof record.model === "string" && record.model.trim() ? { model: record.model.trim() } : {}),
     text: typeof record.text === "string" ? record.text : "",
   };
 }
@@ -238,6 +261,8 @@ export function httpWorker(opts: {
   statusUrl?: string;
   /** `workerModel`. Absent omits `model` from the start body. */
   model?: string;
+  /** Fail a finished run whose status does not report the model it used. */
+  requireModelEcho?: boolean;
   pollMs?: number;
   maxWaitMs?: number;
   /** Legacy Authorization when the header maps omit it. */
@@ -403,7 +428,7 @@ export function httpWorker(opts: {
             return { status: "failed", text: "http worker status is not a result" };
           }
           const stored = classifyHttpResult(parsed);
-          if (stored) return stored;
+          if (stored) return modelAccountability(stored, modelId, opts.requireModelEcho);
           if (nowMs() - started >= maxWaitMs) {
             return { status: "failed", text: "http worker join exceeded maxWaitMs" };
           }
@@ -436,7 +461,9 @@ export function httpWorker(opts: {
         const result = workerResultFromStatusBody(parsed);
         if (!result) return { status: "failed", text: "http worker status is not a result" };
         if (!HTTP_PENDING.has(result.status)) {
-          if (result.status === "finished" || result.status === "failed") return result;
+          if (result.status === "finished" || result.status === "failed") {
+            return modelAccountability(result, modelId, opts.requireModelEcho);
+          }
           return { status: "failed", text: `http worker status ${result.status}` };
         }
         if (nowMs() - started >= maxWaitMs) {

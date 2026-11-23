@@ -12,6 +12,7 @@ import {
   CURSOR_LAUNCH_RETRY_MS,
   cursorWorker,
   httpWorker,
+  modelAccountability,
   type CursorSdk,
 } from "./workers.ts";
 import { createCredentialRecorder } from "../engine/credential-log.ts";
@@ -352,6 +353,39 @@ describe("adapters", () => {
     assert.equal(text.includes("Bearer"), false);
     assert.equal(text.includes("host.example"), false);
     assert.equal(text.includes("run="), false);
+  });
+
+  it("accounts for the model a finished run used", () => {
+    const done = { status: "finished" as const, text: "ok" };
+    assert.equal(modelAccountability(done, undefined, true), done);
+    assert.equal(modelAccountability(done, "m1"), done);
+    assert.equal(modelAccountability({ ...done, model: "m1" }, "m1", true).status, "finished");
+    assert.match(modelAccountability({ ...done, model: "m2" }, "m1").text, /used model m2; requested m1/);
+    assert.match(modelAccountability(done, "m1", true).text, /did not report its model/);
+    const failed = { status: "failed" as const, text: "no" };
+    assert.equal(modelAccountability(failed, "m1", true), failed);
+  });
+
+  it("fails an http run that used another model than requested", async () => {
+    const run = async (model: string | undefined, requireModelEcho = false) => {
+      const worker = httpWorker({
+        startUrl: "https://host.example/start",
+        statusUrl: "https://host.example/status/{id}",
+        model: "m1",
+        requireModelEcho,
+        newId: () => "req-m",
+        fetch: async (_url, init) => {
+          if (init?.method === "POST") return jsonResponse({}, 200);
+          return jsonResponse({ status: "finished", text: "ok", ...(model ? { model } : {}) });
+        },
+      });
+      const started = await worker.start({ prompt: "go", repoUrl: "https://github.com/acme/api", baseRef: "main" });
+      return worker.join(started.runId);
+    };
+    assert.equal((await run("m1", true)).status, "finished");
+    assert.match((await run("fallback")).text, /used model fallback; requested m1/);
+    assert.equal((await run(undefined)).status, "finished");
+    assert.match((await run(undefined, true)).text, /did not report its model/);
   });
 
   it("fails the join when maxWaitMs passes", async () => {

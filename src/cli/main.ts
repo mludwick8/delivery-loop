@@ -487,6 +487,7 @@ function workerFor(pack: ProjectPack, tokens?: WorkerHttpToken, forge?: ForgeAda
       startUrl: pack.workerHttp?.startUrl ?? "",
       statusUrl: pack.workerHttp?.statusUrl ?? "",
       model: pack.workerModel,
+      requireModelEcho: pack.workerHttp?.requireModelEcho,
       pollMs: pack.workerHttp?.pollMs,
       maxWaitMs: pack.workerHttp?.maxWaitMs,
       startHeaders: pack.workerHttp?.startHeaders,

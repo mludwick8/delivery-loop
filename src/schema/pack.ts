@@ -115,6 +115,8 @@ export type WorkerHttp = {
    * Absent when `statusStore` is set. Reads then use the store.
    */
   statusUrl?: string;
+  /** Fail a finished run whose status does not report the model it used. */
+  requireModelEcho?: boolean;
   pollMs?: number;
   maxWaitMs?: number;
   startHeaders?: WorkerHttpHeaders;
@@ -766,9 +768,13 @@ function loadWorkerHttp(
   if (maxWaitMs > WORKER_HTTP_JOB_BUDGET_MS) {
     throw new Error(`${path} workerHttp.maxWaitMs stays inside the job budget`);
   }
+  if (value.requireModelEcho !== undefined && typeof value.requireModelEcho !== "boolean") {
+    throw new Error(`${path} workerHttp.requireModelEcho is a boolean`);
+  }
   return {
     ...(startUrl ? { startUrl } : {}),
     ...(statusUrl ? { statusUrl } : {}),
+    ...(value.requireModelEcho ? { requireModelEcho: true } : {}),
     pollMs,
     maxWaitMs,
     startHeaders: loadHeaderMap(value.startHeaders, path, "startHeaders"),

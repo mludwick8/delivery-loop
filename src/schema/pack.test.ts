@@ -141,6 +141,15 @@ workerKeys:
     assert.throws(() => loadPack(write(`${base}transient:\n  maxWaitMs: -1\n`)), /transient.maxWaitMs/);
   });
 
+  it("reads requireModelEcho as a boolean", () => {
+    const httpBase = base.replace("worker: cursor", "worker: http");
+    const http = (extra: string) =>
+      write(`${httpBase}\nworkerHttp:\n  startUrl: https://host.example/start\n  statusUrl: https://host.example/status/{id}\n${extra}`);
+    assert.equal(loadPack(http("  requireModelEcho: true\n")).workerHttp?.requireModelEcho, true);
+    assert.equal(loadPack(http("")).workerHttp?.requireModelEcho, undefined);
+    assert.throws(() => loadPack(http("  requireModelEcho: yes-please\n")), /requireModelEcho is a boolean/);
+  });
+
   it("defaults the http worker wait inside the job budget", () => {
     const httpBase = base.replace("worker: cursor", "worker: http");
     const pack = loadPack(

@@ -2332,6 +2332,99 @@ describe("loop", () => {
     assert.equal(env.state(), pack.status.complete);
   });
 
+  it("prepares a stage fixture before verification and cleans it up after", async () => {
+    const env = harness(BUILDABLE);
+    const stage: PromotionStage = {
+      id: "deliver-stage",
+      target: "opaque-target",
+      authorization: "deliver",
+      promoteCommand: "promote",
+      repos: ["api"],
+      verifyCommand: "verify",
+      fixtureCommand: "fixture",
+    };
+    env.deps.pack = { ...pack, promotionStages: [stage] };
+    const events: string[] = [];
+    env.deps.runPackCommand = (command, _cwd, stdin) => {
+      const input = JSON.parse(stdin) as { phase?: string; fixture?: unknown; stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
+      if (command === "fixture") {
+        events.push(`fixture:${input.phase}:${JSON.stringify(input.fixture ?? null)}`);
+        return { status: 0, stdout: input.phase === "prepare" ? '{"rows":2}' : "" };
+      }
+      if (command === "verify") {
+        events.push(`verify:${JSON.stringify(input.fixture ?? null)}`);
+        return { status: 0, stdout: receiptFor({ stageId: input.stageId, target: input.target, criteriaRevision: input.criteriaRevision ?? "", deployed: input.landedShas ?? [] }) };
+      }
+      return { status: 0, stdout: "" };
+    };
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "landed");
+    assert.deepEqual(events, ['fixture:prepare:null', 'verify:{"rows":2}', 'fixture:cleanup:{"rows":2}']);
+  });
+
+  it("cleans up a stage fixture when verification fails and skips verification when prepare fails", async () => {
+    const stage: PromotionStage = {
+      id: "deliver-stage",
+      target: "opaque-target",
+      authorization: "deliver",
+      promoteCommand: "promote",
+      repos: ["api"],
+      verifyCommand: "verify",
+      fixtureCommand: "fixture",
+    };
+    const failed = harness(BUILDABLE);
+    failed.deps.ownerHeal = async () => "**Heal:** wait";
+    failed.deps.pack = { ...pack, promotionStages: [stage] };
+    const failedEvents: string[] = [];
+    failed.deps.runPackCommand = (command, _cwd, stdin) => {
+      const input = JSON.parse(stdin) as { phase?: string };
+      failedEvents.push(command === "fixture" ? `fixture:${input.phase}` : command);
+      return { status: command === "verify" ? 1 : 0, stdout: "" };
+    };
+    assert.notEqual((await runTicket(failed.deps, ticket())).outcome, "landed");
+    assert.ok(failedEvents.includes("verify"));
+    assert.deepEqual(failedEvents.filter((event) => event.startsWith("fixture")).slice(0, 2), ["fixture:prepare", "fixture:cleanup"]);
+
+    const unprepared = harness(BUILDABLE);
+    unprepared.deps.ownerHeal = async () => "**Heal:** wait";
+    unprepared.deps.pack = { ...pack, promotionStages: [stage] };
+    const unpreparedEvents: string[] = [];
+    unprepared.deps.runPackCommand = (command) => {
+      unpreparedEvents.push(command);
+      return { status: command === "fixture" ? 1 : 0, stdout: "" };
+    };
+    assert.notEqual((await runTicket(unprepared.deps, ticket())).outcome, "landed");
+    assert.ok(!unpreparedEvents.includes("verify"));
+  });
+
+  it("fails a stage whose fixture cleanup fails even when verification passed", async () => {
+    const env = harness(BUILDABLE);
+    env.deps.ownerHeal = async () => "**Heal:** wait";
+    env.deps.pack = {
+      ...pack,
+      promotionStages: [{
+        id: "deliver-stage",
+        target: "opaque-target",
+        authorization: "deliver",
+        promoteCommand: "promote",
+        repos: ["api"],
+        verifyCommand: "verify",
+        fixtureCommand: "fixture",
+      }],
+    };
+    env.deps.runPackCommand = (command, _cwd, stdin) => {
+      const input = JSON.parse(stdin) as { phase?: string; stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
+      if (command === "fixture") return { status: input.phase === "cleanup" ? 1 : 0, stdout: "" };
+      if (command === "verify") {
+        return { status: 0, stdout: receiptFor({ stageId: input.stageId, target: input.target, criteriaRevision: input.criteriaRevision ?? "", deployed: input.landedShas ?? [] }) };
+      }
+      return { status: 0, stdout: "" };
+    };
+    const result = await runTicket(env.deps, ticket());
+    assert.notEqual(result.outcome, "landed");
+    assert.match(result.detail, /fixture cleanup failed/);
+  });
+
   it("does not run a later delivery stage after a blocked receipt", async () => {
     const env = harness(BUILDABLE);
     env.deps.ownerHeal = async () => "**Heal:** wait";

@@ -400,6 +400,26 @@ journeyCommand: node scripts/journey-proof.mjs
     assert.equal(loaded.promotionStages[0]?.promote, undefined);
   });
 
+  it("accepts a fixture command with its own timeout and rejects a timeout without one", () => {
+    const stage = `promotionStages:
+  - id: dev
+    target: dev
+    authorization: deliver
+    promoteCommand: ./scripts/promote.sh
+    repos:
+      - api
+    verifyCommand: ./scripts/verify.sh
+    fixtureCommand: ./scripts/fixture.sh
+    fixture:
+      timeoutMs: 4500`;
+    const loaded = loadPack(write(base.replace("promotionStages: []", stage)));
+    assert.equal(loaded.promotionStages[0]?.fixtureCommand, "./scripts/fixture.sh");
+    assert.deepEqual(loaded.promotionStages[0]?.fixture, { timeoutMs: 4500 });
+    assert.throws(() => loadPack(write(base.replace("promotionStages: []", stage.replace("    fixtureCommand: ./scripts/fixture.sh\n", "")))), /fixture needs fixtureCommand/);
+    assert.throws(() => loadPack(write(base.replace("promotionStages: []", stage.replace("./scripts/fixture.sh", "''")))), /fixtureCommand must be non-empty/);
+    assert.throws(() => loadPack(write(base.replace("promotionStages: []", stage.replace("timeoutMs: 4500", "timeoutMs: 0")))), /fixture\.timeoutMs/);
+  });
+
   it("accepts a positive command timeout and rejects any other timeout value", () => {
     const stage = `promotionStages:
   - id: dev

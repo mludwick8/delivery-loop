@@ -188,6 +188,13 @@ export type PromotionStage = {
   verifyCommand: string;
   /** Timeout for `verifyCommand`. Absent means that command has no timeout. */
   verify?: StageCommandTimeout;
+  /**
+   * Optional command that owns the data `verifyCommand` needs. It runs with `phase: "prepare"`
+   * before verification and with `phase: "cleanup"` after, whatever verification returned.
+   */
+  fixtureCommand?: string;
+  /** Timeout for each `fixtureCommand` run. Absent means that command has no timeout. */
+  fixture?: StageCommandTimeout;
   continueCommand?: string;
   /** Timeout for `continueCommand`. Absent means that command has no timeout. */
   continue?: StageCommandTimeout;
@@ -575,6 +582,14 @@ function loadPromotionStages(value: unknown, path: string): PromotionStage[] {
       Object.values(stage.refs).some((refs) => !Array.isArray(refs) || refs.some((ref) => typeof ref !== "string" || !ref.trim())))) {
       throw new Error(`${path} promotionStages[${index}].refs must map repos to ref lists`);
     }
+    if (stage.fixtureCommand !== undefined &&
+      (typeof stage.fixtureCommand !== "string" || !stage.fixtureCommand.trim())) {
+      throw new Error(`${path} promotionStages[${index}].fixtureCommand must be non-empty`);
+    }
+    if (stage.fixtureCommand === undefined && stage.fixture !== undefined) {
+      throw new Error(`${path} promotionStages[${index}].fixture needs fixtureCommand`);
+    }
+    const fixture = loadCommandTimeout(stage.fixture, path, index, "fixture");
     const promote = loadCommandTimeout(stage.promote, path, index, "promote");
     const verify = loadCommandTimeout(stage.verify, path, index, "verify");
     const continued = loadCommandTimeout(stage.continue, path, index, "continue");
@@ -588,6 +603,8 @@ function loadPromotionStages(value: unknown, path: string): PromotionStage[] {
       repos: stage.repos.map((repo) => repo.trim()),
       ...(promote ? { promote } : { promote: undefined }),
       ...(verify ? { verify } : { verify: undefined }),
+      ...(stage.fixtureCommand !== undefined ? { fixtureCommand: stage.fixtureCommand.trim() } : {}),
+      ...(fixture ? { fixture } : { fixture: undefined }),
       ...(continued ? { continue: continued } : { continue: undefined }),
       ...(dependsOn ? { dependsOn } : { dependsOn: undefined }),
       ...(approval ? { approval } : { approval: undefined }),
@@ -663,7 +680,7 @@ function loadCommandTimeout(
   value: unknown,
   path: string,
   index: number,
-  name: "promote" | "verify" | "continue",
+  name: "promote" | "verify" | "continue" | "fixture",
 ): { timeoutMs: number } | undefined {
   if (value === undefined) return undefined;
   const where = `${path} promotionStages[${index}].${name}`;

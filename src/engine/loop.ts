@@ -10,7 +10,7 @@ import { ensureAwsSession } from "./aws-session.ts";
 import { assertReferencedCredentials, stageAskpassEnv, stageGitPassword } from "./credentials.ts";
 import { noteMint } from "./credential-log.ts";
 import { parseTypedStageOutcome, transientReason, transientWaitMs, type StageCommandResult } from "./step-outcome.ts";
-import { githubRepoFromUrl, type CompareStatus, type DeliveryState, type DesignCheckProbe, type FetchLike, type ForgeAdapter, type ListedPull, type LinearProgramTracker, type StageVerificationReceipt, type Ticket, type TrackerAdapter, type WorkerAdapter } from "../adapters/types.js";
+import { githubRepoFromUrl, type CompareStatus, type DeliveryState, type DesignCheckProbe, type FetchLike, type ForgeAdapter, type JsonValue, type ListedPull, type LinearProgramTracker, type StageVerificationReceipt, type Ticket, type TrackerAdapter, type WorkerAdapter } from "../adapters/types.js";
 import { agentHome, holdStatus, repoByName, unblockingStates, workerKeyNames, type ProjectPack, type PromotionStage, type RepoSpec } from "../schema/pack.js";
 import {
   designRepairText,
@@ -1610,7 +1610,19 @@ export type StageVerifyInput = {
   landedShas: { repo: string; sha: string }[];
   criteria: AcceptanceCriterion[];
   releaseSet: Record<string, string>;
+  /** What the stage's fixture prepare command printed, when it printed JSON. */
+  fixture?: JsonValue;
 };
+
+function parseFixtureHandle(stdout: string): JsonValue | undefined {
+  const text = stdout.trim();
+  if (!text) return undefined;
+  try {
+    return JSON.parse(text) as JsonValue;
+  } catch {
+    return undefined;
+  }
+}
 
 function releaseSetFrom(rows: readonly { repo: string; sha: string }[]): Record<string, string> {
   const set: Record<string, string> = {};
@@ -1929,7 +1941,7 @@ async function blockTimedOutStage(
   deps: LoopDeps,
   ticket: Ticket,
   stage: PromotionStage,
-  kind: "promote" | "verify" | "continue",
+  kind: "promote" | "verify" | "continue" | "fixture",
   timeoutMs: number,
   landedHere: { repo: string; sha: string }[],
   criteria: readonly AcceptanceCriterion[],
@@ -2067,7 +2079,33 @@ async function runOneStage(
     releaseSet,
     ...(selectionIds(options.selection) ? { selection: selectionIds(options.selection) } : {}),
   };
-  const verified = await runStageCommand(deps, stage.verifyCommand, verifyRepo, verifyInput, stage.verify?.timeoutMs);
+  let fixture: JsonValue | undefined;
+  if (stage.fixtureCommand) {
+    const prepared = await runStageCommand(deps, stage.fixtureCommand, verifyRepo, { ...verifyInput, phase: "prepare" }, stage.fixture?.timeoutMs);
+    if (prepared.timedOut) return blockTimedOutStage(deps, ticket, stage, "fixture", stage.fixture!.timeoutMs, landedHere, expected);
+    if (prepared.failed) return { outcome: "failed", stage, reason: `fixture prepare failed: ${prepared.failed}`, evidence: [] };
+    fixture = parseFixtureHandle(prepared.stdout);
+  }
+  const verified = await runStageCommand(
+    deps,
+    stage.verifyCommand,
+    verifyRepo,
+    fixture === undefined ? verifyInput : { ...verifyInput, fixture },
+    stage.verify?.timeoutMs,
+  );
+  if (stage.fixtureCommand) {
+    const cleaned = await runStageCommand(
+      deps,
+      stage.fixtureCommand,
+      verifyRepo,
+      { ...verifyInput, phase: "cleanup", ...(fixture === undefined ? {} : { fixture }) },
+      stage.fixture?.timeoutMs,
+    );
+    if (cleaned.timedOut) {
+      return { outcome: "failed", stage, reason: `fixture cleanup timed out after ${stage.fixture!.timeoutMs}ms`, evidence: [] };
+    }
+    if (cleaned.failed) return { outcome: "failed", stage, reason: `fixture cleanup failed: ${cleaned.failed}`, evidence: [] };
+  }
   if (verified.timedOut) return blockTimedOutStage(deps, ticket, stage, "verify", stage.verify!.timeoutMs, landedHere, expected);
   if (authorization === "ship" && verified.outcome && verified.outcome.outcome !== "passed" && verified.outcome.outcome !== "transient") {
     return finishTypedShipOutcome(deps, ticket, stage, verified.outcome, landedHere, expected);

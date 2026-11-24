@@ -972,6 +972,8 @@ async function runHeldTicket(
   const marker = deliveryStateCache.get(deps)?.get(ticket.identifier)?.markers.find((item) => item.kind === "land-resume")?.body ?? null;
   const resumed = await resumeMarkedLand(deps, ticket, marker);
   if (resumed) return resumed;
+  const settled = await resumeLandedWork(deps, ticket);
+  if (settled) return settled;
   const existing = await resumeExistingPulls(deps, ticket);
   if (existing) return existing;
   let ground;
@@ -3508,6 +3510,42 @@ async function resumeMarkedLand(deps: LoopDeps, ticket: Ticket, body: string | n
     marker.declared || texts.declared,
     marker.receipt || texts.receipt,
   );
+}
+
+/**
+ * A ticket whose commits landed but whose promotion never finished, for example because the run
+ * stopped between landing and verification. Landing records its commits and the saved work order,
+ * so the next page settles those commits instead of grounding again. Grounding again finds the
+ * work already on trunk and has no matrix to promote, so it could never complete the ticket.
+ * Settlement runs at the trunk tip when the tip descends from the landed commit, as it does on a
+ * fresh landing, because later tickets may have landed since.
+ */
+async function resumeLandedWork(deps: LoopDeps, ticket: Ticket): Promise<TicketResult | null> {
+  if (deps.pack.promotionStages.length === 0) return null;
+  const state = deliveryStateCache.get(deps)?.get(ticket.identifier);
+  const body = state?.markers.find((marker) => marker.kind === "landed-commits")?.body;
+  const texts = resumeProofTexts(deps, ticket);
+  if (!body || !parseWorkOrder(texts.declared)) return null;
+  let recorded: { repo: string; sha: string }[];
+  try {
+    recorded = JSON.parse(body) as { repo: string; sha: string }[];
+  } catch {
+    return null;
+  }
+  const landed = reposForMarker(deps, recorded);
+  if (landed.length === 0 || landed.length !== recorded.length) return null;
+  const rows: { repo: RepoSpec; sha: string }[] = [];
+  for (const row of landed) {
+    try {
+      const status = await deps.forge.compare({ repoUrl: row.repo.url, base: row.repo.trunk, head: row.sha });
+      if (status !== "identical" && status !== "behind") return null;
+    } catch {
+      return null;
+    }
+    rows.push({ repo: row.repo, sha: await trunkTip(deps, row.repo, row.sha) });
+  }
+  noteTicket(deps, { identifier: ticket.identifier, phase: "land" });
+  return settleTrunk(deps, ticket, false, rows, "landed commits unchanged", texts.declared, texts.receipt);
 }
 
 let releaseTagCache: string[] | undefined | null = null;

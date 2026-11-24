@@ -1835,6 +1835,66 @@ describe("loop", () => {
     assert.equal(env.deliveryState().markers.some((marker) => marker.kind === "land-resume"), false);
   });
 
+  it("settles landed commits from the saved work order without grounding again", async () => {
+    const env = harness(BUILDABLE);
+    let starts = 0;
+    env.deps.worker.start = async () => {
+      starts += 1;
+      return { runId: "run-1" };
+    };
+    await seedLandResume(env, false, [{ repo: "api", sha: "trunk" }]);
+    const state = await env.deps.tracker.stateStore.readDeliveryState("API-1");
+    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
+      ...state,
+      markers: [
+        ...state.markers.filter((marker) => marker.kind !== "land-resume"),
+        { kind: "landed-commits", body: JSON.stringify([{ repo: "api", sha: "oldtrunk" }]), createdAt: new Date(0).toISOString() },
+      ],
+    });
+    env.deps.pack = { ...pack, promotionStages: [{ id: "delivery", target: "opaque-target", authorization: "deliver", promoteCommand: "promote", repos: ["api"], verifyCommand: "verify" }] };
+    env.deps.lookupHead = () => "trunk";
+    const compared: string[] = [];
+    env.deps.forge.compare = async (input) => {
+      compared.push(`${input.base}..${input.head}`);
+      return input.head === "oldtrunk" ? "behind" : "ahead";
+    };
+    const promoted: string[] = [];
+    env.deps.runPackCommand = (command, _cwd, stdin) => {
+      if (command === "promote") return { status: 0, stdout: "" };
+      const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
+      promoted.push(...(input.landedShas ?? []).map((row) => row.sha));
+      return { status: 0, stdout: receiptFor({ stageId: input.stageId, target: input.target, criteriaRevision: input.criteriaRevision ?? "", deployed: input.landedShas ?? [] }) };
+    };
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(starts, 0);
+    assert.equal(result.outcome, "landed");
+    assert.equal(env.state(), pack.status.complete);
+    assert.ok(compared.includes("main..oldtrunk"));
+    assert.deepEqual(promoted, ["trunk"], "verification runs at the trunk tip, which descends from the landed commit");
+  });
+
+  it("grounds again when the landed commits are not on trunk", async () => {
+    const env = harness(BUILDABLE);
+    await seedLandResume(env, false, [{ repo: "api", sha: "trunk" }]);
+    const state = await env.deps.tracker.stateStore.readDeliveryState("API-1");
+    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
+      ...state,
+      markers: [
+        ...state.markers.filter((marker) => marker.kind !== "land-resume"),
+        { kind: "landed-commits", body: JSON.stringify([{ repo: "api", sha: "elsewhere" }]), createdAt: new Date(0).toISOString() },
+      ],
+    });
+    env.deps.forge.compare = async () => "diverged";
+    let starts = 0;
+    const start = env.deps.worker.start.bind(env.deps.worker);
+    env.deps.worker.start = async (input) => {
+      starts += 1;
+      return start(input);
+    };
+    await runTicket(env.deps, ticket());
+    assert.ok(starts > 0);
+  });
+
   it("keeps the v2 resume marker while quality is still pending", async () => {
     const env = harness(BUILDABLE);
     let starts = 0;

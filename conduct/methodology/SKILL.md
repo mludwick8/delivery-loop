@@ -50,6 +50,10 @@ When any criterion declares a baseline, the pack's `candidateCheckCommand` runs 
 
 The engine does not start a second worker to repair a mismatch. Only the adapter that holds the original session can repair a check with its context, so it runs the same rule before it publishes the branch. The package exports `parseCandidateCheckOutput` and `evaluateBaseline` from `engine/candidate-check` for that. A declared baseline with no `candidateCheckCommand` stops the land. The check is never acceptance proof and never replaces the stage verifier.
 
+### Resuming landed work
+
+Landing records the landed commits and the saved work order. If a run stops after landing and before promotion finishes, the next page settles those commits from the saved work order and does not ground again. Grounding again would find the work already on trunk, with no acceptance matrix to promote. Settlement runs at the trunk tip when it descends from a landed commit, as a fresh landing does, because later tickets may have landed meanwhile. If a landed commit is no longer on trunk, or the saved work order belongs to another criteria revision, the ticket is grounded as usual.
+
 ### Delivery lease
 
 A run stamps its delivery lease with the host and process id that hold it. A later run on the same host signals that process. A lease whose process is gone is released at once and does not wait for its two-hour expiry. A lease from another host, or one written without an owner, still holds until it expires or its Actions run ends.

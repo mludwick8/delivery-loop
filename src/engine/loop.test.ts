@@ -2018,6 +2018,7 @@ describe("loop", () => {
       };
       env.deps.forge.quality = async ({ headSha }) => {
         events.push(`workflow:${headSha}`);
+        if (headSha === "newer-trunk-tip") return { state: "success", detail: "tip workflow green" };
         if (headSha !== candidateSha) return { state: "failure", detail: `unexpected SHA ${headSha}` };
         workflowReads += 1;
         return workflowReads === 1
@@ -2042,9 +2043,9 @@ describe("loop", () => {
       const second = await runTicket(env.deps, ticket());
       assert.equal(second.outcome, "landed");
       assert.equal(env.state(), pack.status.complete);
-      assert.equal(events.includes("workflow:newer-trunk-tip"), false);
-      assert.ok(events.indexOf("promote") > events.lastIndexOf(`workflow:${candidateSha}`));
-      assert.equal(env.deliveryState().stageReceipts[0]?.deployed[0]?.sha, candidateSha);
+      assert.ok(events.includes("workflow:newer-trunk-tip"), "a resumed page promotes the trunk tip that now holds the landed commit");
+      assert.ok(events.indexOf("promote") > events.lastIndexOf("workflow:newer-trunk-tip"));
+      assert.equal(env.deliveryState().stageReceipts[0]?.deployed[0]?.sha, "newer-trunk-tip");
     } finally {
       rmSync(root, { recursive: true, force: true });
       for (const [name, value] of previous) {

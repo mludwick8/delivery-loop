@@ -3497,8 +3497,10 @@ async function resumeMarkedLand(deps: LoopDeps, ticket: Ticket, body: string | n
     }
     return { identifier: ticket.identifier, outcome: "land-empty", detail: "branch unchanged" };
   }
-  const rows = reposForMarker(deps, marker.rows);
-  if (rows.length !== marker.rows.length || rows.length === 0) return null;
+  const recorded = reposForMarker(deps, marker.rows);
+  if (recorded.length !== marker.rows.length || recorded.length === 0) return null;
+  // Later tickets may have landed since this marker was written. Promotion verifies the tip.
+  const rows = await Promise.all(recorded.map(async (row) => ({ repo: row.repo, sha: await trunkTip(deps, row.repo, row.sha) })));
   noteTicket(deps, { identifier: ticket.identifier, phase: "land" });
   const texts = resumeProofTexts(deps, ticket);
   return settleTrunk(

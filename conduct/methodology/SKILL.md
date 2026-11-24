@@ -52,7 +52,7 @@ The engine does not start a second worker to repair a mismatch. Only the adapter
 
 ### Resuming landed work
 
-Landing records the landed commits and the saved work order. If a run stops after landing and before promotion finishes, the next page settles those commits from the saved work order and does not ground again. Grounding again would find the work already on trunk, with no acceptance matrix to promote. Settlement runs at the trunk tip when it descends from a landed commit, as a fresh landing does, because later tickets may have landed meanwhile. If a landed commit is no longer on trunk, or the saved work order belongs to another criteria revision, the ticket is grounded as usual.
+Landing records the landed commits and the saved work order. If a run stops after landing and before promotion finishes, the next page settles those commits from the saved work order and does not ground again. Grounding again would find the work already on trunk, with no acceptance matrix to promote. Every resumed settlement, from a saved resume marker or from the landed commits, runs at the trunk tip when the tip descends from the landed commit, because promotion verifies what is deployed and later tickets may have landed meanwhile. If a landed commit is no longer on trunk, or the saved work order belongs to another criteria revision, the ticket is grounded as usual.
 
 ### Delivery lease
 

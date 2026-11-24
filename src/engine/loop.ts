@@ -3156,7 +3156,7 @@ function runCommandAtCommit(
   repo: RepoSpec,
   branch: string,
   expectedSha: string,
-  options: { command: string; deadline: number; cold: boolean; input?: object; timeoutMs?: number },
+  options: { command: string; deadline: number; cold: boolean; input?: object; timeoutMs?: number; trusted?: boolean },
 ): { status: number | null; stdout?: string; stderr?: string } {
   const { deadline, cold } = options;
   const sourceDir = repoCheckoutDir(deps.cwd ?? process.cwd(), repo, deps.pack);
@@ -3201,10 +3201,11 @@ function runCommandAtCommit(
     const env: NodeJS.ProcessEnv = { ...commandEnvironment(deps.pack), CI: "true" };
     if (options.input) {
       const inputFile = join(tempRoot, "candidate-input.json");
-      writeFileSync(inputFile, JSON.stringify(options.input), { mode: 0o600 });
+      writeFileSync(inputFile, JSON.stringify({ ...options.input, candidateDir: worktree }), { mode: 0o600 });
       env.DELIVERY_LOOP_CANDIDATE_INPUT = inputFile;
     }
-    result = run(options.command, worktree, env, Math.min(options.timeoutMs ?? 600_000, remaining));
+    // A gate command runs from the client's own checkout. The candidate's tree is its subject.
+    result = run(options.command, options.trusted ? sourceDir : worktree, env, Math.min(options.timeoutMs ?? 600_000, remaining));
     const after = spawnSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8", timeout: 30_000 });
     const dirty = spawnSync("git", ["status", "--porcelain"], { cwd: worktree, encoding: "utf8", timeout: 30_000 });
     if (after.status !== 0 || after.stdout.trim() !== expectedSha || dirty.status !== 0 || dirty.stdout.trim()) {
@@ -3224,7 +3225,8 @@ function runCommandAtCommit(
 }
 
 /**
- * Before anything lands, runs the pack's candidate check against the exact candidate commit.
+ * Before anything lands, runs the pack's candidate check against the exact candidate commit. The
+ * command runs from the client's own checkout, with the candidate's isolated checkout as its subject.
  * A criterion that declares a baseline must behave that way on the app as it is now. A mismatch
  * stops the land with the reason. The engine does not start a second worker here: only the
  * adapter that holds the original session can repair a test with its context, and it does so
@@ -3246,7 +3248,7 @@ async function candidateGate(
     const headSha = landing.sha || lookup(landing.repo.url, landing.branch);
     const trunkSha = lookup(landing.repo.url, landing.repo.trunk);
     if (!headSha || !trunkSha) return stop(`stale or missing head or trunk for ${landing.repo.name}`);
-    const input: CandidateCheckInput = {
+    const input: Omit<CandidateCheckInput, "candidateDir"> = {
       ticketId: ticket.identifier,
       criteriaRevision: ticket.criteriaRevision,
       repo: landing.repo.name,
@@ -3259,12 +3261,15 @@ async function candidateGate(
     const ran = runCommandAtCommit(deps, landing.repo, landing.branch, headSha, {
       command,
       deadline: Date.now() + timeoutMs,
-      cold: false,
+      cold: true,
       input,
       timeoutMs,
+      trusted: true,
     });
     if (ran.status !== 0) {
-      return stop(`${landing.repo.name}: command exited ${ran.status ?? "unknown"}${ran.stderr ? `: ${ran.stderr.trim().split("\n").at(-1)?.slice(0, 300)}` : ""}`);
+      const lines = (ran.stderr ?? "").split("\n").map((line) => line.trim()).filter((line) => line && !/^Node\.js v\d/.test(line));
+      const why = lines.find((line) => /^(?:\w*Error\b|PREREQUISITE:)/.test(line)) ?? lines.at(-1);
+      return stop(`${landing.repo.name}: command exited ${ran.status ?? "unknown"}${why ? `: ${why.slice(0, 300)}` : ""}`);
     }
     let verdict;
     try {

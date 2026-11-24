@@ -2460,6 +2460,8 @@ describe("loop", () => {
       const checkout = join(root, "checkout");
       run(["clone", "--branch", "main", "--single-branch", remote, checkout], root);
       run(["config", `url.file://${remote}.insteadOf`, "https://github.com/acme/api"], checkout);
+      mkdirSync(join(checkout, "node_modules"));
+      writeFileSync(join(checkout, ".git", "info", "exclude"), "node_modules\n");
       const env = harness(ground);
       env.deps.cwd = checkout;
       env.deps.pack = {
@@ -2480,11 +2482,16 @@ describe("loop", () => {
       env.deps.runCommand = (cmd, cwd, childEnv) => {
         if (cmd === command) {
           events.push("candidate-check");
-          assert.equal(readFileSync(join(cwd, "candidate.txt"), "utf8"), "candidate\n");
+          assert.equal(cwd, checkout, "the gate runs from the client's own checkout");
+          assert.equal(readFileSync(join(cwd, "candidate.txt"), "utf8"), "base\n");
           const file = childEnv?.DELIVERY_LOOP_CANDIDATE_INPUT;
           assert.ok(file && !file.startsWith(cwd), "the input file is outside the checkout");
           const input = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
-          inputs.push(input);
+          const candidateDir = String(input.candidateDir);
+          assert.notEqual(candidateDir, checkout);
+          assert.equal(readFileSync(join(candidateDir, "candidate.txt"), "utf8"), "candidate\n");
+          assert.equal(existsSync(join(candidateDir, "node_modules")), false, "the candidate checkout is cold");
+          inputs.push({ ...input, candidateDir: "<dir>" });
           return candidateCheck(input);
         }
         events.push("quality");
@@ -2509,6 +2516,7 @@ describe("loop", () => {
           headSha: f.candidateSha,
           trunkSha: f.baseSha,
           criteria: [{ id: "single-charge", baseline: "pass" }, { id: "new-refund", baseline: "fail" }],
+          candidateDir: "<dir>",
         });
         assert.ok(f.logs.some((line) => line.includes("candidate check ok on api")));
       } finally {
@@ -2544,6 +2552,7 @@ describe("loop", () => {
     it("fails closed on a crash, bad output, an incomplete report or a missing command", async () => {
       const cases: [string | undefined, () => { status: number; stdout: string; stderr?: string }, RegExp][] = [
         ["candidate-check", () => ({ status: 1, stdout: "", stderr: "boom" }), /command exited 1: boom/],
+        ["candidate-check", () => ({ status: 1, stdout: "", stderr: "\nError: Unknown command\n    at file:///x.mjs:3:1\n\nNode.js v24.1.0\n" }), /command exited 1: Error: Unknown command$/],
         ["candidate-check", () => ({ status: 0, stdout: "all good" }), /one JSON object/],
         ["candidate-check", () => report([{ id: "single-charge", passed: true }]), /did not report criterion new-refund/],
         [undefined, () => report([]), /declare a baseline but the pack has no candidateCheckCommand/],

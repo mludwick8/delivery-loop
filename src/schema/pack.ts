@@ -305,9 +305,10 @@ export type ProjectPack = {
   commitActorTokenEnv?: string;
   qualityCommand: string;
   /**
-   * Optional command that runs a candidate's checks before it lands. It runs in an isolated
-   * checkout of the exact candidate commit, with `DELIVERY_LOOP_CANDIDATE_INPUT` naming a JSON
-   * file of `{ ticketId, criteriaRevision, repo, branch, headSha, trunkSha, criteria }`. It
+   * Optional command that runs a candidate's checks before it lands. It runs from the client's
+   * own checkout, never the candidate's, with `DELIVERY_LOOP_CANDIDATE_INPUT` naming a JSON file
+   * of `{ ticketId, criteriaRevision, repo, branch, headSha, trunkSha, criteria, candidateDir }`.
+   * `candidateDir` is an isolated checkout of the exact candidate commit, without dependencies. It
    * prints one JSON object on its last line: `{ outcome: "checked", results: [{ id, passed }] }`
    * or `{ outcome: "skipped", reason }`. A criterion that declares a baseline must behave that
    * way here, or the candidate does not land. It is not acceptance proof.

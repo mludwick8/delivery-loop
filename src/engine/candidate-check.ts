@@ -10,7 +10,11 @@ import type { AcceptanceCriterion } from "./packet.ts";
  */
 export type BaselineExpectation = "pass" | "fail";
 
-/** JSON the engine puts in the file named by `DELIVERY_LOOP_CANDIDATE_INPUT`. */
+/**
+ * JSON the engine puts in the file named by `DELIVERY_LOOP_CANDIDATE_INPUT`. The command runs
+ * from the client's own checkout, never from the candidate's tree, because the candidate is what
+ * is being checked. `candidateDir` is an isolated checkout of `headSha` with no dependencies.
+ */
 export type CandidateCheckInput = {
   ticketId: string;
   criteriaRevision: string;
@@ -18,6 +22,7 @@ export type CandidateCheckInput = {
   branch: string;
   headSha: string;
   trunkSha: string;
+  candidateDir: string;
   criteria: { id: string; baseline: BaselineExpectation }[];
 };
 

@@ -42,6 +42,14 @@ A criterion may name `Stages`, `Repos`, or both in the acceptance table. An empt
 
 The worker's acceptance matrix is grounded once as ordered criteria with stable IDs, text, and source. Build and stage verification reuse those IDs and text; clients own the product meaning of each criterion. Do not replace criterion-level proof with a health check or a general claim that the deployment succeeded.
 
+### Candidate check
+
+A check that gates completion has to be shown, before the change lands, to behave as its criterion says on the app as it is now. A criterion may carry a `Baseline` cell. `pass` means it covers behavior that already exists, so its check must pass without the change. `fail` means it covers new behavior, so its check must fail without the change, or it cannot tell the change from no change. A criterion with no `Baseline` is not checked early.
+
+When any criterion declares a baseline, the pack's `candidateCheckCommand` runs once per landing repo in an isolated checkout of the exact candidate commit, before anything lands. It reads `DELIVERY_LOOP_CANDIDATE_INPUT`, the path of a JSON file outside that checkout, and prints one JSON object on its last line: `{ "outcome": "checked", "results": [{ "id", "passed" }] }`, or `{ "outcome": "skipped", "reason" }` when it cannot establish that the deployed app is the baseline, such as an expired login. The engine compares each result with its declaration. A result that is missing, repeated, extra, or malformed is an error, not a pass. A mismatch stops the land with the reason for its direction. A skip is logged and the land continues, because the deployed acceptance checks remain the only proof.
+
+The engine does not start a second worker to repair a mismatch. Only the adapter that holds the original session can repair a check with its context, so it runs the same rule before it publishes the branch. The package exports `parseCandidateCheckOutput` and `evaluateBaseline` from `engine/candidate-check` for that. A declared baseline with no `candidateCheckCommand` stops the land. The check is never acceptance proof and never replaces the stage verifier.
+
 ### Delivery lease
 
 A run stamps its delivery lease with the host and process id that hold it. A later run on the same host signals that process. A lease whose process is gone is released at once and does not wait for its two-hour expiry. A lease from another host, or one written without an owner, still holds until it expires or its Actions run ends.

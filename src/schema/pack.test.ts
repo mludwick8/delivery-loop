@@ -400,6 +400,16 @@ journeyCommand: node scripts/journey-proof.mjs
     assert.equal(loaded.promotionStages[0]?.promote, undefined);
   });
 
+  it("accepts a candidate check command with its own timeout and rejects a timeout without one", () => {
+    const loaded = loadPack(write(`${base}candidateCheckCommand: ./scripts/candidate-check.sh\ncandidateCheck:\n  timeoutMs: 90000\n`));
+    assert.equal(loaded.candidateCheckCommand, "./scripts/candidate-check.sh");
+    assert.deepEqual(loaded.candidateCheck, { timeoutMs: 90000 });
+    assert.equal(loadPack(write(base)).candidateCheckCommand, undefined);
+    assert.throws(() => loadPack(write(`${base}candidateCheck:\n  timeoutMs: 90000\n`)), /candidateCheck needs candidateCheckCommand/);
+    assert.throws(() => loadPack(write(`${base}candidateCheckCommand: "  "\n`)), /candidateCheckCommand must be non-empty/);
+    assert.throws(() => loadPack(write(`${base}candidateCheckCommand: ./x\ncandidateCheck:\n  timeoutMs: 0\n`)), /candidateCheck\.timeoutMs/);
+  });
+
   it("accepts a preflight command with its own timeout and rejects a timeout without one", () => {
     const stage = `promotionStages:
   - id: dev

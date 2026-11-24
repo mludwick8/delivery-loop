@@ -2428,6 +2428,165 @@ describe("loop", () => {
     assert.deepEqual(events, ["preflight", "promote", "verify"]);
   });
 
+  describe("candidate check before landing", () => {
+    const BASELINE = BUILDABLE.replace(
+      "| ID | Text | Source |\n| --- | --- | --- |\n| single-charge | Preserve one charge path. | Issue description |",
+      "| ID | Text | Source | Baseline |\n| --- | --- | --- | --- |\n| single-charge | Preserve one charge path. | Issue description | pass |\n| new-refund | Refund once. | Issue description | fail |",
+    );
+    assert.notEqual(BASELINE, BUILDABLE);
+
+    function fixture(command: string | undefined, candidateCheck: (input: Record<string, unknown>) => { status: number; stdout: string; stderr?: string }, ground = BASELINE) {
+      const root = mkdtempSync(join(tmpdir(), "dl-candidate-check-"));
+      const seed = join(root, "seed");
+      mkdirSync(seed);
+      const run = (args: string[], cwd = seed) => {
+        const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+        assert.equal(result.status, 0, result.stderr);
+        return result.stdout.trim();
+      };
+      run(["init", "-b", "main"]);
+      run(["config", "user.name", "Delivery Loop Test"]);
+      run(["config", "user.email", "delivery-loop-test@example.test"]);
+      writeFileSync(join(seed, "candidate.txt"), "base\n");
+      run(["add", "candidate.txt"]);
+      run(["commit", "-m", "base"]);
+      const baseSha = run(["rev-parse", "HEAD"]);
+      run(["checkout", "-b", "delivery/api-1"]);
+      writeFileSync(join(seed, "candidate.txt"), "candidate\n");
+      run(["commit", "-am", "candidate"]);
+      const candidateSha = run(["rev-parse", "HEAD"]);
+      const remote = join(root, "remote.git");
+      run(["clone", "--bare", seed, remote], root);
+      const checkout = join(root, "checkout");
+      run(["clone", "--branch", "main", "--single-branch", remote, checkout], root);
+      run(["config", `url.file://${remote}.insteadOf`, "https://github.com/acme/api"], checkout);
+      const env = harness(ground);
+      env.deps.cwd = checkout;
+      env.deps.pack = {
+        ...pack,
+        agent: { url: pack.repos[0]!.url, trunk: "main" },
+        landingStrategy: "fast-forward",
+        ...(command ? { candidateCheckCommand: command } : {}),
+        promotionStages: [{ id: "delivery", target: "opaque-target", authorization: "deliver", promoteCommand: "promote", repos: ["api"], verifyCommand: "verify" }],
+      };
+      env.deps.lookupHead = (_url, ref) => ref === "delivery/api-1" ? candidateSha : baseSha;
+      env.deps.forge.compare = async () => "ahead";
+      const events: string[] = [];
+      const inputs: Record<string, unknown>[] = [];
+      const logs: string[] = [];
+      env.deps.engineLog = (line) => logs.push(line);
+      env.deps.forge.directLand = async () => { events.push("land"); return candidateSha; };
+      env.deps.forge.quality = async () => ({ state: "pending", detail: "workflow running" });
+      env.deps.runCommand = (cmd, cwd, childEnv) => {
+        if (cmd === command) {
+          events.push("candidate-check");
+          assert.equal(readFileSync(join(cwd, "candidate.txt"), "utf8"), "candidate\n");
+          const file = childEnv?.DELIVERY_LOOP_CANDIDATE_INPUT;
+          assert.ok(file && !file.startsWith(cwd), "the input file is outside the checkout");
+          const input = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
+          inputs.push(input);
+          return candidateCheck(input);
+        }
+        events.push("quality");
+        return { status: 0, stdout: "" };
+      };
+      return { env, events, inputs, logs, baseSha, candidateSha, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+    }
+
+    const report = (results: { id: string; passed: boolean }[]) => ({ status: 0, stdout: `installing\n${JSON.stringify({ outcome: "checked", results })}\n` });
+
+    it("lands only after every declared baseline behaves as declared", async () => {
+      const f = fixture("candidate-check", () => report([{ id: "single-charge", passed: true }, { id: "new-refund", passed: false }]));
+      try {
+        const result = await runTicket(f.env.deps, ticket());
+        assert.equal(result.outcome, "quality-pending");
+        assert.deepEqual(f.events.slice(0, 3), ["candidate-check", "quality", "land"]);
+        assert.deepEqual(f.inputs[0], {
+          ticketId: "API-1",
+          criteriaRevision: ticket().criteriaRevision,
+          repo: "api",
+          branch: "delivery/api-1",
+          headSha: f.candidateSha,
+          trunkSha: f.baseSha,
+          criteria: [{ id: "single-charge", baseline: "pass" }, { id: "new-refund", baseline: "fail" }],
+        });
+        assert.ok(f.logs.some((line) => line.includes("candidate check ok on api")));
+      } finally {
+        f.cleanup();
+      }
+    });
+
+    it("stops before landing when a check does not behave as declared", async () => {
+      const f = fixture("candidate-check", () => report([{ id: "single-charge", passed: false }, { id: "new-refund", passed: true }]));
+      try {
+        const result = await runTicket(f.env.deps, ticket());
+        assert.equal(result.outcome, "quality-failed");
+        assert.match(result.detail, /^candidate check: Criterion single-charge failed on the app as it is now/);
+        assert.match(result.detail, /Criterion new-refund passed on the app as it is now/);
+        assert.equal(f.events.includes("land"), false);
+        assert.equal(f.env.state(), "Todo");
+      } finally {
+        f.cleanup();
+      }
+    });
+
+    it("proceeds and says why when the command skips", async () => {
+      const f = fixture("candidate-check", () => ({ status: 0, stdout: '{"outcome":"skipped","reason":"target is not the baseline"}\n' }));
+      try {
+        assert.equal((await runTicket(f.env.deps, ticket())).outcome, "quality-pending");
+        assert.ok(f.events.includes("land"));
+        assert.ok(f.logs.some((line) => line.includes("candidate check skipped on api: target is not the baseline")));
+      } finally {
+        f.cleanup();
+      }
+    });
+
+    it("fails closed on a crash, bad output, an incomplete report or a missing command", async () => {
+      const cases: [string | undefined, () => { status: number; stdout: string; stderr?: string }, RegExp][] = [
+        ["candidate-check", () => ({ status: 1, stdout: "", stderr: "boom" }), /command exited 1: boom/],
+        ["candidate-check", () => ({ status: 0, stdout: "all good" }), /one JSON object/],
+        ["candidate-check", () => report([{ id: "single-charge", passed: true }]), /did not report criterion new-refund/],
+        [undefined, () => report([]), /declare a baseline but the pack has no candidateCheckCommand/],
+      ];
+      for (const [command, behave, expected] of cases) {
+        const f = fixture(command, behave);
+        try {
+          const result = await runTicket(f.env.deps, ticket());
+          assert.equal(result.outcome, "quality-failed");
+          assert.match(result.detail, expected);
+          assert.equal(f.events.includes("land"), false);
+        } finally {
+          f.cleanup();
+        }
+      }
+    });
+
+    it("does nothing when no criterion declares a baseline", async () => {
+      const f = fixture("candidate-check", () => report([]), BUILDABLE);
+      try {
+        assert.equal((await runTicket(f.env.deps, ticket())).outcome, "quality-pending");
+        assert.equal(f.events.includes("candidate-check"), false);
+      } finally {
+        f.cleanup();
+      }
+    });
+
+    it("tells the build worker what a baseline means", async () => {
+      const f = fixture("candidate-check", () => report([{ id: "single-charge", passed: true }, { id: "new-refund", passed: false }]));
+      try {
+        const prompts: string[] = [];
+        const start = f.env.deps.worker.start.bind(f.env.deps.worker);
+        f.env.deps.worker.start = async (input) => { prompts.push(input.prompt); return start(input); };
+        await runTicket(f.env.deps, ticket());
+        const build = prompts.find((prompt) => prompt.startsWith("A required step") === false && prompt.includes("Implement only this work order")) ?? "";
+        assert.match(build, /A criterion with a Baseline is checked before this change lands/);
+        assert.match(build, /\| single-charge \| Preserve one charge path\. \| Issue description \| pass \|/);
+      } finally {
+        f.cleanup();
+      }
+    });
+  });
+
   it("prepares a stage fixture before verification and cleans it up after", async () => {
     const env = harness(BUILDABLE);
     const stage: PromotionStage = {

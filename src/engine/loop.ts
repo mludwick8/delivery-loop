@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,6 +20,7 @@ import {
   figmaTokenValue,
   ticketFigmaUrls,
 } from "./design-gate.ts";
+import { baselineCriteria, evaluateBaseline, parseCandidateCheckOutput, type CandidateCheckInput } from "./candidate-check.ts";
 import { releaseVersionFromTag } from "./engine-heal.ts";
 import { selectIntakeStarts, type IntakeCandidate } from "./intake-parallel.ts";
 import { isGithubActionsRunActive } from "./github-run-status.js";
@@ -465,7 +466,8 @@ const GENERIC_GROUND = [
 function criteriaMatrix(criteria: readonly AcceptanceCriterion[]): string {
   const stages = criteria.some((row) => row.stages && row.stages.length > 0);
   const repos = criteria.some((row) => row.repos && row.repos.length > 0);
-  const head = ["ID", "Text", "Source", ...(stages ? ["Stages"] : []), ...(repos ? ["Repos"] : [])];
+  const baseline = criteria.some((row) => row.baseline);
+  const head = ["ID", "Text", "Source", ...(stages ? ["Stages"] : []), ...(repos ? ["Repos"] : []), ...(baseline ? ["Baseline"] : [])];
   const line = (cells: string[]) => `| ${cells.join(" | ")} |`;
   return [
     "## Acceptance criteria",
@@ -477,6 +479,7 @@ function criteriaMatrix(criteria: readonly AcceptanceCriterion[]): string {
       row.source.replaceAll("|", "\\|"),
       ...(stages ? [row.stages?.join(", ") ?? ""] : []),
       ...(repos ? [row.repos?.join(", ") ?? ""] : []),
+      ...(baseline ? [row.baseline ?? ""] : []),
     ])),
   ].join("\n");
 }
@@ -501,7 +504,7 @@ function groundPrompt(ticket: Ticket, deps: LoopDeps): string {
     "One **Decision:** sentence that cites that id. **Symbols:** `repo/path#symbol`. **Repos:** in backticks, and only names from the land-repo list.",
     "Normalize every acceptance criterion into one table with stable unique IDs, exact criterion text, and its source. Preserve every distinct requirement from the ticket and linked evidence.",
     "The work order's Acceptance criteria table is authoritative. Build and stage verification reuse the same IDs and text.",
-    "Optional columns are Stages and Repos. An empty cell applies the criterion to every stage, or to every repo that stage landed. A stage receipt covers exactly the criteria that apply to it. Evidence from another stage is not reused.",
+    "Optional columns are Stages, Repos and Baseline. An empty cell applies the criterion to every stage, or to every repo that stage landed. Baseline is pass or fail: what the criterion's check must do on the app as it is now, before this change lands. A stage receipt covers exactly the criteria that apply to it. Evidence from another stage is not reused.",
     "Every BUILDABLE handoff includes **Prior request:** none | kept | replaced <id> | ask.",
     "none means no written rule asked for the current behavior. kept means one did and this ticket keeps it. replaced names the ticket this one undoes. ask means a rule asked for the current behavior and this ticket does not undo it. The runner records ask as kept.",
     "A missing line, or replaced without a ticket id, stays in intake. ask does not. With no symbols, ask closes the ticket as already done. With symbols, the same land path continues. The verdict stays BUILDABLE.",
@@ -551,6 +554,16 @@ function journeyWalkText(spec: string): string {
   ].join(" ");
 }
 
+function baselineText(criteria: readonly AcceptanceCriterion[]): string {
+  if (baselineCriteria(criteria).length === 0) return "";
+  return [
+    "A criterion with a Baseline is checked before this change lands, against the app as it is now.",
+    "pass means the criterion covers behavior that already exists, so its check must pass without your change.",
+    "fail means it covers new behavior, so its check must fail without your change, or it cannot tell the change from no change.",
+    "A mismatch means the check is wrong. It assumes something false about the real data or UI. Fix the check. Do not weaken what it asserts.",
+  ].join(" ");
+}
+
 function buildPrompt(
   ticket: Ticket,
   orderText: string,
@@ -576,6 +589,7 @@ function buildPrompt(
       : "Stay inside the allowlist. Run the validation commands. Push a branch and report the branch name and commit. Do not merge.",
     "Stay inside the allowlist. Run the validation commands.",
     journeyWalkText(deps.pack.journeySpec?.trim() || DEFAULT_JOURNEY_SPEC),
+    baselineText(parseWorkOrder(orderText)?.criteria ?? []),
     retry,
   ].filter((part) => part.length > 0).join("\n\n");
 }
@@ -1264,6 +1278,8 @@ async function runHeldTicket(
       return { identifier: ticket.identifier, outcome: "worker-failed", detail: "no branch" };
     }
   }
+  const gated = await candidateGate(deps, ticket, landings, order.criteria);
+  if (gated) return gated;
   if (deps.pack.landingStrategy === "fast-forward") {
     const landed = await landFastForward(deps, ticket, landings, grant === "open", ground.text, builtReceipt);
     if (!Array.isArray(landed)) return landed;
@@ -3131,6 +3147,18 @@ function runQualityAtCommit(
   deadline: number = Date.now() + 600_000,
   cold = false,
 ): { status: number | null; stdout?: string; stderr?: string } {
+  return runCommandAtCommit(deps, repo, branch, expectedSha, { command: deps.pack.qualityCommand, deadline, cold });
+}
+
+/** One command in an isolated checkout of the exact candidate commit. Its source must stay unchanged. */
+function runCommandAtCommit(
+  deps: LoopDeps,
+  repo: RepoSpec,
+  branch: string,
+  expectedSha: string,
+  options: { command: string; deadline: number; cold: boolean; input?: object; timeoutMs?: number },
+): { status: number | null; stdout?: string; stderr?: string } {
+  const { deadline, cold } = options;
   const sourceDir = repoCheckoutDir(deps.cwd ?? process.cwd(), repo, deps.pack);
   if (!existsSync(join(sourceDir, ".git"))) return { status: 1, stderr: `${repo.name} has no git checkout for candidate quality` };
   const hooksPath = process.platform === "win32" ? "NUL" : "/dev/null";
@@ -3170,7 +3198,13 @@ function runQualityAtCommit(
     const remaining = deadline - Date.now();
     if (remaining <= 0) return { status: 1, stdout: "", stderr: "Candidate quality deadline exhausted" };
     const run = deps.runCommand ?? defaultRunCommand;
-    result = run(deps.pack.qualityCommand, worktree, { ...commandEnvironment(deps.pack), CI: "true" }, Math.min(600_000, remaining));
+    const env: NodeJS.ProcessEnv = { ...commandEnvironment(deps.pack), CI: "true" };
+    if (options.input) {
+      const inputFile = join(tempRoot, "candidate-input.json");
+      writeFileSync(inputFile, JSON.stringify(options.input), { mode: 0o600 });
+      env.DELIVERY_LOOP_CANDIDATE_INPUT = inputFile;
+    }
+    result = run(options.command, worktree, env, Math.min(options.timeoutMs ?? 600_000, remaining));
     const after = spawnSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8", timeout: 30_000 });
     const dirty = spawnSync("git", ["status", "--porcelain"], { cwd: worktree, encoding: "utf8", timeout: 30_000 });
     if (after.status !== 0 || after.stdout.trim() !== expectedSha || dirty.status !== 0 || dirty.stdout.trim()) {
@@ -3187,6 +3221,61 @@ function runQualityAtCommit(
     rmSync(tempRoot, { recursive: true, force: true });
   }
   return result;
+}
+
+/**
+ * Before anything lands, runs the pack's candidate check against the exact candidate commit.
+ * A criterion that declares a baseline must behave that way on the app as it is now. A mismatch
+ * stops the land with the reason. The engine does not start a second worker here: only the
+ * adapter that holds the original session can repair a test with its context, and it does so
+ * before it publishes the branch, using the same rule from `candidate-check`.
+ */
+async function candidateGate(
+  deps: LoopDeps,
+  ticket: Ticket,
+  landings: { repo: RepoSpec; branch: string; sha?: string }[],
+  criteria: readonly AcceptanceCriterion[],
+): Promise<TicketResult | null> {
+  const declared = baselineCriteria(criteria);
+  if (declared.length === 0) return null;
+  const stop = (detail: string): TicketResult => ({ identifier: ticket.identifier, outcome: "quality-failed", detail: `candidate check: ${detail}` });
+  const command = deps.pack.candidateCheckCommand;
+  if (!command) return stop(`criteria ${declared.map((row) => row.id).join(", ")} declare a baseline but the pack has no candidateCheckCommand`);
+  const lookup = deps.lookupHead ?? lookupRemoteHead;
+  for (const landing of sortByPack(deps.pack, landings, (row) => row.repo.name)) {
+    const headSha = landing.sha || lookup(landing.repo.url, landing.branch);
+    const trunkSha = lookup(landing.repo.url, landing.repo.trunk);
+    if (!headSha || !trunkSha) return stop(`stale or missing head or trunk for ${landing.repo.name}`);
+    const input: CandidateCheckInput = {
+      ticketId: ticket.identifier,
+      criteriaRevision: ticket.criteriaRevision,
+      repo: landing.repo.name,
+      branch: landing.branch,
+      headSha,
+      trunkSha,
+      criteria: declared,
+    };
+    const timeoutMs = deps.pack.candidateCheck?.timeoutMs ?? 600_000;
+    const ran = runCommandAtCommit(deps, landing.repo, landing.branch, headSha, {
+      command,
+      deadline: Date.now() + timeoutMs,
+      cold: false,
+      input,
+      timeoutMs,
+    });
+    if (ran.status !== 0) {
+      return stop(`${landing.repo.name}: command exited ${ran.status ?? "unknown"}${ran.stderr ? `: ${ran.stderr.trim().split("\n").at(-1)?.slice(0, 300)}` : ""}`);
+    }
+    let verdict;
+    try {
+      verdict = evaluateBaseline(criteria, parseCandidateCheckOutput(ran.stdout ?? ""));
+    } catch (error) {
+      return stop(`${landing.repo.name}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (verdict.kind === "mismatch") return stop(verdict.mismatches.map((row) => row.message).join(" "));
+    noteEngine(deps, verdict.kind === "skipped" ? `candidate check skipped on ${landing.repo.name}: ${verdict.reason}` : `candidate check ok on ${landing.repo.name}`);
+  }
+  return null;
 }
 
 async function landFastForward(

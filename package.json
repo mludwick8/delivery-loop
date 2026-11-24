@@ -10,6 +10,7 @@
     ".": "./src/cli/main.ts",
     "./engine/policy": "./src/engine/linear-harness-policy.ts",
     "./schema/pack": "./src/schema/pack.ts",
+    "./engine/candidate-check": "./src/engine/candidate-check.ts",
     "./adapters/jira-ticket": "./src/adapters/jira-ticket.ts",
     "./adapters/workers": "./src/adapters/workers.ts"
   },

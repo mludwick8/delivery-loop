@@ -304,6 +304,17 @@ export type ProjectPack = {
    */
   commitActorTokenEnv?: string;
   qualityCommand: string;
+  /**
+   * Optional command that runs a candidate's checks before it lands. It runs in an isolated
+   * checkout of the exact candidate commit, with `DELIVERY_LOOP_CANDIDATE_INPUT` naming a JSON
+   * file of `{ ticketId, criteriaRevision, repo, branch, headSha, trunkSha, criteria }`. It
+   * prints one JSON object on its last line: `{ outcome: "checked", results: [{ id, passed }] }`
+   * or `{ outcome: "skipped", reason }`. A criterion that declares a baseline must behave that
+   * way here, or the candidate does not land. It is not acceptance proof.
+   */
+  candidateCheckCommand?: string;
+  /** Timeout for `candidateCheckCommand`. Absent means ten minutes. */
+  candidateCheck?: StageCommandTimeout;
   qualityWorkflow: string;
   /**
    * Branch the coding agent pushes, with `{issue}` and `{repo}`.
@@ -438,6 +449,15 @@ export function loadPack(path: string): ProjectPack {
     throw new Error(`${path} check workflow needs forge github`);
   }
   if (!raw.qualityCommand?.trim()) throw new Error(`${path} needs qualityCommand`);
+  if (raw.candidateCheckCommand !== undefined &&
+    (typeof raw.candidateCheckCommand !== "string" || !raw.candidateCheckCommand.trim())) {
+    throw new Error(`${path} candidateCheckCommand must be non-empty`);
+  }
+  if (raw.candidateCheckCommand === undefined && raw.candidateCheck !== undefined) {
+    throw new Error(`${path} candidateCheck needs candidateCheckCommand`);
+  }
+  if (raw.candidateCheckCommand !== undefined) raw.candidateCheckCommand = raw.candidateCheckCommand.trim();
+  raw.candidateCheck = loadCommandTimeout(raw.candidateCheck, path, 0, "candidateCheck");
   raw.status = { ...defaultStatus(), ...raw.status };
   raw.qualityWorkflow = raw.qualityWorkflow || "quality";
   raw.connectors = raw.connectors ?? [];
@@ -698,10 +718,10 @@ function loadCommandTimeout(
   value: unknown,
   path: string,
   index: number,
-  name: "promote" | "verify" | "continue" | "fixture" | "preflight",
+  name: "promote" | "verify" | "continue" | "fixture" | "preflight" | "candidateCheck",
 ): { timeoutMs: number } | undefined {
   if (value === undefined) return undefined;
-  const where = `${path} promotionStages[${index}].${name}`;
+  const where = name === "candidateCheck" ? `${path} candidateCheck` : `${path} promotionStages[${index}].${name}`;
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${where} must be an object`);
   const record = value as Record<string, unknown>;
   if (Object.keys(record).some((key) => key !== "timeoutMs")) throw new Error(`${where} only allows timeoutMs`);

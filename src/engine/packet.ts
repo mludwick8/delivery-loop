@@ -24,6 +24,12 @@ export type AcceptanceCriterion = {
   stages?: string[];
   /** Repo names this criterion applies to. Omitted means every repo that stage landed. */
   repos?: string[];
+  /**
+   * What this criterion's check must do on the app as it is now, before this change lands.
+   * `pass`: the criterion covers behavior that already exists. `fail`: it covers new behavior.
+   * Omitted means the criterion is not checked before landing.
+   */
+  baseline?: "pass" | "fail";
 };
 
 export type WorkOrder = {
@@ -129,12 +135,13 @@ function acceptanceCriteria(text: string): AcceptanceCriterion[] | null {
   const divider = cells(rows[1] ?? "");
   const extra = headers.slice(3);
   if (rows.length < 3 || headers.slice(0, 3).join(",") !== "id,text,source" ||
-    extra.some((name, index) => (name !== "stages" && name !== "repos") || extra.indexOf(name) !== index) ||
+    extra.some((name, index) => (name !== "stages" && name !== "repos" && name !== "baseline") || extra.indexOf(name) !== index) ||
     divider.length !== headers.length || divider.some((cell) => !/^:?-{3,}:?$/.test(cell))) return null;
   const criteria: AcceptanceCriterion[] = [];
   const ids = new Set<string>();
   const stagesIndex = headers.indexOf("stages");
   const reposIndex = headers.indexOf("repos");
+  const baselineIndex = headers.indexOf("baseline");
   for (const row of rows.slice(2)) {
     const values = cells(row);
     const id = values[0]?.replace(/^`|`$/g, "").trim() ?? "";
@@ -152,6 +159,11 @@ function acceptanceCriteria(text: string): AcceptanceCriterion[] | null {
       const names = scopeNames(values[reposIndex] ?? "");
       if (!names) return null;
       if (names.length) criterion.repos = names;
+    }
+    if (baselineIndex >= 0) {
+      const expectation = (values[baselineIndex] ?? "").replace(/^`|`$/g, "").trim().toLowerCase();
+      if (expectation && expectation !== "pass" && expectation !== "fail") return null;
+      if (expectation) criterion.baseline = expectation;
     }
     ids.add(key);
     criteria.push(criterion);

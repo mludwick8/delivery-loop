@@ -282,3 +282,51 @@ The prompt says BUILDABLE, NEEDS DIAGNOSIS.
     assert.equal(invariantExists("# none\n", "billing/commission-resolution", root, []), false);
   });
 });
+
+describe("baseline column", () => {
+  const order = (table: string) => [
+    "**Repos:** `api`",
+    "**Allowlist:** `api/src/pay.ts`",
+    "**Invariant:** `charges-are-idempotent`",
+    "**Decision:** Extend the charge handler.",
+    "**Symbols:** `api/src/pay.ts#charge`",
+    "**Validation:** `npm test`",
+    "**Stop:** One charge path remains.",
+    "## Acceptance criteria",
+    table,
+  ].join("\n");
+
+  it("reads pass and fail, and leaves an empty cell without an expectation", () => {
+    const parsed = parseWorkOrder(order([
+      "| ID | Text | Source | Baseline |",
+      "| --- | --- | --- | --- |",
+      "| kept | Existing behavior. | Issue | pass |",
+      "| added | New behavior. | Issue | `fail` |",
+      "| plain | Not checked early. | Issue | |",
+    ].join("\n")));
+    assert.deepEqual(parsed?.criteria.map((row) => row.baseline), ["pass", "fail", undefined]);
+  });
+
+  it("rejects an unknown expectation and a repeated column", () => {
+    const rows = (value: string) => [
+      "| ID | Text | Source | Baseline |",
+      "| --- | --- | --- | --- |",
+      `| a | Text. | Issue | ${value} |`,
+    ].join("\n");
+    assert.equal(parseWorkOrder(order(rows("sometimes"))), null);
+    assert.equal(parseWorkOrder(order([
+      "| ID | Text | Source | Baseline | Baseline |",
+      "| --- | --- | --- | --- | --- |",
+      "| a | Text. | Issue | pass | pass |",
+    ].join("\n"))), null);
+  });
+
+  it("reads it together with Stages and Repos in any order", () => {
+    const parsed = parseWorkOrder(order([
+      "| ID | Text | Source | Baseline | Stages | Repos |",
+      "| --- | --- | --- | --- | --- | --- |",
+      "| a | Text. | Issue | fail | dev | api |",
+    ].join("\n")));
+    assert.deepEqual(parsed?.criteria[0], { id: "a", text: "Text.", source: "Issue", baseline: "fail", stages: ["dev"], repos: ["api"] });
+  });
+});

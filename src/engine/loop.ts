@@ -59,6 +59,7 @@ import {
   parseOutsideGrant,
   parsePriorRequest,
   parseVerdict,
+  verdictForGround,
   parseWorkOrder,
   priorRequestBlocksBuild,
   repoNames,
@@ -72,9 +73,7 @@ import {
 } from "./quality-cause.js";
 import {
   failureTypeForHealKey,
-  healCapFor,
   HealExhaustedError,
-  healExhaustedNotice,
   healVerdict,
   ownerHealPrompt,
   ownerHealOutcome,
@@ -450,7 +449,8 @@ const GENERIC_GROUND = [
   "Check the ticket against the code. Do not edit files. Do not call the tracker.",
   "Reply with one handoff:",
   "<!-- GROUNDING_HANDOFF",
-  "VERDICT: BUILDABLE | NEEDS DIAGNOSIS | NEEDS RESCOPE | WRONG DIAGNOSIS | ALREADY SHIPPED",
+  "VERDICT: BUILDABLE | NEEDS DIAGNOSIS | NEEDS RESCOPE | WRONG DIAGNOSIS | ALREADY SHIPPED | DUPLICATE",
+  "DUPLICATE when **RING join:** names another open ticket for this same incident. Title wording is not the key.",
   "COMMENT:",
   "BUILD_PACKET:",
   "**Repos:** `name`",
@@ -517,6 +517,7 @@ function groundPrompt(ticket: Ticket, deps: LoopDeps): string {
     "A cited query is the start of the investigation. While two records disagree, the verdict stays NEEDS DIAGNOSIS. A code change waits until a probe shows the outside system did what we asked and this repository's code did something else.",
     "**Evidence:** not-applicable means nothing is already wrong. not-applicable is unfinished when a live system was read. A cited query without a killed alternative stays in intake.",
     "Every BUILDABLE handoff includes **Journey evidence:** recorded | not-applicable | blocked.",
+    "A criterion is an outcome a person finishes on that journey. The proof performs that outcome. Showing that the reported symptom is gone is not that proof.",
     "not-applicable means the done-state is not a journey a person walks.",
     `recorded means the done-state includes journey proof. Web proof is an https recording or screenshot URL (png, jpg, jpeg, webp, gif, mp4, webm, mov, or an /artifacts/ URL) in the build receipt. The build handoff includes that raw URL in backticks and omits the **Journey proof:** prefix; the configured journey command prints the prefix. Mobile proof is **Journey proof:** a route test on the exact landed commit, \`repo/path_test.dart\` or \`repo/path.test.ts\`, whose path matches \`${deps.pack.journeySpec?.trim() || DEFAULT_JOURNEY_SPEC}\`. A sentence that names no token is not proof. A PostHog replay or embedded link on posthog.com counts. A presigned link that expires does not. A spec outside that pattern stays in intake. If the route test is not on the landed commit, the engine checks configured delivery-stage refs (or the repo trunk when refs are not configured); promotion receipts remain bound to the exact landed SHAs and criteria revision.`,
     "blocked means this run did not produce the proof. The build still verifies it, and the ticket stays off complete until the proof is real. A missing line stays in intake. not-applicable is the only line that skips the walk.",
@@ -544,6 +545,7 @@ function designPromptLines(ticket: Ticket, deps: LoopDeps): string {
 function journeyWalkText(spec: string): string {
   return [
     "When the handoff says **Journey evidence:** recorded or blocked, this build walk is the verification.",
+    "A criterion is an outcome a person finishes on that journey. The proof performs that outcome. Showing that the reported symptom is gone is not that proof.",
     "Use the computer on this agent. Open the running build that contains this change.",
     "A web journey publishes one durable https URL: a screenshot or a short video of the done state ending in png, jpg, jpeg, webp, gif, mp4, webm, or mov, a URL whose path contains /artifacts/, or a PostHog replay or embedded link on posthog.com.",
     "Put that raw URL in backticks in BUILD_HANDOFF and omit only the **Journey proof:** prefix; the journey command prints that prefix.",
@@ -1001,7 +1003,7 @@ async function runHeldTicket(
     };
   }
 
-  const verdict: Verdict | null = parseVerdict(ground.text);
+  const verdict: Verdict | null = verdictForGround(ticket.identifier, ground.text);
   if (verdict !== "BUILDABLE") {
     await deps.tracker.comment(
       ticket.identifier,
@@ -3580,19 +3582,8 @@ function healAlready(deps: LoopDeps, ticket: Ticket, key: string): boolean {
  * One edit of the owner of a step that returned no.
  * A second call for the same key does not start a worker.
  * The page stops so the next page checks out the edited trunk.
+ * Earlier attempts do not take the ticket out of the loop.
  */
-function ownerHealMarkerType(body: string): string | null {
-  try {
-    const parsed: unknown = JSON.parse(body);
-    if (parsed && typeof parsed === "object" && "type" in parsed && typeof parsed.type === "string") {
-      return parsed.type;
-    }
-  } catch {
-    return null;
-  }
-  return null;
-}
-
 async function applyOwnerHeal(
   deps: LoopDeps,
   ticket: Ticket,
@@ -3601,23 +3592,6 @@ async function applyOwnerHeal(
 ): Promise<HealVerdict> {
   if (healAlready(deps, ticket, key)) return "wait";
   const type = failureTypeForHealKey(key);
-  const state = await readDeliveryState(deps, ticket);
-  const attempts = state.markers.filter(
-    (marker) => marker.kind === "owner-heal" && ownerHealMarkerType(marker.body) === type,
-  );
-  const cap = healCapFor(deps.pack.heal, type);
-  if (attempts.length >= cap) {
-    if (!state.markers.some((marker) => marker.kind === "heal-exhausted")) {
-      const stopped = {
-        kind: "heal-exhausted",
-        body: type,
-        createdAt: new Date(deps.nowMs ?? Date.now()).toISOString(),
-      };
-      await writeDeliveryState(deps, ticket, { ...state, markers: [...state.markers, stopped] });
-      await deps.tracker.comment(ticket.identifier, healExhaustedNotice(type, reason));
-    }
-    throw new HealExhaustedError(type);
-  }
   const home = agentHome(deps.pack);
   const prompt = ownerHealPrompt({
     reason,
@@ -4314,7 +4288,7 @@ async function waitForQuality(
 /**
  * One predicate for sweep and for a single-ticket deliver.
  * A resume, a pending check, or an owner edit ends this page and the runner
- * starts the next one. A heal that has reached its cap does not.
+ * starts the next one. A repeated failure stays in that chain.
  */
 export function needsNextPage(results: TicketResult[]): boolean {
   return results.some(

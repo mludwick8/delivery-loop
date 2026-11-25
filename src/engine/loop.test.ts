@@ -614,6 +614,8 @@ describe("loop", () => {
     assert.match(prompt, /Normalize every acceptance criterion into one table/);
     assert.match(prompt, /Build and stage verification reuse the same IDs and text/);
     assert.match(prompt, /Journey evidence/);
+    assert.match(prompt, /A criterion is an outcome a person finishes on that journey/);
+    assert.match(prompt, /Showing that the reported symptom is gone is not that proof/);
     assert.match(prompt, /Land repos: api/);
     assert.match(prompt, /directory the agent was started in is not a land repo/);
     assert.match(prompt, /The install owns the concrete proof/);
@@ -1251,6 +1253,19 @@ describe("loop", () => {
     assert.equal(env.state(), "Todo");
     assert.match(env.comments.join("\n"), /recording URL in the build receipt/);
     assert.equal(env.comments.some((body) => /LAND_WAIT|JOURNEY_RECEIPT|PROOF_ATTEMPT/.test(body)), false);
+  });
+
+  it("marks completion when a blocked ground's route test is on the merge commit", async () => {
+    const ground = BUILDABLE.replace(
+      "**Journey evidence:** not-applicable",
+      "**Journey evidence:** blocked\n**Journey proof:** `api/integration_test/signup_route_test.dart`",
+    );
+    const env = harness(ground);
+    env.deps.journeyFileAt = ({ repo, ref, path }) =>
+      repo === "api" && ref === "trunk" && path === "integration_test/signup_route_test.dart";
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "landed");
+    assert.equal(env.state(), "Dev Complete");
   });
 
   it("marks completion when the route test is on the merge commit", async () => {
@@ -3473,7 +3488,7 @@ describe("loop", () => {
     assert.equal(needsNextPage([result]), true);
   });
 
-  it("stops chaining when the missing-proof heal reaches its cap", async () => {
+  it("keeps healing a missing proof after earlier attempts", async () => {
     const ground = BUILDABLE.replace(
       "**Journey evidence:** not-applicable",
       "**Journey evidence:** recorded\n**Journey proof:** `api/test/pay.spec.ts`",
@@ -3496,11 +3511,9 @@ describe("loop", () => {
       return "**Heal:** wait";
     };
     const result = await runTicket(env.deps, ticket());
-    assert.equal(result.outcome, "heal-exhausted");
-    assert.equal(heals, 0);
-    assert.equal(needsNextPage([result]), false);
-    assert.equal(deliveryExitCode(result), 0);
-    assert.match(env.comments.join("\n"), /Stopped\./);
+    assert.equal(result.outcome, "journey-missing");
+    assert.equal(heals, 1);
+    assert.equal(needsNextPage([result]), true);
     assert.equal(env.state(), "Todo");
   });
 
@@ -3947,7 +3960,7 @@ describe("loop", () => {
     assert.equal(env.merged(), false);
   });
 
-  it("stops a red quality check when that failure type's cap is already spent", async () => {
+  it("heals a red quality check again after earlier attempts", async () => {
     const env = harness(BUILDABLE);
     const prompts: string[] = [];
     const start = env.deps.worker.start.bind(env.deps.worker);
@@ -3958,9 +3971,9 @@ describe("loop", () => {
     env.deps.pack = { ...pack, heal: { caps: { "quality-red": 0 } } };
     env.deps.forge.quality = async () => ({ state: "failure", detail: "quality failure" });
     const result = await runTicket(env.deps, ticket({ labels: ["heal-exhausted", "quality-red"] }));
-    assert.equal(result.outcome, "heal-exhausted");
-    assert.equal(needsNextPage([result]), false);
-    assert.equal(prompts.filter((prompt) => prompt.includes("Fix that owner")).length, 0);
+    assert.equal(result.outcome, "land-blocked");
+    assert.equal(needsNextPage([result]), true);
+    assert.equal(prompts.filter((prompt) => prompt.includes("Fix that owner")).length, 1);
   });
 
   it("keeps the stage command error in the failure", () => {

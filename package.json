@@ -1,6 +1,6 @@
 {
   "name": "@delivery-loop/cli",
-  "version": "2.2.32",
+  "version": "2.2.35",
   "description": "Autonomous ticket loop. Conduct rules, a durable runner, and swappable coding agents.",
   "type": "module",
   "bin": {
@@ -9,10 +9,7 @@
   "exports": {
     ".": "./src/cli/main.ts",
     "./engine/policy": "./src/engine/linear-harness-policy.ts",
-    "./schema/pack": "./src/schema/pack.ts",
-    "./engine/candidate-check": "./src/engine/candidate-check.ts",
-    "./adapters/jira-ticket": "./src/adapters/jira-ticket.ts",
-    "./adapters/workers": "./src/adapters/workers.ts"
+    "./schema/pack": "./src/schema/pack.ts"
   },
   "scripts": {
     "test": "tsx --test src/engine/*.test.ts src/cli/*.test.ts src/adapters/*.test.ts src/schema/*.test.ts src/connectors/*.test.ts"

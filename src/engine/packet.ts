@@ -12,6 +12,7 @@ export const VERDICTS = [
   "NEEDS RESCOPE",
   "WRONG DIAGNOSIS",
   "ALREADY SHIPPED",
+  "DUPLICATE",
 ] as const;
 
 export type Verdict = (typeof VERDICTS)[number];
@@ -96,6 +97,26 @@ export function parseVerdict(text: string): Verdict | null {
   const raw = (labeled?.[1] ?? "").trim().toUpperCase();
   if (raw && (VERDICTS as readonly string[]).includes(raw)) return raw as Verdict;
   return null;
+}
+
+const RING_JOIN_RE = /\*\*RING join:\*\*\s*(none|[A-Za-z]+-\d+)/i;
+
+/**
+ * Another open ticket named as the owner of this incident.
+ * Wording of the title is not the key. `none` and this ticket's own id are not foreign.
+ */
+export function foreignRingJoin(text: string, identifier: string): string | null {
+  const raw = text.match(RING_JOIN_RE)?.[1] ?? "";
+  if (!raw || raw.toLowerCase() === "none") return null;
+  const target = raw.toUpperCase();
+  if (target === identifier.trim().toUpperCase()) return null;
+  return target;
+}
+
+/** A foreign RING join cancels this card. The named ticket stays the owner. */
+export function verdictForGround(identifier: string, text: string): Verdict | null {
+  if (foreignRingJoin(text, identifier)) return "DUPLICATE";
+  return parseVerdict(text);
 }
 
 function packetBody(text: string): string {
@@ -396,7 +417,9 @@ export function parseJourneyProofs(text: string, journeySpec?: string): JourneyP
 }
 
 /**
- * `recorded` is proven when every cited proof is real.
+ * `recorded` and `blocked` are proven when every cited proof is real.
+ * `blocked` means the grounding run had not published the token yet. The build
+ * receipt is that token, and the file check is the same one `recorded` uses.
  * A recording URL is in the build receipt. A route test is on the commit and matches `journeySpec`.
  * A spec outside that pattern is not proof. `not-applicable` is proven.
  */
@@ -408,7 +431,7 @@ export function journeyEvidenceProven(
 ): boolean {
   const evidence = parseJourneyEvidence(declared);
   if (evidence === "not-applicable") return true;
-  if (evidence !== "recorded") return false;
+  if (evidence !== "recorded" && evidence !== "blocked") return false;
   const proofs = parseJourneyProofs(`${declared}\n${receipt}`, journeySpec);
   if (proofs.length === 0) return false;
   return proofs.every((proof) => {
@@ -430,7 +453,7 @@ export function parkStateForVerdict(input: {
   /** True when recorded journey proof is already on the trunk or in the audit receipt. */
   journeyProven?: boolean | null;
 }): string | null {
-  if (input.verdict === "WRONG DIAGNOSIS") return "Canceled";
+  if (input.verdict === "WRONG DIAGNOSIS" || input.verdict === "DUPLICATE") return "Canceled";
   if (input.verdict === "NEEDS RESCOPE") {
     const cited =
       /\*\*Harness packet:\*\*/i.test(input.text) ||

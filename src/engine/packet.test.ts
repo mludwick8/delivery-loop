@@ -20,6 +20,8 @@ import {
   investigationBlocksBuild,
   priorRequestBlocksBuild,
   parkStateForVerdict,
+  foreignRingJoin,
+  verdictForGround,
 } from "./packet.ts";
 
 const PACKET = `
@@ -145,6 +147,22 @@ describe("journey evidence", () => {
     assert.equal(journeyEvidenceProven(declared, declared, () => false), false);
   });
 
+  it("accepts a blocked line when the route test is on the commit", () => {
+    const declared =
+      "**Journey evidence:** blocked\n**Journey proof:** `operator-app/test/e2e/create_booking_client_name_lookup_journey_test.dart`";
+    assert.equal(
+      journeyEvidenceProven(
+        declared,
+        declared,
+        (repo, path) =>
+          repo === "operator-app" && path === "test/e2e/create_booking_client_name_lookup_journey_test.dart",
+        "{e2e,integration_test,journey,test/e2e}/**",
+      ),
+      true,
+    );
+    assert.equal(journeyEvidenceProven(declared, declared, () => false, "{e2e,integration_test,journey,test/e2e}/**"), false);
+  });
+
   it("accepts a journey spec and leaves an api unit spec out", () => {
     const text = [
       "**Journey proof:** `api/test/pay.spec.ts`",
@@ -173,6 +191,24 @@ describe("journey evidence", () => {
         text: text.replace("recorded", "not-applicable"),
       }),
       "Delivery Complete",
+    );
+  });
+
+  it("cancels a card that names another ticket as the incident owner", () => {
+    const text = "**Verdict:** BUILDABLE\n**RING join:** QUI-1900\n";
+    assert.equal(foreignRingJoin(text, "QUI-1901"), "QUI-1900");
+    assert.equal(foreignRingJoin(text, "QUI-1900"), null);
+    assert.equal(foreignRingJoin("**RING join:** none", "QUI-1901"), null);
+    assert.equal(verdictForGround("QUI-1901", text), "DUPLICATE");
+    assert.equal(parseVerdict("**Verdict:** DUPLICATE\n"), "DUPLICATE");
+    assert.equal(
+      parkStateForVerdict({
+        verdict: "DUPLICATE",
+        text,
+        priorComments: [],
+        completeStatus: "Deployed to Dev",
+      }),
+      "Canceled",
     );
   });
 

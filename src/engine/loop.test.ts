@@ -358,7 +358,7 @@ function routeGround(): string {
 }
 
 describe("loop", () => {
-  it("reserves malformed owner replies before dispatch and stops at the durable cap", async () => {
+  it("records a malformed owner reply as an attempt and keeps the ticket in the loop", async () => {
     const env = harness(BUILDABLE);
     env.deps.pack = { ...pack, check: "command", runner: "local", heal: { maxAttempts: 2 } };
     env.deps.ciFixMax = 1;
@@ -366,19 +366,17 @@ describe("loop", () => {
     env.deps.runCommand = () => ({ status: 1 });
     let dispatches = 0;
     env.deps.ownerHeal = async () => { dispatches += 1; return undefined; };
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       const invalid = await runTicket(env.deps, ticket());
       assert.match(invalid.detail, /no outcome/, JSON.stringify({ invalid, dispatches }));
       const reservations = env.deliveryState().markers.filter((marker) => marker.kind === "owner-heal");
-      assert.equal(reservations.length, attempt + 1);
+      assert.equal(reservations.length, attempt + 1, "each attempt is recorded before dispatch");
       assert(reservations.every((marker) => JSON.parse(marker.body).status === "started"));
       assert.equal(env.merged(), false);
       assert.equal(env.state(), "Todo");
     }
-    const exhausted = await runTicket(env.deps, ticket());
-    assert.equal(exhausted.outcome, "heal-exhausted");
-    assert.equal(dispatches, 2);
-    assert.equal(env.deliveryState().markers.filter((marker) => marker.kind === "owner-heal").length, 2);
+    assert.equal(dispatches, 3, "the count is a record and never takes the ticket out of the loop");
+    assert.equal(env.deliveryState().markers.some((marker) => marker.kind === "heal-exhausted"), false);
   });
 
   it("reuses a durable owner candidate without another model and updates the native cached release", async () => {

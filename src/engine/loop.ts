@@ -3578,6 +3578,18 @@ function healAlready(deps: LoopDeps, ticket: Ticket, key: string): boolean {
   return deps.pageControl?.healed.includes(key) === true || rememberedVerdict(deps, key) !== undefined;
 }
 
+function ownerHealMarkerType(body: string): string | null {
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (parsed && typeof parsed === "object" && "type" in parsed && typeof parsed.type === "string") {
+      return parsed.type;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 /**
  * One edit of the owner of a step that returned no.
  * A second call for the same key does not start a worker.
@@ -3592,6 +3604,10 @@ async function applyOwnerHeal(
 ): Promise<HealVerdict> {
   if (healAlready(deps, ticket, key)) return "wait";
   const type = failureTypeForHealKey(key);
+  const state = await readDeliveryState(deps, ticket);
+  const attempts = state.markers.filter(
+    (marker) => marker.kind === "owner-heal" && ownerHealMarkerType(marker.body) === type,
+  );
   const home = agentHome(deps.pack);
   const prompt = ownerHealPrompt({
     reason,

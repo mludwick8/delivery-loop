@@ -366,3 +366,42 @@ describe("baseline column", () => {
     assert.deepEqual(parsed?.criteria[0], { id: "a", text: "Text.", source: "Issue", baseline: "fail", stages: ["dev"], repos: ["api"] });
   });
 });
+
+describe("effects column", () => {
+  const order = (table: string) => [
+    "**Repos:** `api`",
+    "**Allowlist:** `api/src/pay.ts`",
+    "**Invariant:** `charges-are-idempotent`",
+    "**Decision:** Extend the charge handler.",
+    "**Symbols:** `api/src/pay.ts#charge`",
+    "**Validation:** `npm test`",
+    "**Stop:** One charge path remains.",
+    "## Acceptance criteria",
+    table,
+  ].join("\n");
+
+  it("reads read and write, and leaves an empty cell as the default", () => {
+    const parsed = parseWorkOrder(order([
+      "| ID | Text | Source | Effects |",
+      "| --- | --- | --- | --- |",
+      "| a | Observes. | Issue | read |",
+      "| b | Uploads. | Issue | `write` |",
+      "| c | Plain. | Issue | |",
+    ].join("\n")));
+    assert.deepEqual(parsed?.criteria.map((row) => row.effects), ["read", "write", undefined]);
+  });
+
+  it("rejects an unknown value and reads it with Baseline, Stages and Repos in any order", () => {
+    assert.equal(parseWorkOrder(order([
+      "| ID | Text | Source | Effects |",
+      "| --- | --- | --- | --- |",
+      "| a | Text. | Issue | destroy |",
+    ].join("\n"))), null);
+    const parsed = parseWorkOrder(order([
+      "| ID | Text | Source | Effects | Baseline | Stages | Repos |",
+      "| --- | --- | --- | --- | --- | --- | --- |",
+      "| a | Text. | Issue | write | fail | dev | api |",
+    ].join("\n")));
+    assert.deepEqual(parsed?.criteria[0], { id: "a", text: "Text.", source: "Issue", effects: "write", baseline: "fail", stages: ["dev"], repos: ["api"] });
+  });
+});

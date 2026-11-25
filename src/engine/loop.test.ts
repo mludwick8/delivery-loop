@@ -2576,6 +2576,68 @@ describe("loop", () => {
 
     const report = (results: { id: string; passed: boolean }[]) => ({ status: 0, stdout: `installing\n${JSON.stringify({ outcome: "checked", results })}\n` });
 
+    const WRITES = BUILDABLE.replace(
+      "| ID | Text | Source |\n| --- | --- | --- |\n| single-charge | Preserve one charge path. | Issue description |",
+      "| ID | Text | Source | Effects |\n| --- | --- | --- | --- |\n| single-charge | Preserve one charge path. | Issue description | |\n| upload-file | Upload a file. | Issue description | write |",
+    );
+    assert.notEqual(WRITES, BUILDABLE);
+
+    it("never accepts a write criterion without a fixture lifecycle to clean up after it", async () => {
+      const f = fixture(undefined, () => report([]), WRITES);
+      try {
+        const result = await runTicket(f.env.deps, ticket());
+        assert.equal(result.outcome, "quality-failed");
+        assert.match(result.detail, /^effects: criteria upload-file declare writes but a stage they apply to has no fixtureCommand/);
+        assert.equal(f.events.includes("land"), false, "nothing lands");
+      } finally {
+        f.cleanup();
+      }
+    });
+
+    it("lands a write criterion once its stage owns a fixture lifecycle, and tells the build worker what a write means", async () => {
+      const f = fixture(undefined, () => report([]), WRITES);
+      try {
+        const [stage] = f.env.deps.pack.promotionStages;
+        f.env.deps.pack = { ...f.env.deps.pack, promotionStages: [{ ...stage!, fixtureCommand: "fixture" }] };
+        const prompts: string[] = [];
+        const start = f.env.deps.worker.start.bind(f.env.deps.worker);
+        f.env.deps.worker.start = async (input) => {
+          prompts.push(input.prompt);
+          return start(input);
+        };
+        await runTicket(f.env.deps, ticket());
+        assert.ok(f.events.includes("land"));
+        const build = prompts.find((prompt) => prompt.includes("Acceptance matrix for implementation"));
+        assert.ok(build?.includes("| ID | Text | Source | Effects |"), "the matrix carries the Effects column");
+        assert.match(build ?? "", /Effects is write is checked by a verifier that lets it change data, but only data it created itself/);
+      } finally {
+        f.cleanup();
+      }
+    });
+
+    it("restricts a write criterion to the stages it names", async () => {
+      const ground = WRITES.replace(
+        "| ID | Text | Source | Effects |\n| --- | --- | --- | --- |\n| single-charge | Preserve one charge path. | Issue description | |\n| upload-file | Upload a file. | Issue description | write |",
+        "| ID | Text | Source | Stages | Effects |\n| --- | --- | --- | --- | --- |\n| single-charge | Preserve one charge path. | Issue description | delivery, other | |\n| upload-file | Upload a file. | Issue description | delivery | write |",
+      );
+      assert.notEqual(ground, WRITES);
+      const f = fixture(undefined, () => report([]), ground);
+      try {
+        const [first] = f.env.deps.pack.promotionStages;
+        f.env.deps.pack = {
+          ...f.env.deps.pack,
+          promotionStages: [
+            { ...first!, fixtureCommand: "fixture" },
+            { ...first!, id: "other", target: "other-target", promoteCommand: "promote-other", verifyCommand: "verify-other" },
+          ],
+        };
+        await runTicket(f.env.deps, ticket());
+        assert.ok(f.events.includes("land"), "the write criterion applies only to the stage that has a fixture command");
+      } finally {
+        f.cleanup();
+      }
+    });
+
     it("lands only after every declared baseline behaves as declared", async () => {
       const f = fixture("candidate-check", () => report([{ id: "single-charge", passed: true }, { id: "new-refund", passed: false }]));
       try {

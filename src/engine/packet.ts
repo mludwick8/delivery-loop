@@ -31,6 +31,11 @@ export type AcceptanceCriterion = {
    * Omitted means the criterion is not checked before landing.
    */
   baseline?: "pass" | "fail";
+  /**
+   * What the criterion's check may do to the system it verifies. `write` means it changes data
+   * and needs a fixture lifecycle to undo that. Omitted means `read`.
+   */
+  effects?: "read" | "write";
 };
 
 export type WorkOrder = {
@@ -156,13 +161,14 @@ function acceptanceCriteria(text: string): AcceptanceCriterion[] | null {
   const divider = cells(rows[1] ?? "");
   const extra = headers.slice(3);
   if (rows.length < 3 || headers.slice(0, 3).join(",") !== "id,text,source" ||
-    extra.some((name, index) => (name !== "stages" && name !== "repos" && name !== "baseline") || extra.indexOf(name) !== index) ||
+    extra.some((name, index) => (name !== "stages" && name !== "repos" && name !== "baseline" && name !== "effects") || extra.indexOf(name) !== index) ||
     divider.length !== headers.length || divider.some((cell) => !/^:?-{3,}:?$/.test(cell))) return null;
   const criteria: AcceptanceCriterion[] = [];
   const ids = new Set<string>();
   const stagesIndex = headers.indexOf("stages");
   const reposIndex = headers.indexOf("repos");
   const baselineIndex = headers.indexOf("baseline");
+  const effectsIndex = headers.indexOf("effects");
   for (const row of rows.slice(2)) {
     const values = cells(row);
     const id = values[0]?.replace(/^`|`$/g, "").trim() ?? "";
@@ -185,6 +191,11 @@ function acceptanceCriteria(text: string): AcceptanceCriterion[] | null {
       const expectation = (values[baselineIndex] ?? "").replace(/^`|`$/g, "").trim().toLowerCase();
       if (expectation && expectation !== "pass" && expectation !== "fail") return null;
       if (expectation) criterion.baseline = expectation;
+    }
+    if (effectsIndex >= 0) {
+      const effects = (values[effectsIndex] ?? "").replace(/^`|`$/g, "").trim().toLowerCase();
+      if (effects && effects !== "read" && effects !== "write") return null;
+      if (effects) criterion.effects = effects;
     }
     ids.add(key);
     criteria.push(criterion);

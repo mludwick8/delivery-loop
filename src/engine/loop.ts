@@ -20,6 +20,7 @@ import {
   figmaTokenValue,
   ticketFigmaUrls,
 } from "./design-gate.ts";
+import { effectsProblem, writeCriteria } from "./effects.ts";
 import { baselineCriteria, evaluateBaseline, parseCandidateCheckOutput, type CandidateCheckInput } from "./candidate-check.ts";
 import { releaseVersionFromTag } from "./engine-heal.ts";
 import { selectIntakeStarts, type IntakeCandidate } from "./intake-parallel.ts";
@@ -467,7 +468,8 @@ function criteriaMatrix(criteria: readonly AcceptanceCriterion[]): string {
   const stages = criteria.some((row) => row.stages && row.stages.length > 0);
   const repos = criteria.some((row) => row.repos && row.repos.length > 0);
   const baseline = criteria.some((row) => row.baseline);
-  const head = ["ID", "Text", "Source", ...(stages ? ["Stages"] : []), ...(repos ? ["Repos"] : []), ...(baseline ? ["Baseline"] : [])];
+  const effects = criteria.some((row) => row.effects);
+  const head = ["ID", "Text", "Source", ...(stages ? ["Stages"] : []), ...(repos ? ["Repos"] : []), ...(baseline ? ["Baseline"] : []), ...(effects ? ["Effects"] : [])];
   const line = (cells: string[]) => `| ${cells.join(" | ")} |`;
   return [
     "## Acceptance criteria",
@@ -480,6 +482,7 @@ function criteriaMatrix(criteria: readonly AcceptanceCriterion[]): string {
       ...(stages ? [row.stages?.join(", ") ?? ""] : []),
       ...(repos ? [row.repos?.join(", ") ?? ""] : []),
       ...(baseline ? [row.baseline ?? ""] : []),
+      ...(effects ? [row.effects ?? ""] : []),
     ])),
   ].join("\n");
 }
@@ -556,6 +559,15 @@ function journeyWalkText(spec: string): string {
   ].join(" ");
 }
 
+function effectsText(criteria: readonly AcceptanceCriterion[]): string {
+  if (writeCriteria(criteria).length === 0) return "";
+  return [
+    "A criterion whose Effects is write is checked by a verifier that lets it change data, but only data it created itself.",
+    "Its check must create what it needs, name it so it can be told apart from real records, and never touch a record it did not create.",
+    "The runner removes what the check created. Do not delete, reset or edit anything else, and do not edit the verifier's runtime or its limits. If the check needs a change the verifier does not allow, say so in your handoff.",
+  ].join(" ");
+}
+
 function baselineText(criteria: readonly AcceptanceCriterion[]): string {
   if (baselineCriteria(criteria).length === 0) return "";
   return [
@@ -592,6 +604,7 @@ function buildPrompt(
     "Stay inside the allowlist. Run the validation commands.",
     journeyWalkText(deps.pack.journeySpec?.trim() || DEFAULT_JOURNEY_SPEC),
     baselineText(parseWorkOrder(orderText)?.criteria ?? []),
+    effectsText(parseWorkOrder(orderText)?.criteria ?? []),
     retry,
   ].filter((part) => part.length > 0).join("\n\n");
 }
@@ -1282,6 +1295,8 @@ async function runHeldTicket(
       return { identifier: ticket.identifier, outcome: "worker-failed", detail: "no branch" };
     }
   }
+  const unsafeEffects = effectsProblem(order.criteria, deps.pack.promotionStages);
+  if (unsafeEffects) return { identifier: ticket.identifier, outcome: "quality-failed", detail: `effects: ${unsafeEffects}` };
   const gated = await candidateGate(deps, ticket, landings, order.criteria);
   if (gated) return gated;
   if (deps.pack.landingStrategy === "fast-forward") {

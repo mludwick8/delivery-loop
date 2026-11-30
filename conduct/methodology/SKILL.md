@@ -17,6 +17,8 @@ Eligibility is either `{ mode: command, command: <client policy> }` or `{ mode: 
 
 `landingStrategy` is `pull-request` or `fast-forward`. `promotionStages` is an ordered list whose `id` and `target` are opaque strings. IDs and targets are unique; all `deliver` stages precede all `ship` stages. An empty list is an explicit local-only plan. The engine does not branch on names such as `dev`, `qa`, or `prod`.
 
+`deleteLandedBranches: true` (fast-forward only; absent keeps the branch) makes the engine delete the branch a landing consumed. The delete is conditional on the remote branch still pointing at the landed commit, so a branch that moved is kept. The engine never deletes a repo's trunk. A forge without `deleteBranch`, a refused delete, or any other failure is noted and never fails the ticket. A branch that was not landed is a failed attempt and is never the engine's to delete.
+
 ## Commands and authority
 
 - `audit` lists the configured intake and evaluates eligibility only. It does not start workers or call tracker state/comment/label writes, Git writes, forge writes, promotion, or ship operations.

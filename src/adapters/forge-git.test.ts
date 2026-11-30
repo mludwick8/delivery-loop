@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import { gitCheckoutDir, gitForge } from "./forge-git.ts";
@@ -149,6 +153,89 @@ describe("git forge", () => {
       "--porcelain",
       `--force-with-lease=refs/heads/main:${baseSha}`,
     ]);
+  });
+
+  it("deletes a landed branch only while it still points at the expected commit", async () => {
+    const sha = "a".repeat(40);
+    let remote = `${sha}\trefs/heads/delivery/api-1\n`;
+    let pushStatus = 0;
+    const calls: string[][] = [];
+    const forge = gitForge({
+      cwd: "/work",
+      checkoutDir: () => "/work/api",
+      run: (args) => {
+        calls.push(args);
+        if (args[0] === "ls-remote") return { status: 0, stdout: remote };
+        if (args[0] === "push") return { status: pushStatus, stdout: "" };
+        return { status: 0, stdout: "" };
+      },
+    });
+    const input = { repoUrl: "https://github.com/acme/api", branch: "delivery/api-1", expectedSha: sha };
+    assert.equal(await forge.deleteBranch!(input), "deleted");
+    assert.deepEqual(calls.at(-1), [
+      "push",
+      "--porcelain",
+      `--force-with-lease=refs/heads/delivery/api-1:${sha}`,
+      "origin",
+      ":refs/heads/delivery/api-1",
+    ]);
+
+    calls.length = 0;
+    remote = `${"c".repeat(40)}\trefs/heads/delivery/api-1\n`;
+    await assert.rejects(forge.deleteBranch!(input), /no longer matches expected sha/);
+    assert.equal(calls.some((args) => args[0] === "push"), false, "a moved branch is never deleted");
+
+    remote = "";
+    assert.equal(await forge.deleteBranch!(input), "absent");
+    assert.equal(calls.some((args) => args[0] === "push"), false);
+
+    remote = `${sha}\trefs/heads/delivery/api-1\n`;
+    pushStatus = 1;
+    await assert.rejects(forge.deleteBranch!(input), /may have moved/);
+
+    await assert.rejects(forge.deleteBranch!({ ...input, expectedSha: "abc" }), /full expected commit sha/);
+    await assert.rejects(forge.deleteBranch!({ ...input, branch: "" }), /needs a branch/);
+  });
+
+  it("really deletes a branch on a remote, and really refuses once it has moved", async () => {
+    const root = mkdtempSync(join(tmpdir(), "delivery-loop-delete-branch-"));
+    try {
+      const git = (cwd: string, ...args: string[]) => {
+        const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+        assert.equal(result.status, 0, result.stderr);
+        return result.stdout.trim();
+      };
+      const remote = join(root, "remote.git");
+      const work = join(root, "work");
+      mkdirSync(remote);
+      git(remote, "init", "--bare", "-b", "main");
+      git(root, "clone", remote, work);
+      git(work, "config", "user.email", "t@example.test");
+      git(work, "config", "user.name", "t");
+      writeFileSync(join(work, "a"), "1");
+      git(work, "add", "a");
+      git(work, "commit", "-m", "one");
+      git(work, "push", "origin", "main");
+      git(work, "push", "origin", "main:landed/one", "main:landed/two");
+      const first = git(work, "rev-parse", "HEAD");
+      writeFileSync(join(work, "a"), "2");
+      git(work, "commit", "-am", "two");
+      const second = git(work, "rev-parse", "HEAD");
+      git(work, "push", "origin", "HEAD:landed/two");
+      const forge = gitForge({ cwd: work, checkoutDir: () => work });
+      const input = (branch: string, expectedSha: string) => ({ repoUrl: "https://github.com/acme/api", branch, expectedSha });
+      const heads = () => git(work, "ls-remote", "--heads", "origin");
+
+      assert.equal(await forge.deleteBranch!(input("landed/one", first)), "deleted");
+      assert.ok(!heads().includes("landed/one"));
+      assert.equal(await forge.deleteBranch!(input("landed/one", first)), "absent");
+      await assert.rejects(forge.deleteBranch!(input("landed/two", first)), /no longer matches expected sha/);
+      assert.ok(heads().includes("landed/two"), "a branch that moved past the landed commit survives");
+      assert.equal(await forge.deleteBranch!(input("landed/two", second)), "deleted");
+      assert.ok(heads().includes("refs/heads/main"), "trunk is untouched");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("uses a nested clone when that repo is checked out", () => {

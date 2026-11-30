@@ -197,6 +197,17 @@ export type ForgeAdapter = {
     expectedBaseSha: string;
   }): Promise<string>;
   /**
+   * Delete a branch the engine has landed. The delete is conditional: it happens only while the
+   * remote branch still points at `expectedSha`, so a branch that moved since the landing is
+   * never lost. An already absent branch is not an error. Forges that cannot delete a branch omit
+   * this. The engine never asks to delete a repo's trunk.
+   */
+  deleteBranch?(input: {
+    repoUrl: string;
+    branch: string;
+    expectedSha: string;
+  }): Promise<"deleted" | "absent">;
+  /**
    * Pull requests for one head branch. Forges without a pull-request list omit this.
    */
   listPullRequests?(input: {

@@ -45,6 +45,15 @@ describe("pack requirements", () => {
     assert.throws(() => loadPack(write(base.replace("mode: none", "mode: command"))), /eligibility/);
   });
 
+  it("deletes landed branches only when asked, and only for fast-forward landings", () => {
+    const fastForward = base.replace("landingStrategy: pull-request", "landingStrategy: fast-forward");
+    assert.equal(loadPack(write(fastForward)).deleteLandedBranches, undefined, "the default keeps the branch");
+    assert.equal(loadPack(write(`${fastForward}deleteLandedBranches: true\n`)).deleteLandedBranches, true);
+    assert.equal(loadPack(write(`${fastForward}deleteLandedBranches: false\n`)).deleteLandedBranches, false);
+    assert.throws(() => loadPack(write(`${fastForward}deleteLandedBranches: yes please\n`)), /deleteLandedBranches is a boolean/);
+    assert.throws(() => loadPack(write(`${base}deleteLandedBranches: true\n`)), /applies to landingStrategy: fast-forward/);
+  });
+
   it("validates Jira configuration without embedding credentials", () => {
     const jira = base.replace("tracker: linear", "tracker: jira") + `jira:
   apiBaseUrl: https://jira.example.test

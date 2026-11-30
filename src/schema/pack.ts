@@ -325,6 +325,12 @@ export type ProjectPack = {
   invariantsFile: string;
   eligibility: Eligibility;
   landingStrategy: LandingStrategy;
+  /**
+   * After a fast-forward landing, delete the branch that was landed. It is deleted only while
+   * the remote branch still points at the landed commit, never a repo's trunk, and a failed
+   * delete is noted and does not fail the ticket. Absent means the branch is kept.
+   */
+  deleteLandedBranches?: boolean;
   promotionStages: PromotionStage[];
   status: {
     intake: string;
@@ -423,6 +429,14 @@ export function loadPack(path: string): ProjectPack {
   raw.eligibility = loadEligibility(raw.eligibility, path);
   if (raw.landingStrategy !== "pull-request" && raw.landingStrategy !== "fast-forward") {
     throw new Error(`${path} needs landingStrategy: pull-request or fast-forward`);
+  }
+  if (raw.deleteLandedBranches !== undefined) {
+    if (typeof raw.deleteLandedBranches !== "boolean") {
+      throw new Error(`${path} deleteLandedBranches is a boolean`);
+    }
+    if (raw.deleteLandedBranches && raw.landingStrategy !== "fast-forward") {
+      throw new Error(`${path} deleteLandedBranches applies to landingStrategy: fast-forward`);
+    }
   }
   if (!Array.isArray(raw.promotionStages)) {
     throw new Error(`${path} needs an explicit promotionStages list`);

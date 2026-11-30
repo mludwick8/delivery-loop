@@ -3302,6 +3302,27 @@ async function candidateGate(
   return null;
 }
 
+/**
+ * Delete the branches a fast-forward landing consumed. Each delete is conditional on the branch
+ * still pointing at the landed commit. A repo's trunk is never deleted. Cleanup is housekeeping:
+ * a forge that cannot delete, a branch that moved, or any failure is noted and the ticket goes on.
+ */
+export async function deleteLandedBranches(
+  deps: LoopDeps,
+  landed: readonly { repo: RepoSpec; branch: string; sha: string }[],
+): Promise<void> {
+  if (!deps.pack.deleteLandedBranches || !deps.forge.deleteBranch) return;
+  for (const row of landed) {
+    if (!row.branch || row.branch === row.repo.trunk) continue;
+    try {
+      const outcome = await deps.forge.deleteBranch({ repoUrl: row.repo.url, branch: row.branch, expectedSha: row.sha });
+      noteEngine(deps, outcome === "deleted" ? `deleted landed branch ${row.branch}` : `landed branch ${row.branch} already absent`);
+    } catch (error) {
+      noteEngine(deps, `kept landed branch ${row.branch}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+}
+
 async function landFastForward(
   deps: LoopDeps,
   ticket: Ticket,
@@ -3345,6 +3366,10 @@ async function landFastForward(
   }
   const landed = merged.map((row) => ({ repo: row.repo.name, sha: row.sha }));
   await writeMarker(deps, ticket, "landed-commits", JSON.stringify(landed));
+  await deleteLandedBranches(
+    deps,
+    candidates.map((candidate) => ({ repo: candidate.repo, branch: candidate.branch, sha: candidate.head })),
+  );
   for (const row of merged) {
     const quality = await waitForExactWorkflow(deps, row.repo, row.sha);
     if (quality.state !== "success") {
@@ -3744,6 +3769,7 @@ export async function landOwnerRepair(
     return marker;
   });
   await writeDeliveryState(deps, ticket, { ...state, markers });
+  await deleteLandedBranches(deps, [{ repo, branch: candidate.branch, sha: candidate.head }]);
 }
 
 function pauseLand(identifier: string, url: string, reason: string, tail = "The sweep continues with the next ticket."): TicketResult {

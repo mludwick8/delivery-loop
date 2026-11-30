@@ -10,7 +10,7 @@ import type { ContractEdge, ProjectPack, PromotionStage, RepoSpec } from "../sch
 import type { CompileProgramResult } from "./linear-harness-policy.ts";
 import { proofLinesFor } from "../../scripts/journey-proof.mjs";
 import { gitAskpassPath } from "./credentials.ts";
-import { auditEligibility, candidateFetchEnvironment, ciFixLimit, deliver, deliveryExitCode, formatTicketProgress, repoCheckoutDir, runTicket, ship, shipSweep, sortByPack, sweep, needsNextPage, stageCommandFailure, type LoopDeps, type StageVerifyInput } from "./loop.ts";
+import { auditEligibility, candidateFetchEnvironment, ciFixLimit, deleteLandedBranches, deliver, deliveryExitCode, formatTicketProgress, repoCheckoutDir, runTicket, ship, shipSweep, sortByPack, sweep, needsNextPage, stageCommandFailure, type LoopDeps, type StageVerifyInput } from "./loop.ts";
 import { classifyQualityCause } from "./quality-cause.ts";
 
 const pack: ProjectPack = {
@@ -2613,6 +2613,74 @@ describe("loop", () => {
       } finally {
         f.cleanup();
       }
+    });
+
+    describe("landed branch cleanup", () => {
+      async function land(options: { enabled?: boolean; fail?: boolean }) {
+        const f = fixture(undefined, () => report([]), BUILDABLE);
+        const deleted: { repoUrl: string; branch: string; expectedSha: string }[] = [];
+        f.env.deps.pack = { ...f.env.deps.pack, ...(options.enabled === undefined ? {} : { deleteLandedBranches: options.enabled }) };
+        f.env.deps.forge.deleteBranch = async (input) => {
+          deleted.push(input);
+          if (options.fail) throw new Error("branch protection forbids deleting it");
+          return "deleted";
+        };
+        const result = await runTicket(f.env.deps, ticket());
+        return { f, deleted, result };
+      }
+
+      it("deletes the branch it landed, conditional on the landed commit", async () => {
+        const { f, deleted, result } = await land({ enabled: true });
+        try {
+          assert.ok(f.events.includes("land"));
+          assert.equal(result.outcome, "quality-pending");
+          assert.deepEqual(deleted, [{ repoUrl: f.env.deps.pack.repos[0]!.url, branch: "delivery/api-1", expectedSha: f.candidateSha }]);
+          assert.ok(f.logs.some((line) => line.includes("deleted landed branch delivery/api-1")));
+        } finally {
+          f.cleanup();
+        }
+      });
+
+      it("keeps the branch unless the pack asks for deletion", async () => {
+        for (const enabled of [undefined, false]) {
+          const { f, deleted } = await land({ enabled });
+          try {
+            assert.ok(f.events.includes("land"));
+            assert.deepEqual(deleted, []);
+          } finally {
+            f.cleanup();
+          }
+        }
+      });
+
+      it("treats a failed delete as housekeeping: noted, never a failed ticket", async () => {
+        const { f, deleted, result } = await land({ enabled: true, fail: true });
+        try {
+          assert.equal(deleted.length, 1);
+          assert.equal(result.outcome, "quality-pending", "the landing goes on as if nothing had failed");
+          assert.ok(f.logs.some((line) => line.includes("kept landed branch delivery/api-1: branch protection forbids deleting it")));
+        } finally {
+          f.cleanup();
+        }
+      });
+
+      it("never deletes a repo's trunk", async () => {
+        const deleted: string[] = [];
+        const repo = { name: "api", url: "https://git.example/acme/api.git", trunk: "main" };
+        await deleteLandedBranches(
+          {
+            pack: { ...pack, deleteLandedBranches: true },
+            forge: { deleteBranch: async (input: { branch: string }) => { deleted.push(input.branch); return "deleted" as const; } },
+            engineLog: () => {},
+          } as never,
+          [
+            { repo, branch: "main", sha: "a".repeat(40) },
+            { repo, branch: "", sha: "a".repeat(40) },
+            { repo, branch: "feature/x", sha: "a".repeat(40) },
+          ],
+        );
+        assert.deepEqual(deleted, ["feature/x"]);
+      });
     });
 
     it("restricts a write criterion to the stages it names", async () => {

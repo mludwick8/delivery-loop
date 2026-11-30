@@ -19,6 +19,8 @@ Eligibility is either `{ mode: command, command: <client policy> }` or `{ mode: 
 
 `deleteLandedBranches: true` (fast-forward only; absent keeps the branch) makes the engine delete the branch a landing consumed. The delete is conditional on the remote branch still pointing at the landed commit, so a branch that moved is kept. The engine never deletes a repo's trunk. A forge without `deleteBranch`, a refused delete, or any other failure is noted and never fails the ticket. A branch that was not landed is a failed attempt and is never the engine's to delete.
 
+`services` lists what a run depends on: each has a `name`, a TCP `check` (`host`, `port`), an optional `start` command, an optional `startTimeoutMs` (default one minute) and an optional `keepaliveMs`. `deliver` and `sweep` bring up every service whose check fails before the first ticket, connect to each at its `keepaliveMs` while the run goes on, and stop only the services they started when it ends, whatever it returned. A service that is already up is never stopped. A service that is down and cannot be started fails the run with the tail of its log before any ticket is touched. The start command runs with the stage-command environment, so deployment credentials reach it and worker keys do not. `audit`, `ship` and a grounding-only run start nothing.
+
 ## Commands and authority
 
 - `audit` lists the configured intake and evaluates eligibility only. It does not start workers or call tracker state/comment/label writes, Git writes, forge writes, promotion, or ship operations.

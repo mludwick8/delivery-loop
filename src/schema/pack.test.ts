@@ -54,6 +54,33 @@ describe("pack requirements", () => {
     assert.throws(() => loadPack(write(`${base}deleteLandedBranches: true\n`)), /applies to landingStrategy: fast-forward/);
   });
 
+  it("declares services as a checked list of TCP endpoints with an optional start command", () => {
+    assert.equal(loadPack(write(base)).services, undefined);
+    const services = `services:
+  - name: dev-database
+    check: { host: 127.0.0.1, port: 5432 }
+    start: pnpm dev:tunnel
+    startTimeoutMs: 90000
+    keepaliveMs: 180000
+  - name: cache
+    check: { host: localhost, port: 6379 }
+`;
+    assert.deepEqual(loadPack(write(base + services)).services, [
+      { name: "dev-database", check: { host: "127.0.0.1", port: 5432 }, start: "pnpm dev:tunnel", startTimeoutMs: 90000, keepaliveMs: 180000 },
+      { name: "cache", check: { host: "localhost", port: 6379 } },
+    ]);
+    for (const [bad, message] of [
+      ["services: nope\n", /services is a list/],
+      ["services:\n  - { name: a, check: { host: h, port: 0 } }\n", /needs check/],
+      ["services:\n  - { name: a, check: { host: h, port: 99999 } }\n", /needs check/],
+      ["services:\n  - { name: 'a b', check: { host: h, port: 1 } }\n", /needs a name/],
+      ["services:\n  - { name: a, check: { host: h, port: 1 } }\n  - { name: a, check: { host: h, port: 2 } }\n", /repeats the service name a/],
+      ["services:\n  - { name: a, check: { host: h, port: 1 }, start: '  ' }\n", /start must be a non-empty command/],
+      ["services:\n  - { name: a, check: { host: h, port: 1 }, keepaliveMs: 0 }\n", /keepaliveMs must be a positive integer/],
+    ] as const)
+      assert.throws(() => loadPack(write(base + bad)), message);
+  });
+
   it("validates Jira configuration without embedding credentials", () => {
     const jira = base.replace("tracker: linear", "tracker: jira") + `jira:
   apiBaseUrl: https://jira.example.test

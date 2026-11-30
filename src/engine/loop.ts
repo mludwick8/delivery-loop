@@ -45,6 +45,7 @@ import {
   type DeliveryLeaseStamp,
 } from "./linear-harness-policy.js";
 import { confirmLandBranches, fetchTrunkTip, lookupRemoteHead, renderBranch } from "./land-branches.js";
+import { startServices, type ServiceRuntime } from "./services.ts";
 import {
   citedCommitShas,
   invariantExists,
@@ -106,6 +107,8 @@ export type LoopDeps = {
   processAlive?: (pid: number) => boolean;
   /** Override for tests. Default is `git ls-remote` for refs/heads/<branch>. */
   lookupHead?: (repoUrl: string, branch: string) => string | null;
+  /** Override for tests. Default opens real TCP connections and spawns real processes. */
+  serviceRuntime?: Partial<ServiceRuntime>;
   /** Override for tests. Default waits 30s between quality checks. */
   sleep?: (ms: number) => Promise<void>;
   qualityPollMs?: number;
@@ -4396,7 +4399,31 @@ async function intakeScope(deps: LoopDeps, ticket: Ticket): Promise<IntakeCandid
   return { id: ticket.identifier, repos: recordedLandRepos(deps, ticket) };
 }
 
+/**
+ * Run `run` with the pack's services up. They start before the first ticket, stay warm, and are
+ * stopped when it ends, whatever it returned. A service that cannot start fails the run here.
+ */
+async function withServices<T>(deps: LoopDeps, run: () => Promise<T>): Promise<T> {
+  const specs = deps.pack.services ?? [];
+  if (specs.length === 0) return run();
+  const running = await startServices(specs, {
+    cwd: deps.cwd ?? process.cwd(),
+    env: commandEnvironment(deps.pack, true),
+    runtime: deps.serviceRuntime,
+  });
+  for (const name of running.started) noteEngine(deps, `started service ${name}`);
+  try {
+    return await run();
+  } finally {
+    await running.stop();
+  }
+}
+
 export async function sweep(deps: LoopDeps): Promise<TicketResult[]> {
+  return withServices(deps, () => sweepTickets(deps));
+}
+
+async function sweepTickets(deps: LoopDeps): Promise<TicketResult[]> {
   await probeConfiguredCredentials(deps);
   if (!deps.pageControl) deps.pageControl = { stop: false, healed: [] };
   const settled = new Set<string>();
@@ -4557,6 +4584,15 @@ export async function auditEligibility(
 }
 
 export async function deliver(
+  deps: LoopDeps,
+  identifier: string,
+  opts?: { until?: "ground" },
+): Promise<TicketResult> {
+  // Grounding verifies nothing, so it has no use for the services verification needs.
+  return opts?.until ? deliverTicket(deps, identifier, opts) : withServices(deps, () => deliverTicket(deps, identifier, opts));
+}
+
+async function deliverTicket(
   deps: LoopDeps,
   identifier: string,
   opts?: { until?: "ground" },

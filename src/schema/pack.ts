@@ -5,7 +5,7 @@ import { Read } from "../engine/read.ts";
 
 import { GHA_HOSTED_PAGE_BUDGET_MINUTES } from "../engine/linear-harness-policy.ts";
 import { journeySpecPattern } from "../../scripts/journey-proof.mjs";
-
+import type { ServiceSpec } from "../engine/services.ts";
 /** Writes to `repos` are refused unless the token's GitHub login is `login`. */
 export type CommitActor = {
   login: string;
@@ -331,6 +331,11 @@ export type ProjectPack = {
    * delete is noted and does not fail the ticket. Absent means the branch is kept.
    */
   deleteLandedBranches?: boolean;
+  /**
+   * Services a run needs, started before the first ticket of `deliver` and `sweep`, kept warm
+   * while it runs, and stopped when it ends. See `ServiceSpec`.
+   */
+  services?: ServiceSpec[];
   promotionStages: PromotionStage[];
   status: {
     intake: string;
@@ -403,6 +408,42 @@ export function closedStates(pack: ProjectPack): string[] {
   return named.length > 0 ? named : ["Canceled", "Duplicate"];
 }
 
+function loadServices(value: unknown, path: string): ServiceSpec[] {
+  if (!Array.isArray(value)) throw new Error(`${path} services is a list`);
+  const names = new Set<string>();
+  return value.map((entry, index) => {
+    const where = `${path} services[${index}]`;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error(`${where} is a mapping`);
+    const raw = entry as Record<string, unknown>;
+    if (typeof raw.name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(raw.name)) {
+      throw new Error(`${where} needs a name of letters, digits, dot, dash or underscore`);
+    }
+    if (names.has(raw.name)) throw new Error(`${where} repeats the service name ${raw.name}`);
+    names.add(raw.name);
+    const check = raw.check as Record<string, unknown> | undefined;
+    if (!check || typeof check.host !== "string" || !check.host.trim() ||
+      !Number.isInteger(check.port) || (check.port as number) < 1 || (check.port as number) > 65535) {
+      throw new Error(`${where} needs check: { host, port }`);
+    }
+    if (raw.start !== undefined && (typeof raw.start !== "string" || !raw.start.trim())) {
+      throw new Error(`${where} start must be a non-empty command`);
+    }
+    for (const field of ["startTimeoutMs", "keepaliveMs"] as const) {
+      const number = raw[field];
+      if (number !== undefined && (!Number.isInteger(number) || (number as number) < 1)) {
+        throw new Error(`${where} ${field} must be a positive integer`);
+      }
+    }
+    return {
+      name: raw.name,
+      check: { host: check.host.trim(), port: check.port as number },
+      ...(raw.start !== undefined ? { start: (raw.start as string).trim() } : {}),
+      ...(raw.startTimeoutMs !== undefined ? { startTimeoutMs: raw.startTimeoutMs as number } : {}),
+      ...(raw.keepaliveMs !== undefined ? { keepaliveMs: raw.keepaliveMs as number } : {}),
+    };
+  });
+}
+
 export function loadPack(path: string): ProjectPack {
   const parsed = parse(readFileSync(path, "utf8")) as { schemaVersion?: unknown } | null;
   if (!parsed || parsed.schemaVersion !== 2) {
@@ -438,6 +479,7 @@ export function loadPack(path: string): ProjectPack {
       throw new Error(`${path} deleteLandedBranches applies to landingStrategy: fast-forward`);
     }
   }
+  if (raw.services !== undefined) raw.services = loadServices(raw.services, path);
   if (!Array.isArray(raw.promotionStages)) {
     throw new Error(`${path} needs an explicit promotionStages list`);
   }

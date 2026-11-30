@@ -820,6 +820,63 @@ describe("loop", () => {
     assert.equal(needsNextPage(results), false);
   });
 
+  describe("artifacts the ticket names", () => {
+    const attachment = { id: "1", filename: "mockup.png", mimeType: "image/png", sourceUrl: "https://example.test/mockup.png" };
+    const withArtifacts = (line: string) => BUILDABLE.replace("**Journey evidence:** not-applicable", `**Journey evidence:** not-applicable\n${line}`);
+
+    function grounding(text: string, tickets = [ticket({ attachments: [attachment] })]) {
+      const env = harness(text);
+      let starts = 0;
+      const start = env.deps.worker.start.bind(env.deps.worker);
+      env.deps.worker.start = async (input) => {
+        starts += 1;
+        return start(input);
+      };
+      env.deps.tracker.get = async () => tickets[0]!;
+      return { env, starts: () => starts, tickets };
+    }
+
+    it("keeps a BUILDABLE handoff in intake when the ticket has attachments it does not account for", async () => {
+      const { env } = grounding(BUILDABLE);
+      const result = await runTicket(env.deps, ticket({ attachments: [attachment] }));
+      assert.equal(result.outcome, "invalid-packet");
+      assert.equal(result.detail, "artifacts-missing");
+      assert.ok(env.comments.some((body) => body.includes("because the ticket has attachments")));
+    });
+
+    it("keeps it in intake when it says there are none and the tracker says there are some", async () => {
+      const { env } = grounding(withArtifacts("**Artifacts:** none"));
+      const result = await runTicket(env.deps, ticket({ attachments: [attachment] }));
+      assert.equal(result.detail, "artifacts-contradicted");
+    });
+
+    it("builds when the artifacts were inspected, and does not ask a ticket with none to say so", async () => {
+      const inspected = grounding(withArtifacts("**Artifacts:** inspected"));
+      const built = await runTicket(inspected.env.deps, ticket({ attachments: [attachment] }));
+      assert.notEqual(built.outcome, "invalid-packet");
+      const plain = grounding(BUILDABLE);
+      const none = await runTicket(plain.env.deps, ticket());
+      assert.notEqual(none.outcome, "invalid-packet", "a ticket with no attachments needs no line");
+    });
+
+    it("parks a ticket whose artifact could not be opened, names it, and spends nothing on a second page", async () => {
+      const { env, starts } = grounding(
+        "**Verdict:** NEEDS RESCOPE\n**Artifacts:** blocked https://claude.ai/artifact/abc cannot be opened; no export stands for it",
+      );
+      const first = await runTicket(env.deps, ticket({ attachments: [attachment] }));
+      assert.equal(first.outcome, "blocked");
+      assert.match(first.detail, /artifacts: https:\/\/claude\.ai\/artifact\/abc cannot be opened/);
+      assert.ok(env.comments.some((body) => body.includes("Grounding could not inspect: https://claude.ai/artifact/abc")));
+      assert.equal(starts(), 1);
+      const again = await runTicket(env.deps, ticket({ attachments: [attachment] }));
+      assert.equal(again.outcome, "blocked");
+      assert.equal(starts(), 1, "the recorded blocker stops a second grounding run for the same requirements");
+      const changed = await runTicket(env.deps, ticket({ attachments: [attachment], criteriaRevision: "b".repeat(64) }));
+      assert.equal(starts(), 2, "changed requirements ground again");
+      assert.equal(changed.outcome, "blocked");
+    });
+  });
+
   describe("services", () => {
     function withDatabase() {
       const env = harness(BUILDABLE);

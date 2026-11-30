@@ -49,8 +49,10 @@ import { startServices, type ServiceRuntime } from "./services.ts";
 import {
   citedCommitShas,
   invariantExists,
+  artifactsBlockBuild,
   investigationBlocksBuild,
   journeyEvidenceBlocksBuild,
+  parseArtifacts,
   journeyEvidenceProven,
   journeyRequiresProof,
   parkStateForVerdict,
@@ -527,6 +529,9 @@ function groundPrompt(ticket: Ticket, deps: LoopDeps): string {
     "not-applicable means the done-state is not a journey a person walks.",
     `recorded means the done-state includes journey proof. Web proof is an https recording or screenshot URL (png, jpg, jpeg, webp, gif, mp4, webm, mov, or an /artifacts/ URL) in the build receipt. The build handoff includes that raw URL in backticks and omits the **Journey proof:** prefix; the configured journey command prints the prefix. Mobile proof is **Journey proof:** a route test on the exact landed commit, \`repo/path_test.dart\` or \`repo/path.test.ts\`, whose path matches \`${deps.pack.journeySpec?.trim() || DEFAULT_JOURNEY_SPEC}\`. A sentence that names no token is not proof. A PostHog replay or embedded link on posthog.com counts. A presigned link that expires does not. A spec outside that pattern stays in intake. If the route test is not on the landed commit, the engine checks configured delivery-stage refs (or the repo trunk when refs are not configured); promotion receipts remain bound to the exact landed SHAs and criteria revision.`,
     "blocked means this run did not produce the proof. The build still verifies it, and the ticket stays off complete until the proof is real. A missing line stays in intake. not-applicable is the only line that skips the walk.",
+    "Every handoff includes **Artifacts:** inspected | none | blocked, whatever the verdict. Artifacts are the attachments, exports, screenshots and linked documents the ticket and its parents name.",
+    "inspected means you opened and read every one, or one you read stands for it and you say which. none means the ticket names none. blocked names each artifact you could not open and why, on the same line. A blocked artifact is not a guess: do not infer what it holds. The ticket is then parked, not built, and stays parked until its requirements change.",
+    "A BUILDABLE handoff for a ticket that has attachments must say inspected. A missing line, or none on a ticket with attachments, stays in intake.",
     `Enabled connectors: ${deps.pack.connectors.join(", ") || "(none)"}`,
     landRepoLine(deps.pack),
     designPromptLines(ticket, deps),
@@ -980,6 +985,18 @@ async function executeTicket(deps: LoopDeps, ticket: Ticket): Promise<TicketResu
   }
 }
 
+/** The recorded reason this ticket is parked on an artifact, while its requirements are unchanged. */
+function artifactBlocker(deps: LoopDeps, ticket: Ticket): string | null {
+  const body = deliveryStateCache.get(deps)?.get(ticket.identifier)?.markers.find((item) => item.kind === "artifact-blocker")?.body;
+  if (!body) return null;
+  try {
+    const parsed = JSON.parse(body) as { revision?: unknown; detail?: unknown };
+    return parsed.revision === ticket.criteriaRevision && typeof parsed.detail === "string" ? parsed.detail : null;
+  } catch {
+    return null;
+  }
+}
+
 async function runHeldTicket(
   deps: LoopDeps,
   ticket: Ticket,
@@ -994,6 +1011,8 @@ async function runHeldTicket(
   if (settled) return settled;
   const existing = await resumeExistingPulls(deps, ticket);
   if (existing) return existing;
+  const parked = artifactBlocker(deps, ticket);
+  if (parked) return { identifier: ticket.identifier, outcome: "blocked", detail: `artifacts: ${parked}` };
   let ground;
   noteTicket(deps, { identifier: ticket.identifier, phase: "ground" });
   try {
@@ -1017,6 +1036,17 @@ async function runHeldTicket(
       outcome: "worker-failed",
       detail: error instanceof Error ? error.message : String(error),
     };
+  }
+
+  const account = parseArtifacts(ground.text);
+  if (account?.state === "blocked") {
+    const detail = account.detail || "the handoff names no artifact";
+    await writeMarker(deps, ticket, "artifact-blocker", JSON.stringify({ revision: ticket.criteriaRevision, detail }));
+    await deps.tracker.comment(
+      ticket.identifier,
+      `Grounding could not inspect: ${detail}\n\nThe ticket is parked, not built. It stays parked until its requirements change.`,
+    );
+    return { identifier: ticket.identifier, outcome: "blocked", detail: `artifacts: ${detail}` };
   }
 
   const verdict: Verdict | null = verdictForGround(ticket.identifier, ground.text);
@@ -1090,6 +1120,17 @@ async function runHeldTicket(
       "BUILDABLE requires **Outside grant:** none | open. The ticket stays in intake.",
     );
     return { identifier: ticket.identifier, outcome: "invalid-packet", detail: "outside-grant" };
+  }
+
+  const artifacts = artifactsBlockBuild(ground.text, ticket.attachments.length);
+  if (artifacts) {
+    await deps.tracker.comment(
+      ticket.identifier,
+      artifacts === "missing"
+        ? "BUILDABLE needs **Artifacts:** inspected | none | blocked, because the ticket has attachments. The ticket stays in intake."
+        : "The handoff says **Artifacts:** none, but the ticket has attachments. The ticket stays in intake.",
+    );
+    return { identifier: ticket.identifier, outcome: "invalid-packet", detail: `artifacts-${artifacts}` };
   }
 
   const journey = journeyEvidenceBlocksBuild(ground.text);

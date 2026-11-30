@@ -332,6 +332,35 @@ export function citedCommitShas(text: string): string[] {
   return shas;
 }
 
+const ARTIFACTS_RE = /\*\*Artifacts:\*\*[ \t]*(inspected|none|blocked)\b[ \t]*([^\n]*)/i;
+
+/**
+ * What the handoff says about the artifacts the ticket names: attachments, exports, screenshots,
+ * linked documents. `inspected` means every one was opened and read, or is covered by another that
+ * was. `none` means the ticket has none. `blocked` means a required one could not be opened; the
+ * rest of the line names which and why.
+ */
+export type ArtifactAccount = { state: "inspected" | "none" | "blocked"; detail: string };
+
+export function parseArtifacts(text: string): ArtifactAccount | null {
+  const match = text.match(ARTIFACTS_RE);
+  if (!match) return null;
+  return { state: match[1].toLowerCase() as ArtifactAccount["state"], detail: match[2].trim() };
+}
+
+/**
+ * Why a BUILDABLE handoff must not build because of the ticket's artifacts, or null when it may.
+ * `missing`: the ticket has attachments and the handoff does not account for them.
+ * `contradicted`: the handoff says there are none and the tracker says there are some.
+ * A `blocked` account is handled before the verdict, since it parks the ticket whatever the verdict.
+ */
+export function artifactsBlockBuild(text: string, attachmentCount: number): "missing" | "contradicted" | null {
+  const account = parseArtifacts(text);
+  if (!account) return attachmentCount > 0 ? "missing" : null;
+  if (account.state === "none" && attachmentCount > 0) return "contradicted";
+  return null;
+}
+
 const EVIDENCE_RE = /\*\*Evidence:\*\*\s*(queried|not-applicable)\b/i;
 const RUNTIME_EVIDENCE_RE = /\*\*Runtime evidence:\*\*\s*(queried|blocked|not-applicable)\b/i;
 const KILLED_ALTERNATIVES_RE = /\*\*Killed alternatives:\*\*\s*(.*)/i;

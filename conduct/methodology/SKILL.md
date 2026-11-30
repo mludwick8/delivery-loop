@@ -30,6 +30,12 @@ Eligibility is either `{ mode: command, command: <client policy> }` or `{ mode: 
 
 The engine writes `status.complete` only after delivery receipts pass and recorded journey proof is present. It writes `status.shipped` only after all ship stages pass and only when a stage has `writeStatus: true`. A blocked or parked receipt does not complete delivery. A parked ship stage exits successfully only when that stage sets `parkSuccess: true`; it never writes `status.shipped`.
 
+## Artifacts
+
+Grounding accounts for every artifact the ticket names, whatever the verdict, with one line: `**Artifacts:** inspected | none | blocked`. `inspected` means each was opened and read, or one that was read stands for it and the handoff says which. `none` means the ticket names none. `blocked` names each artifact that could not be opened and why, on the same line, and the worker does not guess what it holds.
+
+A `blocked` account parks the ticket: the engine comments with the named artifacts, records the blocker against the criteria revision, and returns `blocked` without grounding again until the requirements change. A BUILDABLE handoff for a ticket whose tracker reports attachments must say `inspected`; a missing line, or `none` against reported attachments, keeps the ticket in intake. A ticket with no attachments needs no line. The engine can only count what the tracker reports as attachments. A linked document the tracker does not list is covered by the worker's own account.
+
 ## Landing and stage verification
 
 For `pull-request`, the lander verifies the required quality check and lands the candidate through the configured forge path. For `fast-forward`, quality runs on the candidate branch before a non-force fast-forward land; the expected branch head and base SHA are checked so a stale candidate or concurrent trunk update is not overwritten. Promotion begins only from the exact landed commit set.

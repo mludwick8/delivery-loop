@@ -5,8 +5,10 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import {
+  artifactsBlockBuild,
   citedCommitShas,
   invariantExists,
+  parseArtifacts,
   journeyEvidenceBlocksBuild,
   journeyEvidenceProven,
   journeyRequiresProof,
@@ -403,5 +405,26 @@ describe("effects column", () => {
       "| a | Text. | Issue | write | fail | dev | api |",
     ].join("\n")));
     assert.deepEqual(parsed?.criteria[0], { id: "a", text: "Text.", source: "Issue", effects: "write", baseline: "fail", stages: ["dev"], repos: ["api"] });
+  });
+});
+
+describe("artifacts line", () => {
+  it("reads inspected, none and blocked with the reason on the same line", () => {
+    assert.deepEqual(parseArtifacts("x\n**Artifacts:** inspected\ny"), { state: "inspected", detail: "" });
+    assert.deepEqual(parseArtifacts("**Artifacts:** none"), { state: "none", detail: "" });
+    assert.deepEqual(parseArtifacts("**Artifacts:**   BLOCKED  a.zip is encrypted, b.url needs a login "), {
+      state: "blocked",
+      detail: "a.zip is encrypted, b.url needs a login",
+    });
+    assert.equal(parseArtifacts("**Artifacts:** maybe"), null);
+    assert.equal(parseArtifacts("no line"), null);
+  });
+
+  it("asks for the line only when the tracker reports attachments, and refuses none against them", () => {
+    assert.equal(artifactsBlockBuild("no line", 0), null);
+    assert.equal(artifactsBlockBuild("no line", 2), "missing");
+    assert.equal(artifactsBlockBuild("**Artifacts:** none", 0), null);
+    assert.equal(artifactsBlockBuild("**Artifacts:** none", 1), "contradicted");
+    assert.equal(artifactsBlockBuild("**Artifacts:** inspected", 3), null);
   });
 });

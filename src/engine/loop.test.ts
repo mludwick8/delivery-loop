@@ -137,6 +137,19 @@ function harness(text: string, opts?: { quality?: "success" | "failure" | "pendi
     },
     async dispatch() {},
   };
+  const deps: LoopDeps = {
+    pack,
+    tracker,
+    worker,
+    forge,
+    invariantsMarkdown: invariants,
+    maxQualityPolls: 1,
+    sleep: async () => {},
+    report() {},
+  };
+  // Tests simulate restarts inside one process. An ambient CI run id must
+  // not make the lease written by an earlier test look live.
+  deps.githubRunActive = () => false;
   return {
     comments,
     labels,
@@ -144,16 +157,7 @@ function harness(text: string, opts?: { quality?: "success" | "failure" | "pendi
     state: () => state,
     deliveryState: () => deliveryState,
     statusRevisions,
-    deps: {
-      pack,
-      tracker,
-      worker,
-      forge,
-      invariantsMarkdown: invariants,
-      maxQualityPolls: 1,
-      sleep: async () => {},
-      report() {},
-    },
+    deps,
   };
 }
 
@@ -1876,6 +1880,7 @@ describe("loop", () => {
 
   it("serializes concurrent runners before they inspect or dispatch the same ticket", async () => {
     const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    env.deps.githubRunActive = () => true;
     let starts = 0;
     env.deps.worker.requiresAtomicLease = true;
     env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
@@ -2173,16 +2178,23 @@ describe("loop", () => {
   });
 
   it("stamps the local owner on a lease while the run holds it", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
-    const start = env.deps.worker.start.bind(env.deps.worker);
-    let held: { owner?: { host: string; pid: number } } = {};
-    env.deps.worker.start = async (input) => {
-      const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
-      held = JSON.parse(lease?.body ?? "{}");
-      return start(input);
-    };
-    await runTicket(env.deps, ticket());
-    assert.deepEqual(held.owner, { host: hostname(), pid: process.pid });
+    const previousGithub = process.env.GITHUB_RUN_ID;
+    delete process.env.GITHUB_RUN_ID;
+    try {
+      const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+      const start = env.deps.worker.start.bind(env.deps.worker);
+      let held: { owner?: { host: string; pid: number } } = {};
+      env.deps.worker.start = async (input) => {
+        const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
+        held = JSON.parse(lease?.body ?? "{}");
+        return start(input);
+      };
+      await runTicket(env.deps, ticket());
+      assert.deepEqual(held.owner, { host: hostname(), pid: process.pid });
+    } finally {
+      if (previousGithub === undefined) delete process.env.GITHUB_RUN_ID;
+      else process.env.GITHUB_RUN_ID = previousGithub;
+    }
   });
 
   it("keeps a v2 lease whose Actions run is still live", async () => {

@@ -5,8 +5,10 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import {
+  artifactsBlockBuild,
   citedCommitShas,
   invariantExists,
+  parseArtifacts,
   journeyEvidenceBlocksBuild,
   journeyEvidenceProven,
   journeyRequiresProof,
@@ -316,5 +318,113 @@ The prompt says BUILDABLE, NEEDS DIAGNOSIS.
     assert.equal(invariantExists("# none\n", "billing/commission-resolution", root, headings), true);
     assert.equal(invariantExists("# none\n", "billing/other", root, headings), false);
     assert.equal(invariantExists("# none\n", "billing/commission-resolution", root, []), false);
+  });
+});
+
+describe("baseline column", () => {
+  const order = (table: string) => [
+    "**Repos:** `api`",
+    "**Allowlist:** `api/src/pay.ts`",
+    "**Invariant:** `charges-are-idempotent`",
+    "**Decision:** Extend the charge handler.",
+    "**Symbols:** `api/src/pay.ts#charge`",
+    "**Validation:** `npm test`",
+    "**Stop:** One charge path remains.",
+    "## Acceptance criteria",
+    table,
+  ].join("\n");
+
+  it("reads pass and fail, and leaves an empty cell without an expectation", () => {
+    const parsed = parseWorkOrder(order([
+      "| ID | Text | Source | Baseline |",
+      "| --- | --- | --- | --- |",
+      "| kept | Existing behavior. | Issue | pass |",
+      "| added | New behavior. | Issue | `fail` |",
+      "| plain | Not checked early. | Issue | |",
+    ].join("\n")));
+    assert.deepEqual(parsed?.criteria.map((row) => row.baseline), ["pass", "fail", undefined]);
+  });
+
+  it("rejects an unknown expectation and a repeated column", () => {
+    const rows = (value: string) => [
+      "| ID | Text | Source | Baseline |",
+      "| --- | --- | --- | --- |",
+      `| a | Text. | Issue | ${value} |`,
+    ].join("\n");
+    assert.equal(parseWorkOrder(order(rows("sometimes"))), null);
+    assert.equal(parseWorkOrder(order([
+      "| ID | Text | Source | Baseline | Baseline |",
+      "| --- | --- | --- | --- | --- |",
+      "| a | Text. | Issue | pass | pass |",
+    ].join("\n"))), null);
+  });
+
+  it("reads it together with Stages and Repos in any order", () => {
+    const parsed = parseWorkOrder(order([
+      "| ID | Text | Source | Baseline | Stages | Repos |",
+      "| --- | --- | --- | --- | --- | --- |",
+      "| a | Text. | Issue | fail | dev | api |",
+    ].join("\n")));
+    assert.deepEqual(parsed?.criteria[0], { id: "a", text: "Text.", source: "Issue", baseline: "fail", stages: ["dev"], repos: ["api"] });
+  });
+});
+
+describe("effects column", () => {
+  const order = (table: string) => [
+    "**Repos:** `api`",
+    "**Allowlist:** `api/src/pay.ts`",
+    "**Invariant:** `charges-are-idempotent`",
+    "**Decision:** Extend the charge handler.",
+    "**Symbols:** `api/src/pay.ts#charge`",
+    "**Validation:** `npm test`",
+    "**Stop:** One charge path remains.",
+    "## Acceptance criteria",
+    table,
+  ].join("\n");
+
+  it("reads read and write, and leaves an empty cell as the default", () => {
+    const parsed = parseWorkOrder(order([
+      "| ID | Text | Source | Effects |",
+      "| --- | --- | --- | --- |",
+      "| a | Observes. | Issue | read |",
+      "| b | Uploads. | Issue | `write` |",
+      "| c | Plain. | Issue | |",
+    ].join("\n")));
+    assert.deepEqual(parsed?.criteria.map((row) => row.effects), ["read", "write", undefined]);
+  });
+
+  it("rejects an unknown value and reads it with Baseline, Stages and Repos in any order", () => {
+    assert.equal(parseWorkOrder(order([
+      "| ID | Text | Source | Effects |",
+      "| --- | --- | --- | --- |",
+      "| a | Text. | Issue | destroy |",
+    ].join("\n"))), null);
+    const parsed = parseWorkOrder(order([
+      "| ID | Text | Source | Effects | Baseline | Stages | Repos |",
+      "| --- | --- | --- | --- | --- | --- | --- |",
+      "| a | Text. | Issue | write | fail | dev | api |",
+    ].join("\n")));
+    assert.deepEqual(parsed?.criteria[0], { id: "a", text: "Text.", source: "Issue", effects: "write", baseline: "fail", stages: ["dev"], repos: ["api"] });
+  });
+});
+
+describe("artifacts line", () => {
+  it("reads inspected, none and blocked with the reason on the same line", () => {
+    assert.deepEqual(parseArtifacts("x\n**Artifacts:** inspected\ny"), { state: "inspected", detail: "" });
+    assert.deepEqual(parseArtifacts("**Artifacts:** none"), { state: "none", detail: "" });
+    assert.deepEqual(parseArtifacts("**Artifacts:**   BLOCKED  a.zip is encrypted, b.url needs a login "), {
+      state: "blocked",
+      detail: "a.zip is encrypted, b.url needs a login",
+    });
+    assert.equal(parseArtifacts("**Artifacts:** maybe"), null);
+    assert.equal(parseArtifacts("no line"), null);
+  });
+
+  it("asks for the line only when the tracker reports attachments, and refuses none against them", () => {
+    assert.equal(artifactsBlockBuild("no line", 0), null);
+    assert.equal(artifactsBlockBuild("no line", 2), "missing");
+    assert.equal(artifactsBlockBuild("**Artifacts:** none", 0), null);
+    assert.equal(artifactsBlockBuild("**Artifacts:** none", 1), "contradicted");
+    assert.equal(artifactsBlockBuild("**Artifacts:** inspected", 3), null);
   });
 });

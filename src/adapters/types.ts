@@ -86,21 +86,41 @@ export type WorkerStart = {
   prompt: string;
   repoUrl: string;
   baseRef: string;
+  /** Trusted lifecycle role, supplied by the runner rather than inferred from prompt text. */
+  phase?: "ground" | "build" | "owner-heal" | "repair";
+  /** Runner-owned requirement revision for restart and result admission. */
+  criteriaRevision?: string;
+  /** Runner-owned ticket identity; never infer it from prompt text. */
+  identifier?: string;
+  /** Persist the stable run ID before a dispatch that could create remote work. */
+  onDispatch?: (runId: string) => Promise<void>;
 };
 
 export type WorkerResult = {
   status: "running" | "finished" | "failed";
+  /** Terminal only when the adapter confirmed the previous worker can no longer act. */
+  failure?: "terminal" | "uncertain";
   branch?: string;
   head?: string;
   /** Every repo the agent pushed. Land matches these to the work order. */
   branches?: { repoUrl: string; branch: string }[];
+  /** The model the run actually used, when the worker reports it. */
+  model?: string;
   text: string;
 };
 
 export type WorkerAdapter = {
   kind: string;
+  /** Stable, non-secret scope that distinguishes independent worker backends. */
+  leaseScope?: string;
+  /** Requires a runner-owned atomic ticket lock before any dispatch or recovery. */
+  requiresAtomicLease?: boolean;
+  /** The runner, rather than the worker, publishes a validated candidate. */
+  runnerPublishesCandidate?: boolean;
   start(input: WorkerStart): Promise<{ runId: string }>;
-  join(runId: string): Promise<WorkerResult>;
+  join(runId: string, context?: { criteriaRevision: string; identifier?: string }): Promise<WorkerResult>;
+  /** Rebuild a join token from a persisted lease identifier when the adapter needs one. */
+  resumeRun?(leaseId: string): string;
 };
 
 
@@ -194,6 +214,17 @@ export type ForgeAdapter = {
     expectedHeadSha: string;
     expectedBaseSha: string;
   }): Promise<string>;
+  /**
+   * Delete a branch the engine has landed. The delete is conditional: it happens only while the
+   * remote branch still points at `expectedSha`, so a branch that moved since the landing is
+   * never lost. An already absent branch is not an error. Forges that cannot delete a branch omit
+   * this. The engine never asks to delete a repo's trunk.
+   */
+  deleteBranch?(input: {
+    repoUrl: string;
+    branch: string;
+    expectedSha: string;
+  }): Promise<"deleted" | "absent">;
   /**
    * Pull requests for one head branch. Forges without a pull-request list omit this.
    */

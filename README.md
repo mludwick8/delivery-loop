@@ -26,13 +26,17 @@ Licensed under Apache-2.0. See `LICENSE`.
 
 ## HTTP worker
 
-`worker: http` posts the start request below to `workerHttp.startUrl`. The loop generates `id`. Without `statusStore`, it reads `workerHttp.statusUrl`. With `statusStore`, the loop writes a pending file through the forge before start and reads the same file afterward. When `runner.identity` is mint, the credential is only the minted token. Otherwise it is the minted token, or the forge token when the mint command is unset. A missing `branch` is created from the default branch. A non-2xx seed fails the worker and does not start. `request` replaces `startUrl`: after the seed the loop opens one forge issue, then assigns it. A non-2xx issue create or assign fails the worker and does not start another launcher. A non-2xx `startUrl` post fails the same way.
+`worker: http` posts the start request below to `workerHttp.startUrl`. The loop generates `id`. Without `statusStore`, it reads `workerHttp.statusUrl`. With `statusStore`, the loop writes a pending file through the forge before start and reads the same file afterward. When `runner.identity` is mint, the credential is only the minted token. Otherwise it is the minted token, or the forge token when the mint command is unset. A missing `branch` is created from the default branch. A non-2xx seed fails the worker and does not start. `request` replaces `startUrl`: after the seed the loop opens one forge issue, then assigns it. The runner records the run ID before dispatch. A failed or lost dispatch response is uncertain and does not trigger a replacement; reconcile the recorded run first. Start POSTs are not automatically retried, including after an HTTP 401.
 
-`pollMs` defaults to 15000. `maxWaitMs` defaults to 3600000 and stays inside the hosted job budget of 360 minutes. Join sleeps `pollMs` between reads. `pending` and `running` stay open. `finished` and `failed` stop the wait. A spent `maxWaitMs` is a failed worker, detail `http worker join exceeded maxWaitMs`.
+`pollMs` defaults to 15000. `maxWaitMs` defaults to 3600000 and stays inside the hosted job budget of 360 minutes. Join sleeps `pollMs` between reads. `pending` and `running` stay open. `finished` and `failed` stop the wait. A spent `maxWaitMs` cannot establish that the worker stopped: the runner retains the lease and reports `worker-uncertain`.
 
 Header maps name an env var, or `mint` or `gh-token`. `mint` is the minted installation token. `gh-token` is the forge token, and under `runner.identity: mint` that source is also the minted token. No secret is stored in the pack. An http start logs `endpoint=worker-http-start`. A status read logs `endpoint=worker-http-status`. A seed logs `endpoint=worker-http-seed`. An issue create logs `endpoint=worker-request-issue`. An assign logs `endpoint=worker-request-assign`. The request URL and the header values are not written.
 
 `model` is `{ id }` from `workerModel`. An absent `workerModel` omits it. A status URL body that is a base64 document (`encoding` of `base64` and `content`) is decoded as the result. A forge file read is the record itself.
+
+The runner supplies `phase` as `ground`, `build`, `owner-heal`, or `repair`. A relay can use it to select the appropriate security boundary without interpreting untrusted prompt text. Older or direct callers may omit it; a relay that needs the role must refuse an absent value rather than guess.
+
+For an expired worker lease, an HTTP status can include `failure: "terminal"` only when the relay has confirmed that the prior worker can no longer act. `failure: "uncertain"` or an omitted failure value cannot authorize a replacement. Status errors and timeouts are not proof that a worker stopped. New leases bind the worker kind and its optional non-secret scope: a changed backend cannot rejoin or replace the previous run. Leases written before this identity was recorded retain legacy recovery behavior.
 
 ```yaml
 worker: http
@@ -63,7 +67,7 @@ workerHttp:
 
 `request` replaces `startUrl` and requires `statusStore`. The issue title is `worker-request <id>`. The body is a fenced JSON block of the start record plus `requestedBy`. When `trustedRequesters` is set, that list is written next to `requestedBy`. Each entry is a GitHub user login or an app bot login `<slug>[bot]`. A relay accepts `requestedBy` only when it equals one entry. The comparison is the whole login. When that block is longer than 65536 characters, the full JSON is written at `worker-results/<id>.request.json` and the issue body is only that path.
 
-`statusUrl` stays the read path when `statusStore` is absent. `path` must contain `{id}`. The start body sends `statusStore` with that path filled in. The file written before the POST is `{"status":"pending","id","repoUrl","baseRef","requestedAt"}`. The relay updates that file. `pending` and `running` stay open. `finished` and `failed` stop the wait.
+`statusUrl` stays the read path when `statusStore` is absent. `path` must contain `{id}`. The start body sends `statusStore` with that path filled in. The file written before the POST is `{"status":"pending","id","repoUrl","baseRef","requestedAt"}`, plus `phase` when supplied. The relay updates that file. `pending` and `running` stay open. `finished` and `failed` stop the wait.
 
 Start request:
 
@@ -73,6 +77,7 @@ Start request:
   "prompt": "<prompt>",
   "repoUrl": "<repo-url>",
   "baseRef": "<base-ref>",
+  "phase": "ground",
   "model": { "id": "<workerModel>" },
   "statusStore": { "repo": "<owner/name>", "branch": "<branch>", "path": "worker-results/<request-id>.json" }
 }
@@ -93,6 +98,28 @@ Status response, HTTP 200:
 ```
 
 `branch`, `head`, and `branches` may be absent until `finished`. `text` may be empty. A non-2xx status read fails the worker.
+
+## Worker transport building blocks
+
+`@delivery-loop/cli/adapters/devin-api` provides scoped Devin session create and read calls. It does not retry a create: a failed or malformed create response has an unknown outcome and must be reconciled by the caller before another attempt. Devin's reported mode is not a verified model identity.
+
+`@delivery-loop/cli/adapters/devin-sdk` provides the native ACP turn transport used for completion. It creates sessions through the caller's REST transport, attaches to the bound session, and runs one finalization turn. `end_turn` is required; a REST `finished` or `waiting_for_user` status is not completion. The SDK uses a passthrough Standard Schema with an explicit JSON Schema prompt, so the client's acceptance callback remains the output validator. The transport closes its connection after the turn without cancelling the settled turn.
+
+`devinApi().createOnce` uses `@delivery-loop/cli/adapters/worker-journal` to reserve a private operation before dispatch and bind the returned session ID. Repeated matching calls reuse a bound ID; an unresolved reservation stops instead of creating a second session. The worker rejoins using that bound ID. The caller supplies a binding that identifies its actor, base, requirement revision and phase, and owns reconciliation of uncertain records. The journal must reside on durable, private runner storage; it is not a distributed lock or evidence that a session stopped.
+
+`@delivery-loop/cli/adapters/devin-worker` connects that transport to the worker contract. Its client-supplied admission must provide an exact base SHA, bounded deadline, security profile, optional session ACU cap, and revision-bound operation. Its required `turns` and `finalize` options run one bounded, journaled finalization turn before any fresh acceptance. Completion requires `end_turn`; the final turn's own structured output is persisted and passed to the client's acceptance callback. The finalization reservation is bound to the operation, session, initial handoff, prompt, and schema. A non-`end_turn`, invalid output, lost outcome, or unresolved restart stays uncertain and is not replayed. A restart reuses the stored finalization output without another turn, even if the provider session exits or clears its REST projection. The required acceptance callback must then independently validate session containment, the handoff, the candidate, and any model-identity policy the client requires before reporting a finished result. Missing or nonempty child-session information and a missing or mismatched reported profile stop acceptance; they do not prove child work was prevented or that the profile is effectively enforced. A Devin mode, REST detail, or structured output is not that proof. An expired deadline stops new acceptance but does not itself terminate the remote session; an already-saved receipt may still undergo read-only recovery. The adapter is not enabled by selecting `worker: http` and does not authorize a client to weaken its own gates.
+
+The Devin adapter requires `withTicketLock`, a runner-provided atomic lock that excludes every other runner for that ticket until the protected operation finishes. The ordinary delivery-state lease and the local journal are not atomic distributed locks. Without the lock the engine returns a policy error before dispatch. A process-local test mutex is not evidence of a production lock or of fencing after lock loss.
+
+Build acceptance reserves a durable operation before the client can stage or publish anything. After success it stores bounded candidate metadata and a hash of the handoff, not its text. A confirmed terminal failure is stored with bounded UTF-8 diagnostic text and replayed as terminal after restart, not downgraded to uncertain. A client can recover a finished receipt only by independently revalidating the candidate and reconstructing a result that exactly matches the receipt. An outcome lost before the receipt was durably saved remains uncertain and is never replayed. Journal reservations require durable runner-owned storage and are not a distributed lock.
+
+`sendRepairOnce` reserves each numbered message before posting, with a maximum of three and a fixed per-operation cap. An unknown message blocks later attempts. The client must authorize each attempt with `assertReady` against the actual prior failure and repair state. A successful post only acknowledges the message; it does not prove the worker processed it or that subsequent structured output is fresh. The client must establish that separately before accepting another candidate.
+
+`terminateOnce` targets only a session already bound in the runner's journal. It records intent before DELETE and does not repeat an uncertain request. A confirmed parent termination is not proof that child sessions were prevented or terminated; the caller owns that reconciliation.
+
+`@delivery-loop/cli/adapters/worker-patch` validates an untrusted patch against an exact base and a caller-owned path policy in a separate Git index and object store, then stages it only in a clean runner-owned checkout. It rejects symlinks and submodules. The caller must own and isolate that checkout and independently run quality and acceptance checks.
+
+These are building blocks, not a configured Devin worker. A caller still needs durable request/session state, a safe handoff, model accountability, verification, and the existing DL controller before any delivery.
 
 ## Contribute
 

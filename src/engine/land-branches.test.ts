@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, it } from "node:test";
 
-import { confirmLandBranches, renderBranch } from "./land-branches.ts";
+import { confirmLandBranches, fetchTrunkTip, renderBranch } from "./land-branches.ts";
 
 const repos = [{ name: "api", url: "https://github.com/acme/api", trunk: "main" }];
 
@@ -50,5 +54,45 @@ describe("land branches", () => {
       }),
       null,
     );
+  });
+});
+
+const scratch: string[] = [];
+
+afterEach(() => {
+  for (const dir of scratch.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function git(dir: string, ...args: string[]): string {
+  const run = spawnSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  return run.stdout.trim();
+}
+
+describe("fetch trunk tip", () => {
+  it("returns the remote tip while the local trunk stays behind", () => {
+    const root = mkdtempSync(join(tmpdir(), "dl-trunk-"));
+    scratch.push(root);
+    const remote = join(root, "remote.git");
+    const seed = join(root, "seed");
+    const clone = join(root, "clone");
+    git(root, "init", "--bare", "-b", "main", remote);
+    git(root, "clone", remote, seed);
+    git(seed, "commit", "--allow-empty", "-m", "base");
+    git(seed, "push", "origin", "HEAD:main");
+    git(root, "clone", remote, clone);
+    git(seed, "commit", "--allow-empty", "-m", "API-1 shipped");
+    git(seed, "push", "origin", "HEAD:main");
+    const shipped = git(seed, "rev-parse", "HEAD");
+    assert.notEqual(git(clone, "rev-parse", "main"), shipped);
+    assert.equal(fetchTrunkTip(clone, "main"), shipped);
+    assert.notEqual(git(clone, "rev-parse", "main"), shipped);
+  });
+
+  it("returns null when the remote cannot be fetched", () => {
+    const root = mkdtempSync(join(tmpdir(), "dl-trunk-"));
+    scratch.push(root);
+    git(root, "init", "-b", "main");
+    assert.equal(fetchTrunkTip(root, "main"), null);
   });
 });

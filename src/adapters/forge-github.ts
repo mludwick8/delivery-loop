@@ -394,6 +394,74 @@ export function githubForge(opts: {
     return response;
   }
 
+  /**
+   * Run `use` against a git forge bound to a throwaway bare repository whose hooks, templates and
+   * credential helpers are disabled and whose only credential is the actor's token, sent for the
+   * network commands of this one call.
+   */
+  async function withIsolatedGit<T>(repoUrl: string, use: (localGit: ForgeAdapter) => Promise<T>): Promise<T> {
+    await requireActor(repoUrl);
+    const { owner, repo } = githubRepoFromUrl(repoUrl);
+    const remote = `https://github.com/${owner}/${repo}.git`;
+    const tempDir = mkdtempSync(join(tmpdir(), "delivery-loop-direct-land-"));
+    try {
+      const templateDir = join(tempDir, "template");
+      const hooksDir = join(tempDir, "hooks");
+      mkdirSync(templateDir, { mode: 0o700 });
+      mkdirSync(hooksDir, { mode: 0o700 });
+      const bareRepo = join(tempDir, "repo.git");
+      const isolatedEnv = isolatedGitEnvironment(tempDir);
+      const initialized = gitRun(
+        ["init", "--bare", `--template=${templateDir}`, bareRepo],
+        tempDir,
+        isolatedEnv,
+      );
+      if (initialized.status !== 0) {
+        throw new Error("GitHub direct land could not initialize its isolated repository");
+      }
+      for (const args of [
+        ["config", "--local", "core.hooksPath", hooksDir],
+        ["config", "--local", "credential.helper", ""],
+        ["remote", "add", "origin", remote],
+      ]) {
+        if (gitRun(args, bareRepo, isolatedEnv).status !== 0) {
+          throw new Error("GitHub direct land could not configure its isolated repository");
+        }
+      }
+      const gitAuth = await bearer();
+      const localGit = gitForge({
+        cwd: bareRepo,
+        run: (args, cwd) => {
+          const gitArgs = [...args];
+          if (gitArgs[0] === "push") gitArgs.splice(1, 0, "--atomic", "--no-verify");
+          const network = gitArgs[0] === "fetch" || gitArgs[0] === "push" || gitArgs[0] === "ls-remote";
+          const env = network
+            ? {
+                ...isolatedEnv,
+                GIT_CONFIG_COUNT: "2",
+                GIT_CONFIG_KEY_1: "http.https://github.com/.extraheader",
+                GIT_CONFIG_VALUE_1: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${gitAuth.token}`).toString("base64")}`,
+              }
+            : isolatedEnv;
+          const record = note ?? noteCredential;
+          try {
+            const result = gitRun(gitArgs, cwd, env);
+            if (network) {
+              record({ slot: gitAuth.slot, endpoint: "git", status: result.status === 0 ? 200 : result.status ?? 0 });
+            }
+            return result;
+          } catch (error) {
+            if (network) record({ slot: gitAuth.slot, endpoint: "git", status: 0 });
+            throw error;
+          }
+        },
+      });
+      return await use(localGit);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  }
+
   return {
     async openPullRequest(input): Promise<PullRequest> {
       await requireActor(input.repoUrl);
@@ -579,66 +647,14 @@ export function githubForge(opts: {
       return interpretCompare(json.status);
     },
     async directLand(input) {
-      await requireActor(input.repoUrl);
+      return withIsolatedGit(input.repoUrl, (localGit) => localGit.directLand(input));
+    },
+    async deleteBranch(input) {
       const { owner, repo } = githubRepoFromUrl(input.repoUrl);
-      const remote = `https://github.com/${owner}/${repo}.git`;
-      const tempDir = mkdtempSync(join(tmpdir(), "delivery-loop-direct-land-"));
-      try {
-        const templateDir = join(tempDir, "template");
-        const hooksDir = join(tempDir, "hooks");
-        mkdirSync(templateDir, { mode: 0o700 });
-        mkdirSync(hooksDir, { mode: 0o700 });
-        const bareRepo = join(tempDir, "repo.git");
-        const isolatedEnv = isolatedGitEnvironment(tempDir);
-        const initialized = gitRun(
-          ["init", "--bare", `--template=${templateDir}`, bareRepo],
-          tempDir,
-          isolatedEnv,
-        );
-        if (initialized.status !== 0) {
-          throw new Error("GitHub direct land could not initialize its isolated repository");
-        }
-        for (const args of [
-          ["config", "--local", "core.hooksPath", hooksDir],
-          ["config", "--local", "credential.helper", ""],
-          ["remote", "add", "origin", remote],
-        ]) {
-          if (gitRun(args, bareRepo, isolatedEnv).status !== 0) {
-            throw new Error("GitHub direct land could not configure its isolated repository");
-          }
-        }
-        const gitAuth = await bearer();
-        const localGit = gitForge({
-          cwd: bareRepo,
-          run: (args, cwd) => {
-            const gitArgs = [...args];
-            if (gitArgs[0] === "push") gitArgs.splice(1, 0, "--atomic", "--no-verify");
-            const network = gitArgs[0] === "fetch" || gitArgs[0] === "push";
-            const env = network
-              ? {
-                  ...isolatedEnv,
-                  GIT_CONFIG_COUNT: "2",
-                  GIT_CONFIG_KEY_1: "http.https://github.com/.extraheader",
-                  GIT_CONFIG_VALUE_1: `AUTHORIZATION: basic ${Buffer.from(`x-access-token:${gitAuth.token}`).toString("base64")}`,
-                }
-              : isolatedEnv;
-            const record = note ?? noteCredential;
-            try {
-              const result = gitRun(gitArgs, cwd, env);
-              if (network) {
-                record({ slot: gitAuth.slot, endpoint: "git", status: result.status === 0 ? 200 : result.status ?? 0 });
-              }
-              return result;
-            } catch (error) {
-              if (network) record({ slot: gitAuth.slot, endpoint: "git", status: 0 });
-              throw error;
-            }
-          },
-        });
-        return await localGit.directLand(input);
-      } finally {
-        rmSync(tempDir, { recursive: true, force: true });
-      }
+      return withIsolatedGit(input.repoUrl, (localGit) => {
+        if (!localGit.deleteBranch) throw new Error(`GitHub delete branch is unavailable for ${owner}/${repo}`);
+        return localGit.deleteBranch(input);
+      });
     },
     async listPullRequests(input) {
       const { owner, repo } = githubRepoFromUrl(input.repoUrl);

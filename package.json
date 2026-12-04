@@ -1,6 +1,6 @@
 {
   "name": "@delivery-loop/cli",
-  "version": "2.2.36",
+  "version": "2.2.37",
   "description": "Autonomous ticket loop. Conduct rules, a durable runner, and swappable coding agents.",
   "type": "module",
   "bin": {
@@ -8,6 +8,11 @@
   },
   "exports": {
     ".": "./src/cli/main.ts",
+    "./adapters/devin-api": "./src/adapters/devin-api.ts",
+    "./adapters/devin-sdk": "./src/adapters/devin-sdk.ts",
+    "./adapters/devin-worker": "./src/adapters/devin-worker.ts",
+    "./adapters/worker-journal": "./src/adapters/worker-journal.ts",
+    "./adapters/worker-patch": "./src/adapters/worker-patch.ts",
     "./engine/policy": "./src/engine/linear-harness-policy.ts",
     "./schema/pack": "./src/schema/pack.ts"
   },
@@ -15,6 +20,7 @@
     "test": "tsx --test src/engine/*.test.ts src/cli/*.test.ts src/adapters/*.test.ts src/schema/*.test.ts src/connectors/*.test.ts"
   },
   "dependencies": {
+    "@cognition-ai/sdk": "^0.0.1-beta.9",
     "@cursor/sdk": "^1.0.26",
     "tsx": "^4.21.0",
     "yaml": "^2.8.0"

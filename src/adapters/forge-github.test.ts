@@ -105,6 +105,50 @@ describe("github mergeability", () => {
     assert.deepEqual(credentialCalls.at(-1), { slot: "gh-token", endpoint: "git", status: 1 });
   });
 
+  it("deletes a landed branch from the same isolated repository, with the token only on network commands", async () => {
+    const sha = "a".repeat(40);
+    const calls: string[][] = [];
+    const envs: (Record<string, string | undefined> | undefined)[] = [];
+    const bareRepos: string[] = [];
+    let remote = `${sha}\trefs/heads/delivery/api-1\n`;
+    const forge = githubForge({
+      token: "secret-token",
+      runGit: (args, _cwd, env) => {
+        calls.push(args);
+        envs.push(env);
+        if (args[0] === "init") {
+          const path = args.at(-1) ?? "";
+          bareRepos.push(path);
+          mkdirSync(path);
+        }
+        if (args[0] === "ls-remote") return { status: 0, stdout: remote };
+        return { status: 0, stdout: "" };
+      },
+    });
+    const input = { repoUrl: "https://github.com/acme/api", branch: "delivery/api-1", expectedSha: sha };
+    assert.equal(await forge.deleteBranch!(input), "deleted");
+    const push = calls.at(-1) ?? [];
+    assert.deepEqual(push, [
+      "push",
+      "--atomic",
+      "--no-verify",
+      "--porcelain",
+      `--force-with-lease=refs/heads/delivery/api-1:${sha}`,
+      "origin",
+      ":refs/heads/delivery/api-1",
+    ]);
+    for (const [index, args] of calls.entries()) {
+      const network = args[0] === "fetch" || args[0] === "push" || args[0] === "ls-remote";
+      assert.equal(envs[index]?.GIT_CONFIG_KEY_1, network ? "http.https://github.com/.extraheader" : undefined);
+      assert.equal(args.some((arg) => arg.includes("secret-token")), false);
+    }
+    assert.equal(existsSync(bareRepos[0] ?? ""), false, "the throwaway repository is removed");
+
+    remote = `${"c".repeat(40)}\trefs/heads/delivery/api-1\n`;
+    await assert.rejects(forge.deleteBranch!(input), /no longer matches expected sha/);
+    assert.equal(existsSync(bareRepos.at(-1) ?? ""), false);
+  });
+
   it("treats an already up-to-date branch as updated", async () => {
     const calls: string[] = [];
     const forge = githubForge({

@@ -15,7 +15,7 @@ function defaultGit(
   cwd: string,
   env?: Record<string, string | undefined>,
 ): { status: number | null; stdout: string } {
-  const capture = args[0] === "rev-parse" || args[0] === "merge-base";
+  const capture = args[0] === "rev-parse" || args[0] === "merge-base" || args[0] === "ls-remote";
   const result = spawnSync("git", args, {
     cwd,
     encoding: "utf8",
@@ -69,6 +69,30 @@ export function gitForge(opts: {
       return { state: "clean", headSha: "" };
     },
     async updateBranch() {},
+    async deleteBranch(input) {
+      const branch = input.branch.trim();
+      const expected = input.expectedSha.trim().toLowerCase();
+      const cwd = dirFor(input.repoUrl);
+      if (!branch) throw new Error("git delete branch needs a branch");
+      if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(expected)) {
+        throw new Error("git delete branch needs a full expected commit sha");
+      }
+      if (run(["check-ref-format", `refs/heads/${branch}`], cwd).status !== 0) {
+        throw new Error(`git delete branch received an invalid branch: ${branch}`);
+      }
+      const listed = run(["ls-remote", "--heads", "origin", `refs/heads/${branch}`], cwd);
+      if (listed.status !== 0) throw new Error(`git ls-remote failed for ${branch}`);
+      const tip = listed.stdout?.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+      if (!tip) return "absent";
+      if (tip !== expected) throw new Error(`git delete branch ${branch} no longer matches expected sha`);
+      // The lease is the compare-and-swap: the remote refuses if the branch moved after the read.
+      const pushed = run(
+        ["push", "--porcelain", `--force-with-lease=refs/heads/${branch}:${expected}`, "origin", `:refs/heads/${branch}`],
+        cwd,
+      );
+      if (pushed.status !== 0) throw new Error(`git delete branch ${branch} failed; the branch may have moved`);
+      return "deleted";
+    },
     async compare(input): Promise<CompareStatus> {
       const cwd = dirFor(input.repoUrl);
       const base = run(["rev-parse", input.base], cwd);

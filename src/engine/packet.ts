@@ -25,6 +25,17 @@ export type AcceptanceCriterion = {
   stages?: string[];
   /** Repo names this criterion applies to. Omitted means every repo that stage landed. */
   repos?: string[];
+  /**
+   * What this criterion's check must do on the app as it is now, before this change lands.
+   * `pass`: the criterion covers behavior that already exists. `fail`: it covers new behavior.
+   * Omitted means the criterion is not checked before landing.
+   */
+  baseline?: "pass" | "fail";
+  /**
+   * What the criterion's check may do to the system it verifies. `write` means it changes data
+   * and needs a fixture lifecycle to undo that. Omitted means `read`.
+   */
+  effects?: "read" | "write";
 };
 
 export type WorkOrder = {
@@ -150,12 +161,14 @@ function acceptanceCriteria(text: string): AcceptanceCriterion[] | null {
   const divider = cells(rows[1] ?? "");
   const extra = headers.slice(3);
   if (rows.length < 3 || headers.slice(0, 3).join(",") !== "id,text,source" ||
-    extra.some((name, index) => (name !== "stages" && name !== "repos") || extra.indexOf(name) !== index) ||
+    extra.some((name, index) => (name !== "stages" && name !== "repos" && name !== "baseline" && name !== "effects") || extra.indexOf(name) !== index) ||
     divider.length !== headers.length || divider.some((cell) => !/^:?-{3,}:?$/.test(cell))) return null;
   const criteria: AcceptanceCriterion[] = [];
   const ids = new Set<string>();
   const stagesIndex = headers.indexOf("stages");
   const reposIndex = headers.indexOf("repos");
+  const baselineIndex = headers.indexOf("baseline");
+  const effectsIndex = headers.indexOf("effects");
   for (const row of rows.slice(2)) {
     const values = cells(row);
     const id = values[0]?.replace(/^`|`$/g, "").trim() ?? "";
@@ -173,6 +186,16 @@ function acceptanceCriteria(text: string): AcceptanceCriterion[] | null {
       const names = scopeNames(values[reposIndex] ?? "");
       if (!names) return null;
       if (names.length) criterion.repos = names;
+    }
+    if (baselineIndex >= 0) {
+      const expectation = (values[baselineIndex] ?? "").replace(/^`|`$/g, "").trim().toLowerCase();
+      if (expectation && expectation !== "pass" && expectation !== "fail") return null;
+      if (expectation) criterion.baseline = expectation;
+    }
+    if (effectsIndex >= 0) {
+      const effects = (values[effectsIndex] ?? "").replace(/^`|`$/g, "").trim().toLowerCase();
+      if (effects && effects !== "read" && effects !== "write") return null;
+      if (effects) criterion.effects = effects;
     }
     ids.add(key);
     criteria.push(criterion);
@@ -307,6 +330,35 @@ export function citedCommitShas(text: string): string[] {
     if (!shas.includes(sha)) shas.push(sha);
   }
   return shas;
+}
+
+const ARTIFACTS_RE = /\*\*Artifacts:\*\*[ \t]*(inspected|none|blocked)\b[ \t]*([^\n]*)/i;
+
+/**
+ * What the handoff says about the artifacts the ticket names: attachments, exports, screenshots,
+ * linked documents. `inspected` means every one was opened and read, or is covered by another that
+ * was. `none` means the ticket has none. `blocked` means a required one could not be opened; the
+ * rest of the line names which and why.
+ */
+export type ArtifactAccount = { state: "inspected" | "none" | "blocked"; detail: string };
+
+export function parseArtifacts(text: string): ArtifactAccount | null {
+  const match = text.match(ARTIFACTS_RE);
+  if (!match) return null;
+  return { state: match[1].toLowerCase() as ArtifactAccount["state"], detail: match[2].trim() };
+}
+
+/**
+ * Why a BUILDABLE handoff must not build because of the ticket's artifacts, or null when it may.
+ * `missing`: the ticket has attachments and the handoff does not account for them.
+ * `contradicted`: the handoff says there are none and the tracker says there are some.
+ * A `blocked` account is handled before the verdict, since it parks the ticket whatever the verdict.
+ */
+export function artifactsBlockBuild(text: string, attachmentCount: number): "missing" | "contradicted" | null {
+  const account = parseArtifacts(text);
+  if (!account) return attachmentCount > 0 ? "missing" : null;
+  if (account.state === "none" && attachmentCount > 0) return "contradicted";
+  return null;
 }
 
 const EVIDENCE_RE = /\*\*Evidence:\*\*\s*(queried|not-applicable)\b/i;

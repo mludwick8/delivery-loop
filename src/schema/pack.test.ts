@@ -45,6 +45,42 @@ describe("pack requirements", () => {
     assert.throws(() => loadPack(write(base.replace("mode: none", "mode: command"))), /eligibility/);
   });
 
+  it("deletes landed branches only when asked, and only for fast-forward landings", () => {
+    const fastForward = base.replace("landingStrategy: pull-request", "landingStrategy: fast-forward");
+    assert.equal(loadPack(write(fastForward)).deleteLandedBranches, undefined, "the default keeps the branch");
+    assert.equal(loadPack(write(`${fastForward}deleteLandedBranches: true\n`)).deleteLandedBranches, true);
+    assert.equal(loadPack(write(`${fastForward}deleteLandedBranches: false\n`)).deleteLandedBranches, false);
+    assert.throws(() => loadPack(write(`${fastForward}deleteLandedBranches: yes please\n`)), /deleteLandedBranches is a boolean/);
+    assert.throws(() => loadPack(write(`${base}deleteLandedBranches: true\n`)), /applies to landingStrategy: fast-forward/);
+  });
+
+  it("declares services as a checked list of TCP endpoints with an optional start command", () => {
+    assert.equal(loadPack(write(base)).services, undefined);
+    const services = `services:
+  - name: dev-database
+    check: { host: 127.0.0.1, port: 5432 }
+    start: pnpm dev:tunnel
+    startTimeoutMs: 90000
+    keepaliveMs: 180000
+  - name: cache
+    check: { host: localhost, port: 6379 }
+`;
+    assert.deepEqual(loadPack(write(base + services)).services, [
+      { name: "dev-database", check: { host: "127.0.0.1", port: 5432 }, start: "pnpm dev:tunnel", startTimeoutMs: 90000, keepaliveMs: 180000 },
+      { name: "cache", check: { host: "localhost", port: 6379 } },
+    ]);
+    for (const [bad, message] of [
+      ["services: nope\n", /services is a list/],
+      ["services:\n  - { name: a, check: { host: h, port: 0 } }\n", /needs check/],
+      ["services:\n  - { name: a, check: { host: h, port: 99999 } }\n", /needs check/],
+      ["services:\n  - { name: 'a b', check: { host: h, port: 1 } }\n", /needs a name/],
+      ["services:\n  - { name: a, check: { host: h, port: 1 } }\n  - { name: a, check: { host: h, port: 2 } }\n", /repeats the service name a/],
+      ["services:\n  - { name: a, check: { host: h, port: 1 }, start: '  ' }\n", /start must be a non-empty command/],
+      ["services:\n  - { name: a, check: { host: h, port: 1 }, keepaliveMs: 0 }\n", /keepaliveMs must be a positive integer/],
+    ] as const)
+      assert.throws(() => loadPack(write(base + bad)), message);
+  });
+
   it("validates Jira configuration without embedding credentials", () => {
     const jira = base.replace("tracker: linear", "tracker: jira") + `jira:
   apiBaseUrl: https://jira.example.test
@@ -139,6 +175,15 @@ workerKeys:
   it("refuses a transient budget that is not a count or a wait", () => {
     assert.throws(() => loadPack(write(`${base}transient:\n  maxAttempts: 0\n`)), /transient.maxAttempts/);
     assert.throws(() => loadPack(write(`${base}transient:\n  maxWaitMs: -1\n`)), /transient.maxWaitMs/);
+  });
+
+  it("reads requireModelEcho as a boolean", () => {
+    const httpBase = base.replace("worker: cursor", "worker: http");
+    const http = (extra: string) =>
+      write(`${httpBase}\nworkerHttp:\n  startUrl: https://host.example/start\n  statusUrl: https://host.example/status/{id}\n${extra}`);
+    assert.equal(loadPack(http("  requireModelEcho: true\n")).workerHttp?.requireModelEcho, true);
+    assert.equal(loadPack(http("")).workerHttp?.requireModelEcho, undefined);
+    assert.throws(() => loadPack(http("  requireModelEcho: yes-please\n")), /requireModelEcho is a boolean/);
   });
 
   it("defaults the http worker wait inside the job budget", () => {
@@ -389,6 +434,56 @@ journeyCommand: node scripts/journey-proof.mjs
     assert.deepEqual(loaded.promotionStages[0]?.refs, { "customer-app": ["dev-a", "dev-b"] });
     assert.equal(loaded.promotionStages[0]?.verify, undefined);
     assert.equal(loaded.promotionStages[0]?.promote, undefined);
+  });
+
+  it("accepts a candidate check command with its own timeout and rejects a timeout without one", () => {
+    const loaded = loadPack(write(`${base}candidateCheckCommand: ./scripts/candidate-check.sh\ncandidateCheck:\n  timeoutMs: 90000\n`));
+    assert.equal(loaded.candidateCheckCommand, "./scripts/candidate-check.sh");
+    assert.deepEqual(loaded.candidateCheck, { timeoutMs: 90000 });
+    assert.equal(loadPack(write(base)).candidateCheckCommand, undefined);
+    assert.throws(() => loadPack(write(`${base}candidateCheck:\n  timeoutMs: 90000\n`)), /candidateCheck needs candidateCheckCommand/);
+    assert.throws(() => loadPack(write(`${base}candidateCheckCommand: "  "\n`)), /candidateCheckCommand must be non-empty/);
+    assert.throws(() => loadPack(write(`${base}candidateCheckCommand: ./x\ncandidateCheck:\n  timeoutMs: 0\n`)), /candidateCheck\.timeoutMs/);
+  });
+
+  it("accepts a preflight command with its own timeout and rejects a timeout without one", () => {
+    const stage = `promotionStages:
+  - id: dev
+    target: dev
+    authorization: deliver
+    preflightCommand: ./scripts/preflight.sh
+    preflight:
+      timeoutMs: 2000
+    promoteCommand: ./scripts/promote.sh
+    repos:
+      - api
+    verifyCommand: ./scripts/verify.sh`;
+    const loaded = loadPack(write(base.replace("promotionStages: []", stage)));
+    assert.equal(loaded.promotionStages[0]?.preflightCommand, "./scripts/preflight.sh");
+    assert.deepEqual(loaded.promotionStages[0]?.preflight, { timeoutMs: 2000 });
+    assert.throws(() => loadPack(write(base.replace("promotionStages: []", stage.replace("    preflightCommand: ./scripts/preflight.sh\n", "")))), /preflight needs preflightCommand/);
+    assert.throws(() => loadPack(write(base.replace("promotionStages: []", stage.replace("./scripts/preflight.sh", "''")))), /preflightCommand must be non-empty/);
+    assert.throws(() => loadPack(write(base.replace("promotionStages: []", stage.replace("timeoutMs: 2000", "timeoutMs: 0")))), /preflight\.timeoutMs/);
+  });
+
+  it("accepts a fixture command with its own timeout and rejects a timeout without one", () => {
+    const stage = `promotionStages:
+  - id: dev
+    target: dev
+    authorization: deliver
+    promoteCommand: ./scripts/promote.sh
+    repos:
+      - api
+    verifyCommand: ./scripts/verify.sh
+    fixtureCommand: ./scripts/fixture.sh
+    fixture:
+      timeoutMs: 4500`;
+    const loaded = loadPack(write(base.replace("promotionStages: []", stage)));
+    assert.equal(loaded.promotionStages[0]?.fixtureCommand, "./scripts/fixture.sh");
+    assert.deepEqual(loaded.promotionStages[0]?.fixture, { timeoutMs: 4500 });
+    assert.throws(() => loadPack(write(base.replace("promotionStages: []", stage.replace("    fixtureCommand: ./scripts/fixture.sh\n", "")))), /fixture needs fixtureCommand/);
+    assert.throws(() => loadPack(write(base.replace("promotionStages: []", stage.replace("./scripts/fixture.sh", "''")))), /fixtureCommand must be non-empty/);
+    assert.throws(() => loadPack(write(base.replace("promotionStages: []", stage.replace("timeoutMs: 4500", "timeoutMs: 0")))), /fixture\.timeoutMs/);
   });
 
   it("accepts a positive command timeout and rejects any other timeout value", () => {

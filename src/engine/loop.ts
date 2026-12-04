@@ -1,6 +1,8 @@
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -10,7 +12,7 @@ import { ensureAwsSession } from "./aws-session.ts";
 import { assertReferencedCredentials, stageAskpassEnv, stageGitPassword } from "./credentials.ts";
 import { noteMint } from "./credential-log.ts";
 import { parseTypedStageOutcome, transientReason, transientWaitMs, type StageCommandResult } from "./step-outcome.ts";
-import { githubRepoFromUrl, type CompareStatus, type DeliveryState, type DesignCheckProbe, type FetchLike, type ForgeAdapter, type ListedPull, type LinearProgramTracker, type StageVerificationReceipt, type Ticket, type TrackerAdapter, type WorkerAdapter } from "../adapters/types.js";
+import { githubRepoFromUrl, type CompareStatus, type DeliveryState, type DesignCheckProbe, type FetchLike, type ForgeAdapter, type JsonValue, type ListedPull, type LinearProgramTracker, type StageVerificationReceipt, type Ticket, type TrackerAdapter, type WorkerAdapter, type WorkerResult, type WorkerStart } from "../adapters/types.js";
 import { agentHome, holdStatus, repoByName, unblockingStates, workerKeyNames, type ProjectPack, type PromotionStage, type RepoSpec } from "../schema/pack.js";
 import {
   designRepairText,
@@ -20,6 +22,8 @@ import {
   figmaTokenValue,
   ticketFigmaUrls,
 } from "./design-gate.ts";
+import { effectsProblem, writeCriteria } from "./effects.ts";
+import { baselineCriteria, evaluateBaseline, parseCandidateCheckOutput, type CandidateCheckInput } from "./candidate-check.ts";
 import { releaseVersionFromTag } from "./engine-heal.ts";
 import { selectIntakeStarts, type IntakeCandidate } from "./intake-parallel.ts";
 import { isGithubActionsRunActive } from "./github-run-status.js";
@@ -42,12 +46,15 @@ import {
   type CompileProgramResult,
   type DeliveryLeaseStamp,
 } from "./linear-harness-policy.js";
-import { confirmLandBranches, lookupRemoteHead, renderBranch } from "./land-branches.js";
+import { confirmLandBranches, fetchTrunkTip, lookupRemoteHead, renderBranch } from "./land-branches.js";
+import { startServices, type ServiceRuntime } from "./services.ts";
 import {
   citedCommitShas,
   invariantExists,
+  artifactsBlockBuild,
   investigationBlocksBuild,
   journeyEvidenceBlocksBuild,
+  parseArtifacts,
   journeyEvidenceProven,
   journeyRequiresProof,
   parkStateForVerdict,
@@ -75,8 +82,11 @@ import {
   HealExhaustedError,
   healVerdict,
   ownerHealPrompt,
+  ownerHealOutcome,
   shipNoSignature,
   type HealVerdict,
+  type OwnerHealOutcome,
+  type OwnerRepairCandidate,
 } from "./stall.js";
 
 export type LoopDeps = {
@@ -97,8 +107,12 @@ export type LoopDeps = {
   program?: CompileProgramResult | null;
   /** Override for tests. Default asks `gh` whether the stamped run is still live. */
   githubRunActive?: (runId: string | null) => boolean | null;
+  /** Override for tests. Default signals the pid on this host. A dead owner releases its lease. */
+  processAlive?: (pid: number) => boolean;
   /** Override for tests. Default is `git ls-remote` for refs/heads/<branch>. */
   lookupHead?: (repoUrl: string, branch: string) => string | null;
+  /** Override for tests. Default opens real TCP connections and spawns real processes. */
+  serviceRuntime?: Partial<ServiceRuntime>;
   /** Override for tests. Default waits 30s between quality checks. */
   sleep?: (ms: number) => Promise<void>;
   qualityPollMs?: number;
@@ -114,12 +128,15 @@ export type LoopDeps = {
   /**
    * An explicit command may open the same owner edit; sweep otherwise uses
    */
-  ownerHeal?: (input: { prompt: string; repoUrl: string; baseRef: string }) => Promise<void | string>;
+  ownerHeal?: (input: { prompt: string; repoUrl: string; baseRef: string; identifier: string; criteriaRevision: string; deadline: number }) => Promise<OwnerHealOutcome | import("../adapters/types.js").WorkerResult | string | void>;
+  /** Client policy, not a landing implementation. The engine owns the mutation. */
+  validateOwnerRepair?: (input: { identifier: string; criteriaRevision: string; repo: RepoSpec; candidate: OwnerRepairCandidate; base: string }) => Promise<void>;
   /** Runs `qualityCommand` when `check` is `command`. Default runs it in the checkout. */
   runCommand?: (
     command: string,
     cwd: string,
     env?: NodeJS.ProcessEnv,
+    timeoutMs?: number,
   ) => { status: number | null; stdout?: string; stderr?: string };
   /**
    * Figma REST token. `null` means the token is absent. Unset reads
@@ -180,9 +197,19 @@ export type LoopDeps = {
    * Credential calls use the process credential log.
    */
   engineLog?: (line: string) => void;
+  /** Must exclude all other runners for this ticket until the callback finishes. */
+  withTicketLock?: (identifier: string, run: () => Promise<TicketResult>) => Promise<TicketResult>;
 };
 
 const deliveryStateCache = new WeakMap<LoopDeps, Map<string, DeliveryState>>();
+const activeTicketLock = new AsyncLocalStorage<{ deps: LoopDeps; identifier: string }>();
+
+function requireActiveTicketLock(deps: LoopDeps, ticket: Ticket): void {
+  const held = activeTicketLock.getStore();
+  if (deps.worker.requiresAtomicLease && (held?.deps !== deps || held.identifier !== ticket.identifier)) {
+    throw new Error("This worker requires an active atomic ticket lock");
+  }
+}
 
 async function readDeliveryState(deps: LoopDeps, ticket: Ticket): Promise<DeliveryState> {
   let states = deliveryStateCache.get(deps);
@@ -287,6 +314,7 @@ export type TicketResult = {
     | "journey-missing"
     | "worker-failed"
     | "worker-running"
+    | "worker-uncertain"
     | "heal-exhausted"
     | "blocked"
     | "already-complete"
@@ -300,7 +328,7 @@ export type TicketResult = {
  * A ticket that stays in intake is the heal running again, not a failed run.
  */
 export function deliveryExitCode(result: { outcome: string }): number {
-  if (result.outcome === "land-blocked") return 1;
+  if (result.outcome === "land-blocked" || result.outcome === "worker-uncertain") return 1;
   return 0;
 }
 
@@ -361,7 +389,7 @@ async function noteLiveRun(
   const token = leaseRunToken(runId);
   if (token === "pending") return;
   const now = deps.nowMs ?? Date.now();
-  await writeMarker(deps, ticket, "delivery-lease", leaseMarkerBody(now, phase, token));
+  await writeMarker(deps, ticket, "delivery-lease", leaseMarkerBody(now, phase, token, ticket.criteriaRevision, deps.worker));
 }
 
 /** 401 and 403 from the forge. Message text is not a signal. */
@@ -371,7 +399,11 @@ export function ownerOnlyLandFailure(error: unknown): boolean {
   return status === 401 || status === 403;
 }
 
-function leaseMarkerBody(nowMs: number, phase: string, runId: string): string {
+function workerIdentity(worker: WorkerAdapter): string {
+  return createHash("sha256").update(JSON.stringify([worker.kind, worker.leaseScope ?? ""])).digest("hex");
+}
+
+function leaseMarkerBody(nowMs: number, phase: string, runId: string, criteriaRevision: string, worker: WorkerAdapter): string {
   const gha = process.env.GITHUB_RUN_ID?.trim() ?? "";
   return JSON.stringify({
     schemaVersion: 2,
@@ -380,7 +412,19 @@ function leaseMarkerBody(nowMs: number, phase: string, runId: string): string {
     cursorAgentId: /^bc-[a-z0-9-]+$/i.test(runId) ? runId : null,
     cursorRunId: runId,
     cursorPhase: phase,
+    criteriaRevision,
+    workerIdentity: workerIdentity(worker),
+    owner: /^\d+$/.test(gha) ? null : { host: hostname(), pid: process.pid },
   });
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as { code?: string }).code === "EPERM";
+  }
 }
 
 const RELEASE_LEASE = JSON.stringify({ schemaVersion: 2, released: true });
@@ -393,6 +437,9 @@ function previousOwnerActive(
   if (stamp.ghaRunId) {
     const ask = deps.githubRunActive ?? ((id) => isGithubActionsRunActive(id));
     return ask(stamp.ghaRunId);
+  }
+  if (stamp.owner && stamp.owner.host === hostname()) {
+    return (deps.processAlive ?? processAlive)(stamp.owner.pid);
   }
   if (stamp.cursorRunId === "pending") return false;
   return null;
@@ -444,7 +491,9 @@ const GENERIC_GROUND = [
 function criteriaMatrix(criteria: readonly AcceptanceCriterion[]): string {
   const stages = criteria.some((row) => row.stages && row.stages.length > 0);
   const repos = criteria.some((row) => row.repos && row.repos.length > 0);
-  const head = ["ID", "Text", "Source", ...(stages ? ["Stages"] : []), ...(repos ? ["Repos"] : [])];
+  const baseline = criteria.some((row) => row.baseline);
+  const effects = criteria.some((row) => row.effects);
+  const head = ["ID", "Text", "Source", ...(stages ? ["Stages"] : []), ...(repos ? ["Repos"] : []), ...(baseline ? ["Baseline"] : []), ...(effects ? ["Effects"] : [])];
   const line = (cells: string[]) => `| ${cells.join(" | ")} |`;
   return [
     "## Acceptance criteria",
@@ -456,6 +505,8 @@ function criteriaMatrix(criteria: readonly AcceptanceCriterion[]): string {
       row.source.replaceAll("|", "\\|"),
       ...(stages ? [row.stages?.join(", ") ?? ""] : []),
       ...(repos ? [row.repos?.join(", ") ?? ""] : []),
+      ...(baseline ? [row.baseline ?? ""] : []),
+      ...(effects ? [row.effects ?? ""] : []),
     ])),
   ].join("\n");
 }
@@ -480,7 +531,7 @@ function groundPrompt(ticket: Ticket, deps: LoopDeps): string {
     "One **Decision:** sentence that cites that id. **Symbols:** `repo/path#symbol`. **Repos:** in backticks, and only names from the land-repo list.",
     "Normalize every acceptance criterion into one table with stable unique IDs, exact criterion text, and its source. Preserve every distinct requirement from the ticket and linked evidence.",
     "The work order's Acceptance criteria table is authoritative. Build and stage verification reuse the same IDs and text.",
-    "Optional columns are Stages and Repos. An empty cell applies the criterion to every stage, or to every repo that stage landed. A stage receipt covers exactly the criteria that apply to it. Evidence from another stage is not reused.",
+    "Optional columns are Stages, Repos and Baseline. An empty cell applies the criterion to every stage, or to every repo that stage landed. Baseline is pass or fail: what the criterion's check must do on the app as it is now, before this change lands. A stage receipt covers exactly the criteria that apply to it. Evidence from another stage is not reused.",
     "Every BUILDABLE handoff includes **Prior request:** none | kept | replaced <id> | ask.",
     "none means no written rule asked for the current behavior. kept means one did and this ticket keeps it. replaced names the ticket this one undoes. ask means a rule asked for the current behavior and this ticket does not undo it. The runner records ask as kept.",
     "A missing line, or replaced without a ticket id, stays in intake. ask does not. With no symbols, ask closes the ticket as already done. With symbols, the same land path continues. The verdict stays BUILDABLE.",
@@ -497,6 +548,9 @@ function groundPrompt(ticket: Ticket, deps: LoopDeps): string {
     "not-applicable means the done-state is not a journey a person walks.",
     `recorded means the done-state includes journey proof. Web proof is an https recording or screenshot URL (png, jpg, jpeg, webp, gif, mp4, webm, mov, or an /artifacts/ URL) in the build receipt. The build handoff includes that raw URL in backticks and omits the **Journey proof:** prefix; the configured journey command prints the prefix. Mobile proof is **Journey proof:** a route test on the exact landed commit, \`repo/path_test.dart\` or \`repo/path.test.ts\`, whose path matches \`${deps.pack.journeySpec?.trim() || DEFAULT_JOURNEY_SPEC}\`. A sentence that names no token is not proof. A PostHog replay or embedded link on posthog.com counts. A presigned link that expires does not. A spec outside that pattern stays in intake. If the route test is not on the landed commit, the engine checks configured delivery-stage refs (or the repo trunk when refs are not configured); promotion receipts remain bound to the exact landed SHAs and criteria revision.`,
     "blocked means this run did not produce the proof. The build still verifies it, and the ticket stays off complete until the proof is real. A missing line stays in intake. not-applicable is the only line that skips the walk.",
+    "Every handoff includes **Artifacts:** inspected | none | blocked, whatever the verdict. Artifacts are the attachments, exports, screenshots and linked documents the ticket and its parents name.",
+    "inspected means you opened and read every one, or one you read stands for it and you say which. none means the ticket names none. blocked names each artifact you could not open and why, on the same line. A blocked artifact is not a guess: do not infer what it holds. The ticket is then parked, not built, and stays parked until its requirements change.",
+    "A BUILDABLE handoff for a ticket that has attachments must say inspected. A missing line, or none on a ticket with attachments, stays in intake.",
     `Enabled connectors: ${deps.pack.connectors.join(", ") || "(none)"}`,
     landRepoLine(deps.pack),
     designPromptLines(ticket, deps),
@@ -532,6 +586,25 @@ function journeyWalkText(spec: string): string {
   ].join(" ");
 }
 
+function effectsText(criteria: readonly AcceptanceCriterion[]): string {
+  if (writeCriteria(criteria).length === 0) return "";
+  return [
+    "A criterion whose Effects is write is checked by a verifier that lets it change data, but only data it created itself.",
+    "Its check must create what it needs, name it so it can be told apart from real records, and never touch a record it did not create.",
+    "The runner removes what the check created. Do not delete, reset or edit anything else, and do not edit the verifier's runtime or its limits. If the check needs a change the verifier does not allow, say so in your handoff.",
+  ].join(" ");
+}
+
+function baselineText(criteria: readonly AcceptanceCriterion[]): string {
+  if (baselineCriteria(criteria).length === 0) return "";
+  return [
+    "A criterion with a Baseline is checked before this change lands, against the app as it is now.",
+    "pass means the criterion covers behavior that already exists, so its check must pass without your change.",
+    "fail means it covers new behavior, so its check must fail without your change, or it cannot tell the change from no change.",
+    "A mismatch means the check is wrong. It assumes something false about the real data or UI. Fix the check. Do not weaken what it asserts.",
+  ].join(" ");
+}
+
 function buildPrompt(
   ticket: Ticket,
   orderText: string,
@@ -552,11 +625,15 @@ function buildPrompt(
     `Implement only this work order for ${ticket.identifier}.`,
     orderText,
     `Acceptance matrix for implementation:\n${criteriaMatrix(parseWorkOrder(orderText)?.criteria ?? [])}`,
-    branches.length
-      ? `Push these branches from each repo trunk: ${branches.join(", ")}. Include repo and branch in the handoff. Do not merge.`
-      : "Stay inside the allowlist. Run the validation commands. Push a branch and report the branch name and commit. Do not merge.",
+    deps.worker.runnerPublishesCandidate
+      ? "Return the candidate through the worker handoff. Do not push or merge; the runner validates and publishes it."
+      : branches.length
+        ? `Push these branches from each repo trunk: ${branches.join(", ")}. Include repo and branch in the handoff. Do not merge.`
+        : "Stay inside the allowlist. Run the validation commands. Push a branch and report the branch name and commit. Do not merge.",
     "Stay inside the allowlist. Run the validation commands.",
     journeyWalkText(deps.pack.journeySpec?.trim() || DEFAULT_JOURNEY_SPEC),
+    baselineText(parseWorkOrder(orderText)?.criteria ?? []),
+    effectsText(parseWorkOrder(orderText)?.criteria ?? []),
     retry,
   ].filter((part) => part.length > 0).join("\n\n");
 }
@@ -718,8 +795,9 @@ function landingTargets(
   return targets.length ? targets : null;
 }
 
-function trunkCommitSha(dir: string, trunk: string, identifier: string, text: string): string | null {
+function trunkCommitSha(dir: string, localTrunk: string, identifier: string, text: string): string | null {
   if (!existsSync(join(dir, ".git"))) return null;
+  const trunk = fetchTrunkTip(dir, localTrunk) ?? localTrunk;
   const named = spawnSync(
     "git",
     ["-C", dir, "log", trunk, "--grep", identifier, "-1", "--format=%H"],
@@ -768,9 +846,41 @@ function trunkTicketCommits(
   return rows;
 }
 
-async function finishWorker(worker: WorkerAdapter, runId: string) {
-  const joined = await worker.join(runId);
+class WorkerUncertainError extends Error {
+  constructor() {
+    super("Worker status is uncertain; no replacement was started");
+  }
+}
+
+async function startWorker(deps: LoopDeps, ticket: Ticket, phase: string, input: WorkerStart) {
+  requireActiveTicketLock(deps, ticket);
+  let reserved = "";
+  let started: { runId: string };
+  try {
+    started = await deps.worker.start({ ...input, criteriaRevision: ticket.criteriaRevision, identifier: ticket.identifier, onDispatch: async (runId) => {
+      if (reserved) throw new WorkerUncertainError();
+      if (leaseRunToken(runId) === "pending") throw new Error("Invalid worker dispatch ID");
+      await noteLiveRun(deps, ticket, phase, runId);
+      reserved = runId;
+    } });
+  } catch (error) {
+    if (reserved) throw new WorkerUncertainError();
+    throw error;
+  }
+  if (reserved && started.runId !== reserved) throw new WorkerUncertainError();
+  if (!reserved) await noteLiveRun(deps, ticket, phase, started.runId);
+  return started;
+}
+
+async function finishWorker(worker: WorkerAdapter, runId: string, ticket: Ticket) {
+  let joined;
+  try {
+    joined = await worker.join(runId, { criteriaRevision: ticket.criteriaRevision, identifier: ticket.identifier });
+  } catch {
+    throw new WorkerUncertainError();
+  }
   if (joined.status === "failed") {
+    if (joined.failure !== "terminal") throw new WorkerUncertainError();
     throw new Error(joined.text || "worker failed");
   }
   return joined;
@@ -842,11 +952,44 @@ export async function runTicket(deps: LoopDeps, ticket: Ticket): Promise<TicketR
     noteDone(deps, result);
     return result;
   }
+  if (deps.worker.requiresAtomicLease && !deps.withTicketLock) {
+    const result: TicketResult = { identifier: ticket.identifier, outcome: "policy-error",
+      reasonCode: "policy-error", detail: "This worker requires an atomic ticket lock" };
+    noteDone(deps, result);
+    return result;
+  }
   try {
-    const result = await executeTicket(deps, ticket);
+    let entered = false;
+    const run = async (): Promise<TicketResult> => {
+      if (entered) throw new Error("Ticket lock callback was invoked more than once");
+      entered = true;
+      return activeTicketLock.run({ deps, identifier: ticket.identifier }, async () => {
+        if (!deps.worker.requiresAtomicLease) return executeTicket(deps, ticket);
+        const fresh = await deps.tracker.get(ticket.identifier);
+        if (fresh.identifier !== ticket.identifier) {
+          return { identifier: ticket.identifier, outcome: "policy-error", reasonCode: "policy-error", detail: "Tracker returned a different ticket" };
+        }
+        if (fresh.criteriaRevision !== ticket.criteriaRevision) {
+          return { identifier: ticket.identifier, outcome: "blocked", reasonCode: "requirements-changed", detail: "Ticket requirements changed before worker admission" };
+        }
+        const decision = await checkEligibility(deps, fresh);
+        if (decision.outcome !== "eligible") {
+          return { identifier: ticket.identifier, outcome: decision.outcome, reasonCode: decision.reasonCode, detail: decision.reason };
+        }
+        return executeTicket(deps, fresh);
+      });
+    };
+    const result = deps.withTicketLock
+      ? await deps.withTicketLock(ticket.identifier, run)
+      : await executeTicket(deps, ticket);
     noteDone(deps, result);
     return result;
   } catch (error) {
+    if (error instanceof WorkerUncertainError) {
+      const result: TicketResult = { identifier: ticket.identifier, outcome: "worker-uncertain", detail: error.message };
+      noteDone(deps, result);
+      return result;
+    }
     if (error instanceof EligibilityGateError) {
       const result: TicketResult = {
         identifier: ticket.identifier,
@@ -906,25 +1049,65 @@ async function executeTicket(deps: LoopDeps, ticket: Ticket): Promise<TicketResu
   }
 
   const home = agentHome(deps.pack);
+  let resumedWorker: { ground: WorkerResult; build?: WorkerResult } | undefined;
   if (lease.cursorRunId && lease.cursorRunId !== "pending") {
-    const joined = await deps.worker.join(
-      JSON.stringify({ agentId: lease.cursorRunId, runId: lease.cursorRunId, status: "running" }),
-    );
+    if (lease.workerIdentity !== undefined && lease.workerIdentity !== workerIdentity(deps.worker)) {
+      return { identifier: ticket.identifier, outcome: "worker-uncertain", detail: "Previous worker belongs to a different backend; no replacement was started" };
+    }
+    let joined;
+    try {
+      joined = await deps.worker.join(
+        deps.worker.resumeRun?.(lease.cursorRunId) ?? lease.cursorRunId,
+        { criteriaRevision: ticket.criteriaRevision, identifier: ticket.identifier },
+      );
+    } catch {
+      return { identifier: ticket.identifier, outcome: "worker-uncertain", detail: "Previous worker status is unavailable; no replacement was started" };
+    }
+    if (joined.status === "failed" && joined.failure !== "terminal") {
+      return { identifier: ticket.identifier, outcome: "worker-uncertain", detail: "Previous worker failed or its status is uncertain; no replacement was started" };
+    }
     if (joined.status === "running") {
       return { identifier: ticket.identifier, outcome: "worker-running", detail: lease.cursorRunId };
     }
     if (joined.status === "finished" && joined.text.trim() && journeyProofReceiptState(deps, ticket)?.attempted) {
       await rememberJourneyReceipt(deps, ticket, joined.text);
     }
+    if (joined.status === "finished" && lease.criteriaRevision === ticket.criteriaRevision) {
+      if (lease.cursorPhase === "ground") resumedWorker = { ground: joined };
+      if (lease.cursorPhase === "build") {
+        const saved = resumeProofTexts(deps, ticket);
+        if (!saved.declared.trim()) {
+          return { identifier: ticket.identifier, outcome: "worker-uncertain", detail: "Previous build has no matching work order; no replacement was started" };
+        }
+        resumedWorker = { ground: { status: "finished", text: saved.declared }, build: joined };
+      }
+    }
   }
-  await writeMarker(deps, ticket, "delivery-lease", leaseMarkerBody(now, "ground", "pending"));
+  await writeMarker(deps, ticket, "delivery-lease", resumedWorker && lease.cursorRunId && lease.cursorPhase
+    ? leaseMarkerBody(now, lease.cursorPhase, lease.cursorRunId, ticket.criteriaRevision, deps.worker)
+    : leaseMarkerBody(now, "ground", "pending", ticket.criteriaRevision, deps.worker));
   let keepLease = false;
   try {
-    const result = await runHeldTicket(deps, ticket, home);
+    const result = await runHeldTicket(deps, ticket, home, resumedWorker);
     keepLease = result.outcome === "worker-running";
     return result;
+  } catch (error) {
+    if (error instanceof WorkerUncertainError) keepLease = true;
+    throw error;
   } finally {
     if (!keepLease) await writeMarker(deps, ticket, "delivery-lease", RELEASE_LEASE).catch(() => undefined);
+  }
+}
+
+/** The recorded reason this ticket is parked on an artifact, while its requirements are unchanged. */
+function artifactBlocker(deps: LoopDeps, ticket: Ticket): string | null {
+  const body = deliveryStateCache.get(deps)?.get(ticket.identifier)?.markers.find((item) => item.kind === "artifact-blocker")?.body;
+  if (!body) return null;
+  try {
+    const parsed = JSON.parse(body) as { revision?: unknown; detail?: unknown };
+    return parsed.revision === ticket.criteriaRevision && typeof parsed.detail === "string" ? parsed.detail : null;
+  } catch {
+    return null;
   }
 }
 
@@ -932,37 +1115,58 @@ async function runHeldTicket(
   deps: LoopDeps,
   ticket: Ticket,
   home: { url: string; trunk: string },
+  resumedWorker?: { ground: WorkerResult; build?: WorkerResult },
 ): Promise<TicketResult> {
   const credential = await stopForMissingFigmaToken(deps, ticket);
   if (credential) return credential;
   const marker = deliveryStateCache.get(deps)?.get(ticket.identifier)?.markers.find((item) => item.kind === "land-resume")?.body ?? null;
   const resumed = await resumeMarkedLand(deps, ticket, marker);
   if (resumed) return resumed;
+  const settled = await resumeLandedWork(deps, ticket);
+  if (settled) return settled;
   const existing = await resumeExistingPulls(deps, ticket);
   if (existing) return existing;
+  const parked = artifactBlocker(deps, ticket);
+  if (parked) return { identifier: ticket.identifier, outcome: "blocked", detail: `artifacts: ${parked}` };
   let ground;
   noteTicket(deps, { identifier: ticket.identifier, phase: "ground" });
   try {
-    const started = await deps.worker.start({
-      prompt: groundPrompt(ticket, deps),
-      repoUrl: home.url,
-      baseRef: home.trunk,
-    });
-    await noteLiveRun(deps, ticket, "ground", started.runId);
-    ground = await finishWorker(deps.worker, started.runId);
-    if (ground.status === "running") {
-      return {
-        identifier: ticket.identifier,
-        outcome: "worker-running",
-        detail: `cursor_run=${started.runId}`,
-      };
+    if (resumedWorker) {
+      ground = resumedWorker.ground;
+    } else {
+      const started = await startWorker(deps, ticket, "ground", {
+        prompt: groundPrompt(ticket, deps),
+        repoUrl: home.url,
+        baseRef: home.trunk,
+        phase: "ground",
+      });
+      ground = await finishWorker(deps.worker, started.runId, ticket);
+      if (ground.status === "running") {
+        return {
+          identifier: ticket.identifier,
+          outcome: "worker-running",
+          detail: `cursor_run=${started.runId}`,
+        };
+      }
     }
   } catch (error) {
+    if (error instanceof WorkerUncertainError) throw error;
     return {
       identifier: ticket.identifier,
       outcome: "worker-failed",
       detail: error instanceof Error ? error.message : String(error),
     };
+  }
+
+  const account = parseArtifacts(ground.text);
+  if (account?.state === "blocked") {
+    const detail = account.detail || "the handoff names no artifact";
+    await writeMarker(deps, ticket, "artifact-blocker", JSON.stringify({ revision: ticket.criteriaRevision, detail }));
+    await deps.tracker.comment(
+      ticket.identifier,
+      `Grounding could not inspect: ${detail}\n\nThe ticket is parked, not built. It stays parked until its requirements change.`,
+    );
+    return { identifier: ticket.identifier, outcome: "blocked", detail: `artifacts: ${detail}` };
   }
 
   const verdict: Verdict | null = verdictForGround(ticket.identifier, ground.text);
@@ -1036,6 +1240,17 @@ async function runHeldTicket(
       "BUILDABLE requires **Outside grant:** none | open. The ticket stays in intake.",
     );
     return { identifier: ticket.identifier, outcome: "invalid-packet", detail: "outside-grant" };
+  }
+
+  const artifacts = artifactsBlockBuild(ground.text, ticket.attachments.length);
+  if (artifacts) {
+    await deps.tracker.comment(
+      ticket.identifier,
+      artifacts === "missing"
+        ? "BUILDABLE needs **Artifacts:** inspected | none | blocked, because the ticket has attachments. The ticket stays in intake."
+        : "The handoff says **Artifacts:** none, but the ticket has attachments. The ticket stays in intake.",
+    );
+    return { identifier: ticket.identifier, outcome: "invalid-packet", detail: `artifacts-${artifacts}` };
   }
 
   const journey = journeyEvidenceBlocksBuild(ground.text);
@@ -1174,6 +1389,7 @@ async function runHeldTicket(
         lookup,
       })
     : null;
+  if (resumedWorker?.build) landings = null;
   let retry = "";
   let builtReceipt = "";
   if (landings && deps.pack.landingStrategy === "pull-request") {
@@ -1204,23 +1420,28 @@ async function runHeldTicket(
     let built;
     noteTicket(deps, { identifier: ticket.identifier, phase: "build" });
     try {
-      const started = await deps.worker.start({
-        prompt: buildPrompt(ticket, ground.text, deps, order.repos, retry),
-        repoUrl: home.url,
-        baseRef: home.trunk,
-      });
-      await noteLiveRun(deps, ticket, "build", started.runId);
-      built = await finishWorker(deps.worker, started.runId);
-      if (built.status === "running") {
-        return {
-          identifier: ticket.identifier,
-          outcome: "worker-running",
-          detail: `cursor_run=${started.runId}`,
-        };
+      if (resumedWorker?.build) {
+        built = resumedWorker.build;
+      } else {
+        const started = await startWorker(deps, ticket, "build", {
+          prompt: buildPrompt(ticket, ground.text, deps, order.repos, retry),
+          repoUrl: home.url,
+          baseRef: home.trunk,
+          phase: "build",
+        });
+        built = await finishWorker(deps.worker, started.runId, ticket);
+        if (built.status === "running") {
+          return {
+            identifier: ticket.identifier,
+            outcome: "worker-running",
+            detail: `cursor_run=${started.runId}`,
+          };
+        }
       }
       builtReceipt = built.text;
       await writeMarker(deps, ticket, "work-order", JSON.stringify({ ground: ground.text, receipt: builtReceipt, criteriaRevision: ticket.criteriaRevision }));
     } catch (error) {
+      if (error instanceof WorkerUncertainError) throw error;
       return {
         identifier: ticket.identifier,
         outcome: "worker-failed",
@@ -1244,6 +1465,10 @@ async function runHeldTicket(
       return { identifier: ticket.identifier, outcome: "worker-failed", detail: "no branch" };
     }
   }
+  const unsafeEffects = effectsProblem(order.criteria, deps.pack.promotionStages);
+  if (unsafeEffects) return { identifier: ticket.identifier, outcome: "quality-failed", detail: `effects: ${unsafeEffects}` };
+  const gated = await candidateGate(deps, ticket, landings, order.criteria);
+  if (gated) return gated;
   if (deps.pack.landingStrategy === "fast-forward") {
     const landed = await landFastForward(deps, ticket, landings, grant === "open", ground.text, builtReceipt);
     if (!Array.isArray(landed)) return landed;
@@ -1319,6 +1544,7 @@ async function settleLand(
   try {
     return await landPull(deps, ticket, pr, orderText);
   } catch (error) {
+    if (error instanceof WorkerUncertainError) throw error;
     if (error instanceof HealExhaustedError) {
       return {
         identifier: ticket.identifier,
@@ -1557,7 +1783,7 @@ async function runWithTransient<T extends { status: number | null; output: strin
 
 
 type StageProblem = {
-  outcome: "blocked" | "parked" | "failed" | "broken" | "waiting" | "needs-step";
+  outcome: "blocked" | "parked" | "failed" | "broken" | "waiting" | "needs-step" | "prerequisite";
   stage: PromotionStage;
   reason: string;
   evidence: string[];
@@ -1605,7 +1831,19 @@ export type StageVerifyInput = {
   landedShas: { repo: string; sha: string }[];
   criteria: AcceptanceCriterion[];
   releaseSet: Record<string, string>;
+  /** What the stage's fixture prepare command printed, when it printed JSON. */
+  fixture?: JsonValue;
 };
+
+function parseFixtureHandle(stdout: string): JsonValue | undefined {
+  const text = stdout.trim();
+  if (!text) return undefined;
+  try {
+    return JSON.parse(text) as JsonValue;
+  } catch {
+    return undefined;
+  }
+}
 
 function releaseSetFrom(rows: readonly { repo: string; sha: string }[]): Record<string, string> {
   const set: Record<string, string> = {};
@@ -1804,6 +2042,7 @@ function stageRunFrom(problems: StageProblem[]): StageRun {
   const rank: Record<StageProblem["outcome"], number> = {
     broken: 0,
     failed: 1,
+    prerequisite: 1.5,
     blocked: 2,
     waiting: 3,
     "needs-step": 4,
@@ -1924,7 +2163,7 @@ async function blockTimedOutStage(
   deps: LoopDeps,
   ticket: Ticket,
   stage: PromotionStage,
-  kind: "promote" | "verify" | "continue",
+  kind: "promote" | "verify" | "continue" | "fixture",
   timeoutMs: number,
   landedHere: { repo: string; sha: string }[],
   criteria: readonly AcceptanceCriterion[],
@@ -2002,6 +2241,23 @@ async function runOneStage(
   const commandTimeout = continuing ? stage.continue?.timeoutMs : stage.promote?.timeoutMs;
   if (!command) return { outcome: "failed", stage, reason: `stage ${stage.id} has no continueCommand`, evidence: [] };
   const releaseSet = options.releaseSet ?? releaseSetFrom(landedHere);
+  if (stage.preflightCommand) {
+    const checked = await runStageCommand(deps, stage.preflightCommand, repos[0]!.spec!, {
+      phase: "preflight",
+      ticketId: ticket.identifier,
+      stageId: stage.id,
+      target: stage.target,
+      criteriaRevision: ticket.criteriaRevision,
+      landedShas: landedHere,
+      releaseSet,
+    }, stage.preflight?.timeoutMs);
+    if (checked.timedOut || checked.failed) {
+      const reason = checked.timedOut
+        ? `preflight timed out after ${stage.preflight!.timeoutMs}ms`
+        : `preflight failed: ${checked.failed}`;
+      return { outcome: "prerequisite", stage, reason, evidence: [] };
+    }
+  }
   if (authorization === "ship") {
     const planRepo = repos[0]!;
     const planSha = scoped.find((item) => item.repo === planRepo.name)!.sha;
@@ -2062,7 +2318,33 @@ async function runOneStage(
     releaseSet,
     ...(selectionIds(options.selection) ? { selection: selectionIds(options.selection) } : {}),
   };
-  const verified = await runStageCommand(deps, stage.verifyCommand, verifyRepo, verifyInput, stage.verify?.timeoutMs);
+  let fixture: JsonValue | undefined;
+  if (stage.fixtureCommand) {
+    const prepared = await runStageCommand(deps, stage.fixtureCommand, verifyRepo, { ...verifyInput, phase: "prepare" }, stage.fixture?.timeoutMs);
+    if (prepared.timedOut) return blockTimedOutStage(deps, ticket, stage, "fixture", stage.fixture!.timeoutMs, landedHere, expected);
+    if (prepared.failed) return { outcome: "failed", stage, reason: `fixture prepare failed: ${prepared.failed}`, evidence: [] };
+    fixture = parseFixtureHandle(prepared.stdout);
+  }
+  const verified = await runStageCommand(
+    deps,
+    stage.verifyCommand,
+    verifyRepo,
+    fixture === undefined ? verifyInput : { ...verifyInput, fixture },
+    stage.verify?.timeoutMs,
+  );
+  if (stage.fixtureCommand) {
+    const cleaned = await runStageCommand(
+      deps,
+      stage.fixtureCommand,
+      verifyRepo,
+      { ...verifyInput, phase: "cleanup", ...(fixture === undefined ? {} : { fixture }) },
+      stage.fixture?.timeoutMs,
+    );
+    if (cleaned.timedOut) {
+      return { outcome: "failed", stage, reason: `fixture cleanup timed out after ${stage.fixture!.timeoutMs}ms`, evidence: [] };
+    }
+    if (cleaned.failed) return { outcome: "failed", stage, reason: `fixture cleanup failed: ${cleaned.failed}`, evidence: [] };
+  }
   if (verified.timedOut) return blockTimedOutStage(deps, ticket, stage, "verify", stage.verify!.timeoutMs, landedHere, expected);
   if (authorization === "ship" && verified.outcome && verified.outcome.outcome !== "passed" && verified.outcome.outcome !== "transient") {
     return finishTypedShipOutcome(deps, ticket, stage, verified.outcome, landedHere, expected);
@@ -2915,13 +3197,14 @@ async function settleTrunk(
   if (order) {
   let stages = await runPromotionStages(deps, ticket, "deliver", candidates, order.criteria);
   // Read a failed delivery stage again before editing its owner. A timeout already spent its budget.
-  if (stages.outcome !== "complete" && stages.problems.every((problem) => problem.timedOut !== true)) {
+  if (stages.outcome !== "complete" && stages.problems.every((problem) => problem.timedOut !== true && problem.outcome !== "prerequisite")) {
     stages = await runPromotionStages(deps, ticket, "deliver", candidates, order.criteria);
   }
   if (stages.outcome !== "complete") {
     await writeMarker(deps, ticket, "land-resume", JSON.stringify({ kind: "wait", hold, rows: candidates, declared, receipt: carried } satisfies LandResume));
     let resumed = false;
     for (const problem of stages.problems) {
+      if (problem.outcome === "prerequisite") continue;
       const signature = shipNoSignature(problem.reason) || problem.reason;
       const verdict = await applyOwnerHeal(deps, ticket, `heal:promote:${problem.stage.id}:${signature}`, stageProblemText(problem));
       if (verdict === "edit") resumed = true;
@@ -2935,6 +3218,9 @@ async function settleTrunk(
         outcome: "land-blocked",
         detail: "The procedure owner was edited. The next page resumes this branch.",
       };
+    }
+    if (stages.outcome === "prerequisite") {
+      return { identifier: ticket.identifier, outcome: "blocked", detail: `stage ${stages.stage.id} needs its prerequisite: ${stages.reason}`, reasonCode: "prerequisite" };
     }
     if (stages.outcome === "failed") {
       return { identifier: ticket.identifier, outcome: "quality-failed", detail: `stage ${stages.stage.id}: ${stages.reason}` };
@@ -3048,7 +3334,21 @@ function runQualityAtCommit(
   repo: RepoSpec,
   branch: string,
   expectedSha: string,
+  deadline: number = Date.now() + 600_000,
+  cold = false,
 ): { status: number | null; stdout?: string; stderr?: string } {
+  return runCommandAtCommit(deps, repo, branch, expectedSha, { command: deps.pack.qualityCommand, deadline, cold });
+}
+
+/** One command in an isolated checkout of the exact candidate commit. Its source must stay unchanged. */
+function runCommandAtCommit(
+  deps: LoopDeps,
+  repo: RepoSpec,
+  branch: string,
+  expectedSha: string,
+  options: { command: string; deadline: number; cold: boolean; input?: object; timeoutMs?: number; trusted?: boolean },
+): { status: number | null; stdout?: string; stderr?: string } {
+  const { deadline, cold } = options;
   const sourceDir = repoCheckoutDir(deps.cwd ?? process.cwd(), repo, deps.pack);
   if (!existsSync(join(sourceDir, ".git"))) return { status: 1, stderr: `${repo.name} has no git checkout for candidate quality` };
   const hooksPath = process.platform === "win32" ? "NUL" : "/dev/null";
@@ -3082,11 +3382,25 @@ function runQualityAtCommit(
       return { status: 1, stderr: `isolated worktree does not match candidate ${expectedSha}` };
     }
     const modules = join(sourceDir, "node_modules");
-    if (existsSync(modules) && !existsSync(join(worktree, "node_modules"))) {
+    if (!cold && existsSync(modules) && !existsSync(join(worktree, "node_modules"))) {
       symlinkSync(modules, join(worktree, "node_modules"), "dir");
     }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) return { status: 1, stdout: "", stderr: "Candidate quality deadline exhausted" };
     const run = deps.runCommand ?? defaultRunCommand;
-    result = run(deps.pack.qualityCommand, worktree, commandEnvironment(deps.pack));
+    const env: NodeJS.ProcessEnv = { ...commandEnvironment(deps.pack), CI: "true" };
+    if (options.input) {
+      const inputFile = join(tempRoot, "candidate-input.json");
+      writeFileSync(inputFile, JSON.stringify({ ...options.input, candidateDir: worktree }), { mode: 0o600 });
+      env.DELIVERY_LOOP_CANDIDATE_INPUT = inputFile;
+    }
+    // A gate command runs from the client's own checkout. The candidate's tree is its subject.
+    result = run(options.command, options.trusted ? sourceDir : worktree, env, Math.min(options.timeoutMs ?? 600_000, remaining));
+    const after = spawnSync("git", ["rev-parse", "HEAD"], { cwd: worktree, encoding: "utf8", timeout: 30_000 });
+    const dirty = spawnSync("git", ["status", "--porcelain"], { cwd: worktree, encoding: "utf8", timeout: 30_000 });
+    if (after.status !== 0 || after.stdout.trim() !== expectedSha || dirty.status !== 0 || dirty.stdout.trim()) {
+      result = { status: 1, stdout: "", stderr: "Candidate quality changed the accepted code identity or source" };
+    }
   } finally {
     if (added) {
       const removed = git(["worktree", "remove", "--force", worktree]);
@@ -3098,6 +3412,86 @@ function runQualityAtCommit(
     rmSync(tempRoot, { recursive: true, force: true });
   }
   return result;
+}
+
+/**
+ * Before anything lands, runs the pack's candidate check against the exact candidate commit. The
+ * command runs from the client's own checkout, with the candidate's isolated checkout as its subject.
+ * A criterion that declares a baseline must behave that way on the app as it is now. A mismatch
+ * stops the land with the reason. The engine does not start a second worker here: only the
+ * adapter that holds the original session can repair a test with its context, and it does so
+ * before it publishes the branch, using the same rule from `candidate-check`.
+ */
+async function candidateGate(
+  deps: LoopDeps,
+  ticket: Ticket,
+  landings: { repo: RepoSpec; branch: string; sha?: string }[],
+  criteria: readonly AcceptanceCriterion[],
+): Promise<TicketResult | null> {
+  const declared = baselineCriteria(criteria);
+  if (declared.length === 0) return null;
+  const stop = (detail: string): TicketResult => ({ identifier: ticket.identifier, outcome: "quality-failed", detail: `candidate check: ${detail}` });
+  const command = deps.pack.candidateCheckCommand;
+  if (!command) return stop(`criteria ${declared.map((row) => row.id).join(", ")} declare a baseline but the pack has no candidateCheckCommand`);
+  const lookup = deps.lookupHead ?? lookupRemoteHead;
+  for (const landing of sortByPack(deps.pack, landings, (row) => row.repo.name)) {
+    const headSha = landing.sha || lookup(landing.repo.url, landing.branch);
+    const trunkSha = lookup(landing.repo.url, landing.repo.trunk);
+    if (!headSha || !trunkSha) return stop(`stale or missing head or trunk for ${landing.repo.name}`);
+    const input: Omit<CandidateCheckInput, "candidateDir"> = {
+      ticketId: ticket.identifier,
+      criteriaRevision: ticket.criteriaRevision,
+      repo: landing.repo.name,
+      branch: landing.branch,
+      headSha,
+      trunkSha,
+      criteria: declared,
+    };
+    const timeoutMs = deps.pack.candidateCheck?.timeoutMs ?? 600_000;
+    const ran = runCommandAtCommit(deps, landing.repo, landing.branch, headSha, {
+      command,
+      deadline: Date.now() + timeoutMs,
+      cold: true,
+      input,
+      timeoutMs,
+      trusted: true,
+    });
+    if (ran.status !== 0) {
+      const lines = (ran.stderr ?? "").split("\n").map((line) => line.trim()).filter((line) => line && !/^Node\.js v\d/.test(line));
+      const why = lines.find((line) => /^(?:\w*Error\b|PREREQUISITE:)/.test(line)) ?? lines.at(-1);
+      return stop(`${landing.repo.name}: command exited ${ran.status ?? "unknown"}${why ? `: ${why.slice(0, 300)}` : ""}`);
+    }
+    let verdict;
+    try {
+      verdict = evaluateBaseline(criteria, parseCandidateCheckOutput(ran.stdout ?? ""));
+    } catch (error) {
+      return stop(`${landing.repo.name}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (verdict.kind === "mismatch") return stop(verdict.mismatches.map((row) => row.message).join(" "));
+    noteEngine(deps, verdict.kind === "skipped" ? `candidate check skipped on ${landing.repo.name}: ${verdict.reason}` : `candidate check ok on ${landing.repo.name}`);
+  }
+  return null;
+}
+
+/**
+ * Delete the branches a fast-forward landing consumed. Each delete is conditional on the branch
+ * still pointing at the landed commit. A repo's trunk is never deleted. Cleanup is housekeeping:
+ * a forge that cannot delete, a branch that moved, or any failure is noted and the ticket goes on.
+ */
+export async function deleteLandedBranches(
+  deps: LoopDeps,
+  landed: readonly { repo: RepoSpec; branch: string; sha: string }[],
+): Promise<void> {
+  if (!deps.pack.deleteLandedBranches || !deps.forge.deleteBranch) return;
+  for (const row of landed) {
+    if (!row.branch || row.branch === row.repo.trunk) continue;
+    try {
+      const outcome = await deps.forge.deleteBranch({ repoUrl: row.repo.url, branch: row.branch, expectedSha: row.sha });
+      noteEngine(deps, outcome === "deleted" ? `deleted landed branch ${row.branch}` : `landed branch ${row.branch} already absent`);
+    } catch (error) {
+      noteEngine(deps, `kept landed branch ${row.branch}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
 }
 
 async function landFastForward(
@@ -3143,6 +3537,10 @@ async function landFastForward(
   }
   const landed = merged.map((row) => ({ repo: row.repo.name, sha: row.sha }));
   await writeMarker(deps, ticket, "landed-commits", JSON.stringify(landed));
+  await deleteLandedBranches(
+    deps,
+    candidates.map((candidate) => ({ repo: candidate.repo, branch: candidate.branch, sha: candidate.head })),
+  );
   for (const row of merged) {
     const quality = await waitForExactWorkflow(deps, row.repo, row.sha);
     if (quality.state !== "success") {
@@ -3312,8 +3710,10 @@ async function resumeMarkedLand(deps: LoopDeps, ticket: Ticket, body: string | n
     }
     return { identifier: ticket.identifier, outcome: "land-empty", detail: "branch unchanged" };
   }
-  const rows = reposForMarker(deps, marker.rows);
-  if (rows.length !== marker.rows.length || rows.length === 0) return null;
+  const recorded = reposForMarker(deps, marker.rows);
+  if (recorded.length !== marker.rows.length || recorded.length === 0) return null;
+  // Later tickets may have landed since this marker was written. Promotion verifies the tip.
+  const rows = await Promise.all(recorded.map(async (row) => ({ repo: row.repo, sha: await trunkTip(deps, row.repo, row.sha) })));
   noteTicket(deps, { identifier: ticket.identifier, phase: "land" });
   const texts = resumeProofTexts(deps, ticket);
   return settleTrunk(
@@ -3325,6 +3725,42 @@ async function resumeMarkedLand(deps: LoopDeps, ticket: Ticket, body: string | n
     marker.declared || texts.declared,
     marker.receipt || texts.receipt,
   );
+}
+
+/**
+ * A ticket whose commits landed but whose promotion never finished, for example because the run
+ * stopped between landing and verification. Landing records its commits and the saved work order,
+ * so the next page settles those commits instead of grounding again. Grounding again finds the
+ * work already on trunk and has no matrix to promote, so it could never complete the ticket.
+ * Settlement runs at the trunk tip when the tip descends from the landed commit, as it does on a
+ * fresh landing, because later tickets may have landed since.
+ */
+async function resumeLandedWork(deps: LoopDeps, ticket: Ticket): Promise<TicketResult | null> {
+  if (deps.pack.promotionStages.length === 0) return null;
+  const state = deliveryStateCache.get(deps)?.get(ticket.identifier);
+  const body = state?.markers.find((marker) => marker.kind === "landed-commits")?.body;
+  const texts = resumeProofTexts(deps, ticket);
+  if (!body || !parseWorkOrder(texts.declared)) return null;
+  let recorded: { repo: string; sha: string }[];
+  try {
+    recorded = JSON.parse(body) as { repo: string; sha: string }[];
+  } catch {
+    return null;
+  }
+  const landed = reposForMarker(deps, recorded);
+  if (landed.length === 0 || landed.length !== recorded.length) return null;
+  const rows: { repo: RepoSpec; sha: string }[] = [];
+  for (const row of landed) {
+    try {
+      const status = await deps.forge.compare({ repoUrl: row.repo.url, base: row.repo.trunk, head: row.sha });
+      if (status !== "identical" && status !== "behind") return null;
+    } catch {
+      return null;
+    }
+    rows.push({ repo: row.repo, sha: await trunkTip(deps, row.repo, row.sha) });
+  }
+  noteTicket(deps, { identifier: ticket.identifier, phase: "land" });
+  return settleTrunk(deps, ticket, false, rows, "landed commits unchanged", texts.declared, texts.receipt);
 }
 
 let releaseTagCache: string[] | undefined | null = null;
@@ -3353,6 +3789,18 @@ function healAlready(deps: LoopDeps, ticket: Ticket, key: string): boolean {
   return deps.pageControl?.healed.includes(key) === true || rememberedVerdict(deps, key) !== undefined;
 }
 
+function ownerHealMarkerType(body: string): string | null {
+  try {
+    const parsed: unknown = JSON.parse(body);
+    if (parsed && typeof parsed === "object" && "type" in parsed && typeof parsed.type === "string") {
+      return parsed.type;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 /**
  * One edit of the owner of a step that returned no.
  * A second call for the same key does not start a worker.
@@ -3366,7 +3814,12 @@ async function applyOwnerHeal(
   reason: string,
 ): Promise<HealVerdict> {
   if (healAlready(deps, ticket, key)) return "wait";
+  if (!deps.ownerHeal) requireActiveTicketLock(deps, ticket);
   const type = failureTypeForHealKey(key);
+  const state = await readDeliveryState(deps, ticket);
+  const attempts = state.markers.filter(
+    (marker) => marker.kind === "owner-heal" && ownerHealMarkerType(marker.body) === type,
+  );
   const home = agentHome(deps.pack);
   const prompt = ownerHealPrompt({
     reason,
@@ -3376,23 +3829,55 @@ async function applyOwnerHeal(
   });
   const eligibility = await checkEligibility(deps, ticket);
   if (eligibility.outcome !== "eligible") throw new EligibilityGateError(eligibility);
-  let text = "";
-  if (deps.ownerHeal) {
-    text = (await deps.ownerHeal({ prompt, repoUrl: home.url, baseRef: home.trunk })) ?? "";
-  } else {
-    const started = await deps.worker.start({ prompt, repoUrl: home.url, baseRef: home.trunk });
-    await noteLiveRun(deps, ticket, "build", started.runId);
-    text = (await finishWorker(deps.worker, started.runId)).text;
+  const deadline = Date.now() + 3_600_000;
+  const attempt = `${type}:${attempts.length + 1}:${ticket.criteriaRevision}`;
+  // Reserve before dispatch: malformed, interrupted and empty replies still spent an attempt.
+  await writeDeliveryState(deps, ticket, {
+    ...state,
+    markers: [...state.markers, {
+      kind: "owner-heal",
+      body: JSON.stringify({ key, type, reason, attempt, status: "started" }),
+      createdAt: new Date(deps.nowMs ?? Date.now()).toISOString(),
+    }],
+  });
+  const lookup = deps.lookupHead ?? lookupRemoteHead;
+  const pendingMarker = state.markers.find((marker) => marker.kind === "owner-repair-pending");
+  const pending = pendingMarker ? JSON.parse(pendingMarker.body) as { key: string; revision: string; base: string; candidate: OwnerRepairCandidate } : undefined;
+  if (pending && (pending.key !== key || pending.revision !== ticket.criteriaRevision)) {
+    throw new Error("Pending owner repair belongs to different requirements or a different failure");
   }
-  const verdict = healVerdict(text);
+  const base = pending?.base ?? lookup(home.url, home.trunk);
+  let outcome: OwnerHealOutcome;
+  if (pending) {
+    outcome = ownerHealOutcome({ verdict: "edit", candidate: pending.candidate }, home.url);
+  } else {
+    const response = deps.ownerHeal
+      ? await deps.ownerHeal({ prompt, repoUrl: home.url, baseRef: home.trunk, identifier: ticket.identifier, criteriaRevision: ticket.criteriaRevision, deadline })
+      : await (async () => {
+        const started = await startWorker(deps, ticket, "owner-heal", { prompt, repoUrl: home.url, baseRef: home.trunk, phase: "owner-heal" });
+        const finished = await finishWorker(deps.worker, started.runId, ticket);
+        if (finished.status === "running") throw new WorkerUncertainError();
+        return finished;
+      })();
+    outcome = ownerHealOutcome(response, home.url);
+    if (outcome.verdict === "edit") {
+      if (!base || !/^[a-f0-9]{40}$/.test(base)) throw new Error("Owner trunk identity is unavailable");
+      await writeMarker(deps, ticket, "owner-repair-pending", JSON.stringify({ key, revision: ticket.criteriaRevision, base, candidate: outcome.candidate }));
+    }
+  }
+  const verdict = outcome.verdict;
+  if (outcome.verdict === "edit") {
+    if (!base || !/^[a-f0-9]{40}$/.test(base)) throw new Error("Owner trunk identity is unavailable");
+    await landOwnerRepair(deps, ticket, outcome.candidate, base, deadline);
+  }
   const recorded = await readDeliveryState(deps, ticket);
   await writeDeliveryState(deps, ticket, {
     ...recorded,
-    markers: [...recorded.markers, {
-      kind: "owner-heal",
-      body: JSON.stringify({ key, type, reason }),
-      createdAt: new Date(deps.nowMs ?? Date.now()).toISOString(),
-    }],
+    markers: recorded.markers.map((marker) => {
+      if (marker.kind !== "owner-heal") return marker;
+      const body = JSON.parse(marker.body) as { attempt?: string };
+      return body.attempt === attempt ? { ...marker, body: JSON.stringify({ ...body, verdict, status: "finished" }) } : marker;
+    }),
   });
   rememberVerdict(deps, key, verdict);
   if (verdict !== "edit") return verdict;
@@ -3400,6 +3885,64 @@ async function applyOwnerHeal(
   deps.pageControl.healed.push(key);
   deps.pageControl.stop = true;
   return "edit";
+}
+
+/** Native owner landing updates native state and its cache; adapters never rebind releases. */
+export async function landOwnerRepair(
+  deps: LoopDeps,
+  ticket: Ticket,
+  candidate: OwnerRepairCandidate,
+  base: string,
+  deadline: number,
+): Promise<void> {
+  const home = agentHome(deps.pack);
+  ownerHealOutcome({ verdict: "edit", candidate }, home.url);
+  if (deps.pack.landingStrategy !== "fast-forward") {
+    throw new Error("Owner repair cannot bypass the configured pull-request landing route");
+  }
+  if (!/^[a-f0-9]{40}$/.test(base) || !Number.isFinite(deadline) || deadline <= Date.now()) throw new Error("Invalid owner repair base or deadline");
+  const repo = deps.pack.repos.find((entry) => entry.url === home.url && entry.trunk === home.trunk);
+  if (!repo || candidate.repoUrl !== repo.url || candidate.branch === repo.trunk || candidate.head === base) {
+    throw new Error("Owner edit requires a changed candidate for a configured owner repository");
+  }
+  const lookup = deps.lookupHead ?? lookupRemoteHead;
+  const checkpoint = async () => {
+    if (Date.now() >= deadline) throw new Error("Owner repair deadline exhausted");
+    const fresh = await deps.tracker.get(ticket.identifier);
+    if (fresh.criteriaRevision !== ticket.criteriaRevision) throw new Error("Owner repair requirements changed");
+    if (lookup(repo.url, candidate.branch) !== candidate.head) throw new Error("Published owner candidate moved");
+  };
+  await checkpoint();
+  const trunk = lookup(repo.url, repo.trunk);
+  if (trunk !== base && trunk !== candidate.head) throw new Error("Owner trunk moved; candidate must be rebuilt before landing");
+  await deps.validateOwnerRepair?.({ identifier: ticket.identifier, criteriaRevision: ticket.criteriaRevision, repo, candidate, base });
+  const checked = runQualityAtCommit(deps, repo, candidate.branch, candidate.head, deadline, true);
+  if (checked.status !== 0) throw new Error(`${repo.name}: owner candidate quality returned no`);
+  await checkpoint();
+  if (lookup(repo.url, repo.trunk) !== trunk) throw new Error("Owner trunk moved during quality");
+  if (trunk !== candidate.head) {
+    const compared = await deps.forge.compare({ repoUrl: repo.url, base, head: candidate.head });
+    if (compared !== "ahead" || !deps.forge.directLand) throw new Error("Owner candidate cannot be fast-forwarded");
+    const landed = await deps.forge.directLand({ repoUrl: repo.url, branch: candidate.branch, base: repo.trunk, expectedHeadSha: candidate.head, expectedBaseSha: base });
+    if (landed !== candidate.head) throw new Error("Owner landing returned a different code identity");
+  }
+  await checkpoint();
+  if (lookup(repo.url, repo.trunk) !== candidate.head) throw new Error("Owner repair is not on the actual trunk");
+  const state = await readDeliveryState(deps, ticket);
+  const replaceRows = (rows: { repo: string; sha: string }[]) => rows.map((row) => row.repo === repo.name ? { ...row, sha: candidate.head } : row);
+  const markers = state.markers.filter((marker) => marker.kind !== "owner-repair-pending").map((marker) => {
+    if (marker.kind === "landed-commits") {
+      const rows = JSON.parse(marker.body) as { repo: string; sha: string }[];
+      return { ...marker, body: JSON.stringify(replaceRows(rows)) };
+    }
+    if (marker.kind === "land-resume") {
+      const resume = parseLandResume(marker.body);
+      if (resume?.kind === "wait") return { ...marker, body: JSON.stringify({ ...resume, rows: replaceRows(resume.rows) }) };
+    }
+    return marker;
+  });
+  await writeDeliveryState(deps, ticket, { ...state, markers });
+  await deleteLandedBranches(deps, [{ repo, branch: candidate.branch, sha: candidate.head }]);
 }
 
 function pauseLand(identifier: string, url: string, reason: string, tail = "The sweep continues with the next ticket."): TicketResult {
@@ -3476,7 +4019,7 @@ async function spendFix(
         current.url,
         healed === "edit"
           ? "The procedure owner was edited. The next page resumes this branch."
-          : "This page already edited that owner. The next page edits it again.",
+          : `Owner healing returned ${healed}; no owner edit was landed. The branch remains blocked.`,
         "",
       );
       await deps.tracker.comment(ticket.identifier, paused.detail);
@@ -3493,13 +4036,17 @@ async function spendFix(
   const home = agentHome(deps.pack);
   let text = "";
   try {
-    const started = await deps.worker.start({
+    const started = await startWorker(deps, ticket, "cifix", {
       prompt,
       repoUrl: home.url,
       baseRef: home.trunk,
+      phase: "repair",
     });
-    text = (await finishWorker(deps.worker, started.runId)).text;
+    const finished = await finishWorker(deps.worker, started.runId, ticket);
+    if (finished.status === "running") throw new WorkerUncertainError();
+    text = finished.text;
   } catch (error) {
+    if (error instanceof WorkerUncertainError) throw error;
     const reason = error instanceof Error ? error.message : String(error);
     const paused = pauseLand(
       ticket.identifier,
@@ -3549,9 +4096,7 @@ async function healNo(
     const paused = pauseLand(
       ticket.identifier,
       current.url,
-      healAlready(deps, ticket, key)
-        ? "The procedure owner was edited. The next page resumes this branch."
-        : "This page already edited that owner. The next page edits it again.",
+      "The procedure owner was edited. The next page resumes this branch.",
       "",
     );
     await deps.tracker.comment(ticket.identifier, paused.detail);
@@ -3892,8 +4437,9 @@ function defaultRunCommand(
   command: string,
   cwd: string,
   env: NodeJS.ProcessEnv = process.env,
+  timeoutMs = 600_000,
 ): { status: number | null; stdout: string; stderr: string } {
-  const result = spawnSync(command, { shell: true, cwd, encoding: "utf8", env });
+  const result = spawnSync(command, { shell: true, cwd, encoding: "utf8", env, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 });
   if (result.stdout) process.stdout.write(result.stdout);
   if (result.stderr) process.stderr.write(result.stderr);
   return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
@@ -4027,7 +4573,31 @@ async function intakeScope(deps: LoopDeps, ticket: Ticket): Promise<IntakeCandid
   return { id: ticket.identifier, repos: recordedLandRepos(deps, ticket) };
 }
 
+/**
+ * Run `run` with the pack's services up. They start before the first ticket, stay warm, and are
+ * stopped when it ends, whatever it returned. A service that cannot start fails the run here.
+ */
+async function withServices<T>(deps: LoopDeps, run: () => Promise<T>): Promise<T> {
+  const specs = deps.pack.services ?? [];
+  if (specs.length === 0) return run();
+  const running = await startServices(specs, {
+    cwd: deps.cwd ?? process.cwd(),
+    env: commandEnvironment(deps.pack, true),
+    runtime: deps.serviceRuntime,
+  });
+  for (const name of running.started) noteEngine(deps, `started service ${name}`);
+  try {
+    return await run();
+  } finally {
+    await running.stop();
+  }
+}
+
 export async function sweep(deps: LoopDeps): Promise<TicketResult[]> {
+  return withServices(deps, () => sweepTickets(deps));
+}
+
+async function sweepTickets(deps: LoopDeps): Promise<TicketResult[]> {
   await probeConfiguredCredentials(deps);
   if (!deps.pageControl) deps.pageControl = { stop: false, healed: [] };
   const settled = new Set<string>();
@@ -4188,6 +4758,15 @@ export async function auditEligibility(
 }
 
 export async function deliver(
+  deps: LoopDeps,
+  identifier: string,
+  opts?: { until?: "ground" },
+): Promise<TicketResult> {
+  // Grounding verifies nothing, so it has no use for the services verification needs.
+  return opts?.until ? deliverTicket(deps, identifier, opts) : withServices(deps, () => deliverTicket(deps, identifier, opts));
+}
+
+async function deliverTicket(
   deps: LoopDeps,
   identifier: string,
   opts?: { until?: "ground" },

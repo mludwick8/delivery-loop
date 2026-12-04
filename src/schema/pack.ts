@@ -5,7 +5,7 @@ import { Read } from "../engine/read.ts";
 
 import { GHA_HOSTED_PAGE_BUDGET_MINUTES } from "../engine/linear-harness-policy.ts";
 import { journeySpecPattern } from "../../scripts/journey-proof.mjs";
-
+import type { ServiceSpec } from "../engine/services.ts";
 /** Writes to `repos` are refused unless the token's GitHub login is `login`. */
 export type CommitActor = {
   login: string;
@@ -115,6 +115,8 @@ export type WorkerHttp = {
    * Absent when `statusStore` is set. Reads then use the store.
    */
   statusUrl?: string;
+  /** Fail a finished run whose status does not report the model it used. */
+  requireModelEcho?: boolean;
   pollMs?: number;
   maxWaitMs?: number;
   startHeaders?: WorkerHttpHeaders;
@@ -178,6 +180,14 @@ export type PromotionStage = {
   id: string;
   target: string;
   authorization: "deliver" | "ship";
+  /**
+   * Optional command that checks what this stage needs from its environment, such as a login.
+   * It runs with `phase: "preflight"` before promotion. A failure blocks the stage as a missing
+   * prerequisite and does not spend a heal attempt.
+   */
+  preflightCommand?: string;
+  /** Timeout for `preflightCommand`. Absent means that command has no timeout. */
+  preflight?: StageCommandTimeout;
   promoteCommand: string;
   repos: string[];
   refs?: Record<string, string[]>;
@@ -186,6 +196,13 @@ export type PromotionStage = {
   verifyCommand: string;
   /** Timeout for `verifyCommand`. Absent means that command has no timeout. */
   verify?: StageCommandTimeout;
+  /**
+   * Optional command that owns the data `verifyCommand` needs. It runs with `phase: "prepare"`
+   * before verification and with `phase: "cleanup"` after, whatever verification returned.
+   */
+  fixtureCommand?: string;
+  /** Timeout for each `fixtureCommand` run. Absent means that command has no timeout. */
+  fixture?: StageCommandTimeout;
   continueCommand?: string;
   /** Timeout for `continueCommand`. Absent means that command has no timeout. */
   continue?: StageCommandTimeout;
@@ -287,6 +304,18 @@ export type ProjectPack = {
    */
   commitActorTokenEnv?: string;
   qualityCommand: string;
+  /**
+   * Optional command that runs a candidate's checks before it lands. It runs from the client's
+   * own checkout, never the candidate's, with `DELIVERY_LOOP_CANDIDATE_INPUT` naming a JSON file
+   * of `{ ticketId, criteriaRevision, repo, branch, headSha, trunkSha, criteria, candidateDir }`.
+   * `candidateDir` is an isolated checkout of the exact candidate commit, without dependencies. It
+   * prints one JSON object on its last line: `{ outcome: "checked", results: [{ id, passed }] }`
+   * or `{ outcome: "skipped", reason }`. A criterion that declares a baseline must behave that
+   * way here, or the candidate does not land. It is not acceptance proof.
+   */
+  candidateCheckCommand?: string;
+  /** Timeout for `candidateCheckCommand`. Absent means ten minutes. */
+  candidateCheck?: StageCommandTimeout;
   qualityWorkflow: string;
   /**
    * Branch the coding agent pushes, with `{issue}` and `{repo}`.
@@ -296,6 +325,17 @@ export type ProjectPack = {
   invariantsFile: string;
   eligibility: Eligibility;
   landingStrategy: LandingStrategy;
+  /**
+   * After a fast-forward landing, delete the branch that was landed. It is deleted only while
+   * the remote branch still points at the landed commit, never a repo's trunk, and a failed
+   * delete is noted and does not fail the ticket. Absent means the branch is kept.
+   */
+  deleteLandedBranches?: boolean;
+  /**
+   * Services a run needs, started before the first ticket of `deliver` and `sweep`, kept warm
+   * while it runs, and stopped when it ends. See `ServiceSpec`.
+   */
+  services?: ServiceSpec[];
   promotionStages: PromotionStage[];
   status: {
     intake: string;
@@ -368,6 +408,42 @@ export function closedStates(pack: ProjectPack): string[] {
   return named.length > 0 ? named : ["Canceled", "Duplicate"];
 }
 
+function loadServices(value: unknown, path: string): ServiceSpec[] {
+  if (!Array.isArray(value)) throw new Error(`${path} services is a list`);
+  const names = new Set<string>();
+  return value.map((entry, index) => {
+    const where = `${path} services[${index}]`;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) throw new Error(`${where} is a mapping`);
+    const raw = entry as Record<string, unknown>;
+    if (typeof raw.name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(raw.name)) {
+      throw new Error(`${where} needs a name of letters, digits, dot, dash or underscore`);
+    }
+    if (names.has(raw.name)) throw new Error(`${where} repeats the service name ${raw.name}`);
+    names.add(raw.name);
+    const check = raw.check as Record<string, unknown> | undefined;
+    if (!check || typeof check.host !== "string" || !check.host.trim() ||
+      !Number.isInteger(check.port) || (check.port as number) < 1 || (check.port as number) > 65535) {
+      throw new Error(`${where} needs check: { host, port }`);
+    }
+    if (raw.start !== undefined && (typeof raw.start !== "string" || !raw.start.trim())) {
+      throw new Error(`${where} start must be a non-empty command`);
+    }
+    for (const field of ["startTimeoutMs", "keepaliveMs"] as const) {
+      const number = raw[field];
+      if (number !== undefined && (!Number.isInteger(number) || (number as number) < 1)) {
+        throw new Error(`${where} ${field} must be a positive integer`);
+      }
+    }
+    return {
+      name: raw.name,
+      check: { host: check.host.trim(), port: check.port as number },
+      ...(raw.start !== undefined ? { start: (raw.start as string).trim() } : {}),
+      ...(raw.startTimeoutMs !== undefined ? { startTimeoutMs: raw.startTimeoutMs as number } : {}),
+      ...(raw.keepaliveMs !== undefined ? { keepaliveMs: raw.keepaliveMs as number } : {}),
+    };
+  });
+}
+
 export function loadPack(path: string): ProjectPack {
   const parsed = parse(readFileSync(path, "utf8")) as { schemaVersion?: unknown } | null;
   if (!parsed || parsed.schemaVersion !== 2) {
@@ -395,6 +471,15 @@ export function loadPack(path: string): ProjectPack {
   if (raw.landingStrategy !== "pull-request" && raw.landingStrategy !== "fast-forward") {
     throw new Error(`${path} needs landingStrategy: pull-request or fast-forward`);
   }
+  if (raw.deleteLandedBranches !== undefined) {
+    if (typeof raw.deleteLandedBranches !== "boolean") {
+      throw new Error(`${path} deleteLandedBranches is a boolean`);
+    }
+    if (raw.deleteLandedBranches && raw.landingStrategy !== "fast-forward") {
+      throw new Error(`${path} deleteLandedBranches applies to landingStrategy: fast-forward`);
+    }
+  }
+  if (raw.services !== undefined) raw.services = loadServices(raw.services, path);
   if (!Array.isArray(raw.promotionStages)) {
     throw new Error(`${path} needs an explicit promotionStages list`);
   }
@@ -421,6 +506,15 @@ export function loadPack(path: string): ProjectPack {
     throw new Error(`${path} check workflow needs forge github`);
   }
   if (!raw.qualityCommand?.trim()) throw new Error(`${path} needs qualityCommand`);
+  if (raw.candidateCheckCommand !== undefined &&
+    (typeof raw.candidateCheckCommand !== "string" || !raw.candidateCheckCommand.trim())) {
+    throw new Error(`${path} candidateCheckCommand must be non-empty`);
+  }
+  if (raw.candidateCheckCommand === undefined && raw.candidateCheck !== undefined) {
+    throw new Error(`${path} candidateCheck needs candidateCheckCommand`);
+  }
+  if (raw.candidateCheckCommand !== undefined) raw.candidateCheckCommand = raw.candidateCheckCommand.trim();
+  raw.candidateCheck = loadCommandTimeout(raw.candidateCheck, path, 0, "candidateCheck");
   raw.status = { ...defaultStatus(), ...raw.status };
   raw.qualityWorkflow = raw.qualityWorkflow || "quality";
   raw.connectors = raw.connectors ?? [];
@@ -573,6 +667,22 @@ function loadPromotionStages(value: unknown, path: string): PromotionStage[] {
       Object.values(stage.refs).some((refs) => !Array.isArray(refs) || refs.some((ref) => typeof ref !== "string" || !ref.trim())))) {
       throw new Error(`${path} promotionStages[${index}].refs must map repos to ref lists`);
     }
+    if (stage.preflightCommand !== undefined &&
+      (typeof stage.preflightCommand !== "string" || !stage.preflightCommand.trim())) {
+      throw new Error(`${path} promotionStages[${index}].preflightCommand must be non-empty`);
+    }
+    if (stage.preflightCommand === undefined && stage.preflight !== undefined) {
+      throw new Error(`${path} promotionStages[${index}].preflight needs preflightCommand`);
+    }
+    const preflight = loadCommandTimeout(stage.preflight, path, index, "preflight");
+    if (stage.fixtureCommand !== undefined &&
+      (typeof stage.fixtureCommand !== "string" || !stage.fixtureCommand.trim())) {
+      throw new Error(`${path} promotionStages[${index}].fixtureCommand must be non-empty`);
+    }
+    if (stage.fixtureCommand === undefined && stage.fixture !== undefined) {
+      throw new Error(`${path} promotionStages[${index}].fixture needs fixtureCommand`);
+    }
+    const fixture = loadCommandTimeout(stage.fixture, path, index, "fixture");
     const promote = loadCommandTimeout(stage.promote, path, index, "promote");
     const verify = loadCommandTimeout(stage.verify, path, index, "verify");
     const continued = loadCommandTimeout(stage.continue, path, index, "continue");
@@ -586,6 +696,10 @@ function loadPromotionStages(value: unknown, path: string): PromotionStage[] {
       repos: stage.repos.map((repo) => repo.trim()),
       ...(promote ? { promote } : { promote: undefined }),
       ...(verify ? { verify } : { verify: undefined }),
+      ...(stage.preflightCommand !== undefined ? { preflightCommand: stage.preflightCommand.trim() } : {}),
+      ...(preflight ? { preflight } : { preflight: undefined }),
+      ...(stage.fixtureCommand !== undefined ? { fixtureCommand: stage.fixtureCommand.trim() } : {}),
+      ...(fixture ? { fixture } : { fixture: undefined }),
       ...(continued ? { continue: continued } : { continue: undefined }),
       ...(dependsOn ? { dependsOn } : { dependsOn: undefined }),
       ...(approval ? { approval } : { approval: undefined }),
@@ -661,10 +775,10 @@ function loadCommandTimeout(
   value: unknown,
   path: string,
   index: number,
-  name: "promote" | "verify" | "continue",
+  name: "promote" | "verify" | "continue" | "fixture" | "preflight" | "candidateCheck",
 ): { timeoutMs: number } | undefined {
   if (value === undefined) return undefined;
-  const where = `${path} promotionStages[${index}].${name}`;
+  const where = name === "candidateCheck" ? `${path} candidateCheck` : `${path} promotionStages[${index}].${name}`;
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(`${where} must be an object`);
   const record = value as Record<string, unknown>;
   if (Object.keys(record).some((key) => key !== "timeoutMs")) throw new Error(`${where} only allows timeoutMs`);
@@ -766,9 +880,13 @@ function loadWorkerHttp(
   if (maxWaitMs > WORKER_HTTP_JOB_BUDGET_MS) {
     throw new Error(`${path} workerHttp.maxWaitMs stays inside the job budget`);
   }
+  if (value.requireModelEcho !== undefined && typeof value.requireModelEcho !== "boolean") {
+    throw new Error(`${path} workerHttp.requireModelEcho is a boolean`);
+  }
   return {
     ...(startUrl ? { startUrl } : {}),
     ...(statusUrl ? { statusUrl } : {}),
+    ...(value.requireModelEcho ? { requireModelEcho: true } : {}),
     pollMs,
     maxWaitMs,
     startHeaders: loadHeaderMap(value.startHeaders, path, "startHeaders"),

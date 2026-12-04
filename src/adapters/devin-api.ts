@@ -22,6 +22,14 @@ export type DevinCreateRequest = {
   profileId: string;
   maxAcu?: number;
   schema: Record<string, unknown>;
+  /** Runner-uploaded attachment URLs; never worker-supplied URLs. */
+  attachmentUrls?: string[];
+};
+
+export type DevinAttachment = {
+  id: string;
+  name: string;
+  url: string;
 };
 
 export class DevinApiError extends Error {
@@ -29,7 +37,7 @@ export class DevinApiError extends Error {
   readonly outcomeUnknown: boolean;
 
   constructor(
-    readonly operation: "create" | "get" | "message" | "terminate",
+    readonly operation: "create" | "get" | "message" | "terminate" | "upload",
     readonly status: number | null,
   ) {
     super(`Devin ${operation} ${status === null ? "outcome unknown" : `failed (HTTP ${status})`}`);
@@ -83,12 +91,28 @@ function session(value: unknown): DevinSession {
   };
 }
 
+function validAttachmentUrls(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length <= 32 && value.every((url) =>
+    typeof url === "string" && url.length > 0 && url.length <= 4096 && !/[\0\r\n]/.test(url));
+}
+
+function attachment(value: unknown): DevinAttachment {
+  if (!record(value) ||
+      typeof value.attachment_id !== "string" || !/^[A-Za-z0-9_-]{1,200}$/.test(value.attachment_id) ||
+      typeof value.name !== "string" || !value.name.trim() || value.name.length > 512 || /[\0\r\n]/.test(value.name) ||
+      typeof value.url !== "string" || !value.url.trim() || value.url.length > 4096 || /[\0\r\n]/.test(value.url)) {
+    throw new Error("Devin returned an invalid attachment");
+  }
+  return { id: value.attachment_id, name: value.name, url: value.url };
+}
+
 export function validateDevinCreate(options: DevinCreateRequest): void {
   if (!options || typeof options !== "object" ||
       typeof options.prompt !== "string" || !options.prompt.trim() ||
       typeof options.repo !== "string" || !options.repo.trim() ||
       typeof options.profileId !== "string" || !options.profileId.trim() ||
       (options.maxAcu !== undefined && (!Number.isSafeInteger(options.maxAcu) || options.maxAcu <= 0)) ||
+      (options.attachmentUrls !== undefined && !validAttachmentUrls(options.attachmentUrls)) ||
       !record(options.schema) || Buffer.byteLength(JSON.stringify(options.schema)) > 64 * 1024) {
     throw new Error("Invalid Devin session request");
   }
@@ -115,9 +139,36 @@ export function devinApi(input: {
     throw new Error("Invalid Devin API configuration");
   }
   const endpoint = `${origin.origin}/v3/organizations/${input.organization}/sessions`;
+  const attachmentEndpoint = `${origin.origin}/v3/organizations/${input.organization}/attachments`;
   const operationTag = (id: string) => {
     if (!/^[A-Za-z0-9_-]{1,100}$/.test(id)) throw new Error("Invalid Devin operation ID");
     return `delivery-loop-${createHash("sha256").update(JSON.stringify([endpoint, id])).digest("hex")}`;
+  };
+  const readResponse = async (
+    operation: "create" | "get" | "message" | "terminate" | "upload",
+    response: Response,
+  ): Promise<unknown> => {
+    if (!response.ok) throw new DevinApiError(operation, response.status);
+    try {
+      if (!response.body) throw new Error("Missing response body");
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let bytes = 0;
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        bytes += chunk.value.byteLength;
+        if (bytes > 1024 * 1024) {
+          void reader.cancel().catch(() => {});
+          throw new Error("Response exceeds limit");
+        }
+        chunks.push(chunk.value);
+      }
+      return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
+    } catch {
+      // A successful POST with a lost or malformed response is also uncertain.
+      throw new DevinApiError(operation, null);
+    }
   };
   const request = async (operation: "create" | "get" | "message" | "terminate", url: string, body?: unknown): Promise<DevinSession> => {
     let response: Response;
@@ -138,31 +189,10 @@ export function devinApi(input: {
       // A failed POST may already have created a session. Never retry it here.
       throw new DevinApiError(operation, null);
     }
-    if (!response.ok) throw new DevinApiError(operation, response.status);
-    let value: unknown;
     try {
-      if (!response.body) throw new Error("Missing response body");
-      const reader = response.body.getReader();
-      const chunks: Uint8Array[] = [];
-      let bytes = 0;
-      for (;;) {
-        const chunk = await reader.read();
-        if (chunk.done) break;
-        bytes += chunk.value.byteLength;
-        if (bytes > 1024 * 1024) {
-          void reader.cancel().catch(() => {});
-          throw new Error("Response exceeds limit");
-        }
-        chunks.push(chunk.value);
-      }
-      value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
-    } catch {
-      // A successful POST with a lost or malformed response is also uncertain.
-      throw new DevinApiError(operation, null);
-    }
-    try {
-      return session(value);
-    } catch {
+      return session(await readResponse(operation, response));
+    } catch (error) {
+      if (error instanceof DevinApiError) throw error;
       throw new DevinApiError(operation, null);
     }
   };
@@ -172,6 +202,7 @@ export function devinApi(input: {
       prompt: options.prompt,
       repos: [options.repo],
       ...(options.maxAcu === undefined ? {} : { max_acu_limit: options.maxAcu }),
+      ...(options.attachmentUrls?.length ? { attachment_urls: options.attachmentUrls } : {}),
       memory_enabled: false,
       secret_ids: [],
       knowledge_ids: [],
@@ -208,6 +239,56 @@ export function devinApi(input: {
       return { sessionId: created.id, created: true };
     },
     get,
+    /**
+     * Upload runner-checked evidence bytes. The returned URL is a capability
+     * for this organization; callers must treat it as sensitive and bind it
+     * to the session request rather than a prompt.
+     */
+    async uploadAttachment(upload: {
+      name: string;
+      bytes: Uint8Array;
+      contentType?: string;
+    }): Promise<DevinAttachment> {
+      if (!upload || typeof upload.name !== "string" || !upload.name.trim() ||
+          upload.name.length > 512 || /[\0\r\n]/.test(upload.name) ||
+          !(upload.bytes instanceof Uint8Array) || upload.bytes.byteLength === 0 ||
+          upload.bytes.byteLength > 25 * 1024 * 1024 ||
+          (upload.contentType !== undefined &&
+            (typeof upload.contentType !== "string" || !upload.contentType.trim() ||
+              upload.contentType.length > 200 || /[\0\r\n]/.test(upload.contentType)))) {
+        throw new Error("Invalid Devin attachment upload");
+      }
+      const body = new FormData();
+      body.append(
+        "file",
+        new Blob([upload.bytes], {
+          type: upload.contentType ?? "application/octet-stream",
+        }),
+        upload.name,
+      );
+      let response: Response;
+      try {
+        response = await (input.fetch ?? fetch)(attachmentEndpoint, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${input.token}`,
+            Accept: "application/json",
+            "x-cog-org-id": input.organization,
+          },
+          body,
+          redirect: "error",
+          signal: AbortSignal.timeout(input.timeoutMs),
+        });
+      } catch {
+        throw new DevinApiError("upload", null);
+      }
+      const value = await readResponse("upload", response);
+      try {
+        return attachment(value);
+      } catch {
+        throw new DevinApiError("upload", null);
+      }
+    },
     /** Terminate only a session bound to this runner; never replay an uncertain request. */
     async terminateOnce(input: { operationId: string; binding: string; journal: ReturnType<typeof workerJournal> }):
       Promise<{ status: "terminated" | "already-terminated" }> {

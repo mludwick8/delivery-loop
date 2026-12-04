@@ -60,6 +60,54 @@ it("creates and reads a scoped session without claiming model identity or proof"
   });
 });
 
+it("uploads runner evidence bytes and binds the attachment URL to the session", async () => {
+  const calls: Array<{ url: string; init?: RequestInit }> = [];
+  const api = devinApi({
+    baseUrl: "https://devin.example",
+    organization: "org-1",
+    token: "test-token",
+    timeoutMs: 1000,
+    fetch: async (url, init) => {
+      calls.push({ url: String(url), init });
+      if (String(url).endsWith("/attachments")) {
+        assert.equal(init?.method, "POST");
+        assert(init?.body instanceof FormData);
+        const file = init.body.get("file");
+        assert(file instanceof Blob);
+        assert.equal(file.size, 5);
+        return Response.json({
+          attachment_id: "attachment-1",
+          name: "evidence.txt",
+          url: "https://devin.example/attachments/attachment-1/evidence.txt",
+        });
+      }
+      return Response.json(response);
+    },
+  });
+  const uploaded = await api.uploadAttachment({
+    name: "evidence.txt",
+    bytes: new TextEncoder().encode("hello"),
+    contentType: "text/plain",
+  });
+  assert.deepEqual(uploaded, {
+    id: "attachment-1",
+    name: "evidence.txt",
+    url: "https://devin.example/attachments/attachment-1/evidence.txt",
+  });
+  await createWithJournal(api, { ...request, attachmentUrls: [uploaded.url] });
+  const create = calls.find((call) => call.url.endsWith("/sessions"));
+  assert(create);
+  assert.deepEqual(JSON.parse(String(create.init?.body)).attachment_urls, [uploaded.url]);
+  await assert.rejects(
+    api.uploadAttachment({ name: "empty", bytes: new Uint8Array() }),
+    /Invalid Devin attachment upload/,
+  );
+  await assert.rejects(
+    createWithJournal(api, { ...request, attachmentUrls: ["bad\nurl"] }),
+    /session request/,
+  );
+});
+
 it("omits the ACU limit when none is configured", async () => {
   let sent: Record<string, unknown> | undefined;
   const api = devinApi({ baseUrl: "https://devin.example", organization: "org-1", token: "test-token", timeoutMs: 1000,

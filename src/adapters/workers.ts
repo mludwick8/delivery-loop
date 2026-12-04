@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
 import { credentialFetch, noteCredential, type CredentialNoteFn, type CredentialReacquire } from "../engine/credential-log.ts";
 import { liveCredential, reacquireEnv } from "../engine/credentials.ts";
@@ -26,7 +26,16 @@ async function poll(
     if (result.status !== "running") return result;
     if (opts?.sleepMs) await new Promise((r) => setTimeout(r, opts.sleepMs));
   }
+  // The last read was still running, so the worker may still be active.
   return { status: "failed", text: "worker join timed out" };
+}
+
+function terminalFailure(text: string): WorkerResult {
+  return { status: "failed", failure: "terminal", text };
+}
+
+function uncertainFailure(text: string): WorkerResult {
+  return { status: "failed", failure: "uncertain", text };
 }
 
 const HTTP_PENDING = new Set(["pending", "running"]);
@@ -195,6 +204,7 @@ function pendingWorkerRecord(input: {
   repoUrl: string;
   baseRef: string;
   requestedAt: string;
+  phase?: WorkerStart["phase"];
 }): string {
   return JSON.stringify({
     status: "pending",
@@ -202,6 +212,7 @@ function pendingWorkerRecord(input: {
     repoUrl: input.repoUrl,
     baseRef: input.baseRef,
     requestedAt: input.requestedAt,
+    ...(input.phase ? { phase: input.phase } : {}),
   });
 }
 
@@ -218,11 +229,11 @@ export function modelAccountability(
   if (!want || result.status !== "finished") return result;
   if (result.model === undefined) {
     return requireEcho
-      ? { status: "failed", text: `worker did not report its model; requested ${want}` }
+      ? terminalFailure(`worker did not report its model; requested ${want}`)
       : result;
   }
   if (result.model !== want) {
-    return { status: "failed", text: `worker used model ${result.model}; requested ${want}` };
+    return terminalFailure(`worker used model ${result.model}; requested ${want}`);
   }
   return result;
 }
@@ -248,6 +259,7 @@ export function workerResultFromStatusBody(body: unknown): WorkerResult | null {
   if (!record || typeof record.status !== "string") return null;
   return {
     status: record.status as WorkerResult["status"],
+    ...(record.failure === "terminal" || record.failure === "uncertain" ? { failure: record.failure } : {}),
     branch: typeof record.branch === "string" ? record.branch : undefined,
     head: typeof record.head === "string" ? record.head : undefined,
     branches: parseBranches(record.branches),
@@ -294,7 +306,12 @@ export function httpWorker(opts: {
   const note = opts.credentialNote;
   return {
     kind: "http",
+    leaseScope: createHash("sha256").update(JSON.stringify({ startUrl: opts.startUrl ?? null,
+      statusUrl: opts.statusUrl ?? null, statusStore: opts.statusStore ?? null, request: opts.request ?? null })).digest("hex"),
     async start(input: WorkerStart) {
+      if (input.phase !== undefined && !["ground", "build", "owner-heal", "repair"].includes(input.phase)) {
+        throw new Error("Invalid worker phase");
+      }
       const id = (opts.newId ?? randomUUID)();
       const storePath = opts.statusStore ? workerHttpStorePath(opts.statusStore.path, id) : "";
       let actor = "";
@@ -311,6 +328,7 @@ export function httpWorker(opts: {
               repoUrl: input.repoUrl,
               baseRef: input.baseRef,
               requestedAt: new Date(nowMs()).toISOString(),
+              phase: input.phase,
             }),
           });
         } catch (error) {
@@ -332,6 +350,7 @@ export function httpWorker(opts: {
           repoUrl: input.repoUrl,
           baseRef: input.baseRef,
         };
+        if (input.phase) payload.phase = input.phase;
         if (modelId) payload.model = { id: modelId };
         payload.statusStore = {
           repo: opts.statusStore.repo,
@@ -355,6 +374,7 @@ export function httpWorker(opts: {
           }
           issueBody = requestPath;
         }
+        await input.onDispatch?.(id);
         const opened = await opts.issues.open({
           repo: opts.request.repo,
           title: `worker-request ${id}`,
@@ -379,6 +399,7 @@ export function httpWorker(opts: {
         repoUrl: input.repoUrl,
         baseRef: input.baseRef,
       };
+      if (input.phase) body.phase = input.phase;
       if (modelId) body.model = { id: modelId };
       if (opts.statusStore) {
         body.statusStore = {
@@ -388,6 +409,7 @@ export function httpWorker(opts: {
         };
       }
       const preview = await resolveHeaderMap(opts.startHeaders, opts.token, env, opts.tokens);
+      await input.onDispatch?.(id);
       const response = await credentialFetch(
         preview.slot,
         "worker-http-start",
@@ -401,7 +423,6 @@ export function httpWorker(opts: {
         },
         note ?? noteCredential,
         undefined,
-        headerReacquire(opts.startHeaders, env, opts.tokens),
       );
       await response.text().catch(() => undefined);
       if (!response.ok) throw new Error(`HTTP worker start failed: ${response.status}`);
@@ -544,7 +565,7 @@ export function copilotWorker(opts: {
           };
         }
         if (state === "failed" || state === "cancelled" || state === "timed_out") {
-          return { status: "failed", text: state };
+          return terminalFailure(state);
         }
         return { status: "running", text: state };
       });
@@ -615,8 +636,8 @@ export function codexWorker(opts: { apiKey: string; fetch?: FetchLike }): Worker
             text: json.output_text ?? "",
           };
         }
-        if (json.status === "failed" || json.status === "cancelled") {
-          return { status: "failed", text: json.status };
+        if (["failed", "cancelled", "expired"].includes(json.status)) {
+          return terminalFailure(json.status);
         }
         return { status: "running", text: json.status };
       });
@@ -683,8 +704,8 @@ export function claudeWorker(opts: { apiKey: string; fetch?: FetchLike }): Worke
             text: json.output ?? "",
           };
         }
-        if (json.status === "failed" || json.status === "cancelled") {
-          return { status: "failed", text: json.status };
+        if (["failed", "cancelled", "expired"].includes(json.status)) {
+          return terminalFailure(json.status);
         }
         return { status: "running", text: json.status };
       });
@@ -716,6 +737,8 @@ export type CursorSdk = {
     [Symbol.asyncDispose](): Promise<void>;
   }>;
   messages: { list(agentId: string): Promise<unknown> };
+  /** Cloud agent metadata. Older injected SDKs may omit it. */
+  get?(agentId: string, options?: { apiKey?: string }): Promise<{ status?: "running" | "finished" | "error" }>;
 };
 
 const CLOSED_HANDOFF =
@@ -849,6 +872,9 @@ export function cursorWorker(opts: {
   const modelId = opts.model?.trim() || "";
   return {
     kind: "cursor",
+    resumeRun(leaseId) {
+      return JSON.stringify({ agentId: leaseId, runId: leaseId, status: "running" });
+    },
     async start(input) {
       if (slots.length === 0) throw new Error("CURSOR_API_KEY is required");
       if (!modelId) log(CURSOR_ACCOUNT_DEFAULT_MODEL);
@@ -962,13 +988,25 @@ export function cursorWorker(opts: {
         text?: string;
       };
       if (stored.status !== "running") {
-        const status = stored.status === "failed" ? "failed" : "finished";
+        const status = stored.status ?? "";
+        if (["finished", "completed", "success"].includes(status)) {
+          return {
+            status: "finished",
+            branch: stored.branch,
+            head: stored.head,
+            branches: stored.branches,
+            text: stored.text ?? "",
+          };
+        }
+        const failure = ["failed", "error", "cancelled", "timed_out", "expired"].includes(status)
+          ? terminalFailure(status)
+          : uncertainFailure(`Cursor run status is ${status || "unknown"}`);
         return {
-          status,
+          ...failure,
           branch: stored.branch,
           head: stored.head,
           branches: stored.branches,
-          text: stored.text ?? "",
+          text: stored.text || failure.text,
         };
       }
       const handle = stored.runId ? live.get(stored.runId) : undefined;
@@ -976,11 +1014,34 @@ export function cursorWorker(opts: {
         opts.sdk ??
         ((await import("@cursor/sdk")) as { Agent: CursorSdk }).Agent;
       if (!handle) {
-        let messages: unknown = [];
+        if (!stored.agentId) return uncertainFailure("Cursor agent identity is missing");
+        if (sdk.get) {
+          let info: { status?: "running" | "finished" | "error" };
+          try {
+            info = await sdk.get(stored.agentId, { apiKey: slots[0]?.apiKey });
+          } catch {
+            return uncertainFailure("Cursor agent status is unavailable");
+          }
+          if (info.status === "running") return { status: "running", text: "" };
+          if (info.status === "error") return terminalFailure("error");
+          if (info.status === "finished") {
+            let messages: unknown;
+            try {
+              messages = await sdk.messages.list(stored.agentId);
+            } catch {
+              return terminalFailure("Cursor finished without a readable handoff");
+            }
+            const text = assistantTextFromMessages(messages);
+            return text.trim() && CLOSED_HANDOFF.test(text)
+              ? { status: "finished", text }
+              : terminalFailure("Cursor finished without a handoff");
+          }
+        }
+        let messages: unknown;
         try {
-          if (stored.agentId) messages = await sdk.messages.list(stored.agentId);
+          messages = await sdk.messages.list(stored.agentId);
         } catch {
-          messages = [];
+          return uncertainFailure("Cursor transcript is unavailable");
         }
         const text = assistantTextFromMessages(messages);
         if (text.trim() && CLOSED_HANDOFF.test(text)) {
@@ -1000,12 +1061,17 @@ export function cursorWorker(opts: {
       const text = cursorReceiptText(done, messages);
       const branches = cursorBranches(done);
       const own = branches.find((row) => sameGithubRepo(row.repoUrl, handle.repoUrl));
-      const failed = done.status === "error" || done.status === "cancelled";
+      const status = done.status ?? "";
+      const outcome = ["finished", "completed", "success"].includes(status)
+        ? { status: "finished" as const, text }
+        : ["failed", "error", "cancelled", "timed_out", "expired"].includes(status)
+          ? terminalFailure(status)
+          : uncertainFailure(`Cursor run status is ${status || "unknown"}`);
       return {
-        status: failed ? "failed" : "finished",
+        ...outcome,
         branch: own?.branch ?? branches[0]?.branch,
         branches,
-        text,
+        text: outcome.text || text,
       };
     },
   };

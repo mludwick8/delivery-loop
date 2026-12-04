@@ -5,6 +5,8 @@ import { createCredentialRecorder } from "../engine/credential-log.ts";
 import { githubForge } from "./forge-github.ts";
 import { githubIssuesTracker, jiraTracker, linearTracker } from "./trackers.ts";
 import {
+  claudeWorker,
+  codexWorker,
   copilotWorker,
   cursorKeySlots,
   cursorReceiptText,
@@ -13,6 +15,7 @@ import {
   cursorWorker,
   httpWorker,
   modelAccountability,
+  workerResultFromStatusBody,
   type CursorSdk,
 } from "./workers.ts";
 import { createCredentialRecorder } from "../engine/credential-log.ts";
@@ -325,6 +328,7 @@ describe("adapters", () => {
       prompt: "ground the ticket",
       repoUrl: "https://github.com/acme/api",
       baseRef: "main",
+      phase: "ground",
     });
     assert.equal(started.runId, "req-1");
     assert.deepEqual(bodies[0], {
@@ -332,6 +336,7 @@ describe("adapters", () => {
       prompt: "ground the ticket",
       repoUrl: "https://github.com/acme/api",
       baseRef: "main",
+      phase: "ground",
       model: { id: "model-4.7" },
     });
     const joined = await worker.join(started.runId);
@@ -360,7 +365,9 @@ describe("adapters", () => {
     assert.equal(modelAccountability(done, undefined, true), done);
     assert.equal(modelAccountability(done, "m1"), done);
     assert.equal(modelAccountability({ ...done, model: "m1" }, "m1", true).status, "finished");
+    assert.equal(modelAccountability({ ...done, model: "m2" }, "m1").failure, "terminal");
     assert.match(modelAccountability({ ...done, model: "m2" }, "m1").text, /used model m2; requested m1/);
+    assert.equal(modelAccountability(done, "m1", true).failure, "terminal");
     assert.match(modelAccountability(done, "m1", true).text, /did not report its model/);
     const failed = { status: "failed" as const, text: "no" };
     assert.equal(modelAccountability(failed, "m1", true), failed);
@@ -434,6 +441,59 @@ describe("adapters", () => {
     assert.deepEqual(rec.lines(), ["credential slot=worker-http endpoint=worker-http-start status=400"]);
     assert.equal(rec.lines().join("\n").includes("start-secret"), false);
     assert.equal(rec.lines().join("\n").includes("token="), false);
+  });
+
+  it("rejects an invalid worker phase before writing or starting", async () => {
+    let calls = 0;
+    const worker = httpWorker({
+      startUrl: "https://host.example/start",
+      fetch: async () => { calls++; return jsonResponse({}, 200); },
+    });
+    await assert.rejects(
+      worker.start({ prompt: "go", repoUrl: "https://github.com/acme/api", baseRef: "main", phase: "other" as never }),
+      /worker phase/,
+    );
+    assert.equal(calls, 0);
+  });
+
+  it("does not replay a worker start after an HTTP 401", async () => {
+    let posts = 0;
+    let refreshes = 0;
+    let reserved = "";
+    const worker = httpWorker({
+      startUrl: "https://host.example/start", newId: () => "req-401",
+      startHeaders: { Authorization: "mint" },
+      tokens: {
+        mint: async () => ({ token: "mint-token", slot: "mint" }),
+        forge: () => ({ token: "forge-token", slot: "gh-token" }),
+        invalidate: () => { refreshes++; },
+      },
+      fetch: async () => { posts++; return new Response("", { status: 401 }); },
+    });
+    await assert.rejects(worker.start({
+      prompt: "go", repoUrl: "https://github.com/acme/api", baseRef: "main",
+      onDispatch: async (id) => { reserved = id; },
+    }), /401/);
+    assert.equal(reserved, "req-401");
+    assert.equal(posts, 1);
+    assert.equal(refreshes, 0);
+  });
+
+  it("binds an HTTP lease to its endpoints without retaining credentials", () => {
+    const options = { startUrl: "https://host.example/start", statusUrl: "https://host.example/status/{id}" };
+    const first = httpWorker({ ...options, token: "first-secret" });
+    const rotated = httpWorker({ ...options, token: "second-secret" });
+    const different = httpWorker({ ...options, statusUrl: "https://other.example/status/{id}" });
+    assert.equal(first.leaseScope, rotated.leaseScope);
+    assert.notEqual(first.leaseScope, different.leaseScope);
+    assert.match(first.leaseScope ?? "", /^[a-f0-9]{64}$/);
+    assert(!first.leaseScope?.includes("secret"));
+  });
+
+  it("preserves only recognized failure certainty from HTTP status", () => {
+    assert.equal(workerResultFromStatusBody({ status: "failed", failure: "terminal" })?.failure, "terminal");
+    assert.equal(workerResultFromStatusBody({ status: "failed", failure: "uncertain" })?.failure, "uncertain");
+    assert.equal(workerResultFromStatusBody({ status: "failed", failure: "invented" })?.failure, undefined);
   });
 
   it("resolves header env vars and the minted token without writing them", async () => {
@@ -565,6 +625,7 @@ describe("adapters", () => {
       prompt: "ground the ticket",
       repoUrl: "https://github.com/acme/api",
       baseRef: "main",
+      phase: "ground",
     });
     assert.equal(calls.at(-1), "START");
     assert.deepEqual(startBody, {
@@ -572,6 +633,7 @@ describe("adapters", () => {
       prompt: "ground the ticket",
       repoUrl: "https://github.com/acme/api",
       baseRef: "main",
+      phase: "ground",
       model: { id: "model-4.7" },
       statusStore: { repo: "acme/store", branch: "results", path: "worker-results/req-9.json" },
     });
@@ -585,6 +647,7 @@ describe("adapters", () => {
       repoUrl: "https://github.com/acme/api",
       baseRef: "main",
       requestedAt: "2026-11-10T22:00:00.000Z",
+      phase: "ground",
     });
     const joined = await worker.join(started.runId);
     assert.equal(joined.status, "finished");
@@ -666,6 +729,7 @@ describe("adapters", () => {
             prompt: "ground the ticket",
             repoUrl: "https://github.com/acme/api",
             baseRef: "main",
+            phase: "ground",
             model: { id: "model-4.7" },
             statusStore: { repo: "acme/store", branch: "results", path: "worker-results/req-11.json" },
             requestedBy: "loop-bot[bot]",
@@ -712,6 +776,7 @@ describe("adapters", () => {
       prompt: "ground the ticket",
       repoUrl: "https://github.com/acme/api",
       baseRef: "main",
+      phase: "ground",
     });
     assert.equal(started.runId, "req-11");
     assert.equal(calls.includes("START"), false);
@@ -825,6 +890,19 @@ describe("adapters", () => {
     const joined = await worker.join("task-1");
     assert.equal(joined.status, "finished");
     assert.equal(joined.head, "def");
+  });
+
+  it("marks provider-confirmed worker failures as terminal", async () => {
+    const workers = [
+      ["copilot", copilotWorker({ token: "t", owner: "acme", repo: "api", fetch: async () => jsonResponse({ state: "failed" }) })],
+      ["codex", codexWorker({ apiKey: "k", fetch: async () => jsonResponse({ status: "failed" }) })],
+      ["claude", claudeWorker({ apiKey: "k", fetch: async () => jsonResponse({ status: "cancelled" }) })],
+    ] as const;
+    for (const [name, worker] of workers) {
+      const result = await worker.join("run-1");
+      assert.equal(result.status, "failed", name);
+      assert.equal(result.failure, "terminal", name);
+    }
   });
 
   it("lists Linear intake and GitHub issues", async () => {
@@ -1322,10 +1400,40 @@ describe("adapters", () => {
       repoUrl: "https://github.com/acme/workspace",
       baseRef: "main",
     });
+    assert.deepEqual(JSON.parse(worker.resumeRun!("agent-1")), {
+      agentId: "agent-1", runId: "agent-1", status: "running",
+    });
     const joined = await worker.join(started.runId);
     assert.equal(joined.text, receipt);
     assert.equal(joined.text.includes('"status":"finished"'), false);
     assert.equal(joined.branches?.[0]?.branch, "cursor/qui-1");
+  });
+
+  it("uses cloud agent status to settle a Cursor run after restart", async () => {
+    const messages = [{ type: "assistant", message: { text: "**Verdict:** BUILDABLE" } }];
+    const make = (get: CursorSdk["get"], list: () => Promise<unknown> = async () => messages) =>
+      cursorWorker({
+        apiKey: "k",
+        log: () => undefined,
+        sdk: {
+          async create() { throw new Error("not used"); },
+          messages: { list },
+          get,
+        },
+      });
+    const resume = (worker: ReturnType<typeof cursorWorker>) => worker.join(worker.resumeRun!("agent-1"));
+    const errored = await resume(make(async () => ({ status: "error" as const })));
+    assert.equal(errored.status, "failed");
+    assert.equal(errored.failure, "terminal");
+    const finished = await resume(make(async () => ({ status: "finished" as const })));
+    assert.equal(finished.status, "finished");
+    assert.match(finished.text, /BUILDABLE/);
+    const noHandoff = await resume(make(async () => ({ status: "finished" as const }), async () => []));
+    assert.equal(noHandoff.status, "failed");
+    assert.equal(noHandoff.failure, "terminal");
+    const unavailable = await resume(make(async () => { throw new Error("status unavailable"); }));
+    assert.equal(unavailable.status, "failed");
+    assert.equal(unavailable.failure, "uncertain");
   });
 });
 

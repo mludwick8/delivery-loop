@@ -1,4 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -10,7 +12,7 @@ import { ensureAwsSession } from "./aws-session.ts";
 import { assertReferencedCredentials, stageAskpassEnv, stageGitPassword } from "./credentials.ts";
 import { noteMint } from "./credential-log.ts";
 import { parseTypedStageOutcome, transientReason, transientWaitMs, type StageCommandResult } from "./step-outcome.ts";
-import { githubRepoFromUrl, type CompareStatus, type DeliveryState, type DesignCheckProbe, type FetchLike, type ForgeAdapter, type JsonValue, type ListedPull, type LinearProgramTracker, type StageVerificationReceipt, type Ticket, type TrackerAdapter, type WorkerAdapter } from "../adapters/types.js";
+import { githubRepoFromUrl, type CompareStatus, type DeliveryState, type DesignCheckProbe, type FetchLike, type ForgeAdapter, type JsonValue, type ListedPull, type LinearProgramTracker, type StageVerificationReceipt, type Ticket, type TrackerAdapter, type WorkerAdapter, type WorkerResult, type WorkerStart } from "../adapters/types.js";
 import { agentHome, holdStatus, repoByName, unblockingStates, workerKeyNames, type ProjectPack, type PromotionStage, type RepoSpec } from "../schema/pack.js";
 import {
   designRepairText,
@@ -195,9 +197,19 @@ export type LoopDeps = {
    * Credential calls use the process credential log.
    */
   engineLog?: (line: string) => void;
+  /** Must exclude all other runners for this ticket until the callback finishes. */
+  withTicketLock?: (identifier: string, run: () => Promise<TicketResult>) => Promise<TicketResult>;
 };
 
 const deliveryStateCache = new WeakMap<LoopDeps, Map<string, DeliveryState>>();
+const activeTicketLock = new AsyncLocalStorage<{ deps: LoopDeps; identifier: string }>();
+
+function requireActiveTicketLock(deps: LoopDeps, ticket: Ticket): void {
+  const held = activeTicketLock.getStore();
+  if (deps.worker.requiresAtomicLease && (held?.deps !== deps || held.identifier !== ticket.identifier)) {
+    throw new Error("This worker requires an active atomic ticket lock");
+  }
+}
 
 async function readDeliveryState(deps: LoopDeps, ticket: Ticket): Promise<DeliveryState> {
   let states = deliveryStateCache.get(deps);
@@ -302,6 +314,7 @@ export type TicketResult = {
     | "journey-missing"
     | "worker-failed"
     | "worker-running"
+    | "worker-uncertain"
     | "heal-exhausted"
     | "blocked"
     | "already-complete"
@@ -315,7 +328,7 @@ export type TicketResult = {
  * A ticket that stays in intake is the heal running again, not a failed run.
  */
 export function deliveryExitCode(result: { outcome: string }): number {
-  if (result.outcome === "land-blocked") return 1;
+  if (result.outcome === "land-blocked" || result.outcome === "worker-uncertain") return 1;
   return 0;
 }
 
@@ -376,7 +389,7 @@ async function noteLiveRun(
   const token = leaseRunToken(runId);
   if (token === "pending") return;
   const now = deps.nowMs ?? Date.now();
-  await writeMarker(deps, ticket, "delivery-lease", leaseMarkerBody(now, phase, token));
+  await writeMarker(deps, ticket, "delivery-lease", leaseMarkerBody(now, phase, token, ticket.criteriaRevision, deps.worker));
 }
 
 /** 401 and 403 from the forge. Message text is not a signal. */
@@ -386,7 +399,11 @@ export function ownerOnlyLandFailure(error: unknown): boolean {
   return status === 401 || status === 403;
 }
 
-function leaseMarkerBody(nowMs: number, phase: string, runId: string): string {
+function workerIdentity(worker: WorkerAdapter): string {
+  return createHash("sha256").update(JSON.stringify([worker.kind, worker.leaseScope ?? ""])).digest("hex");
+}
+
+function leaseMarkerBody(nowMs: number, phase: string, runId: string, criteriaRevision: string, worker: WorkerAdapter): string {
   const gha = process.env.GITHUB_RUN_ID?.trim() ?? "";
   return JSON.stringify({
     schemaVersion: 2,
@@ -395,6 +412,8 @@ function leaseMarkerBody(nowMs: number, phase: string, runId: string): string {
     cursorAgentId: /^bc-[a-z0-9-]+$/i.test(runId) ? runId : null,
     cursorRunId: runId,
     cursorPhase: phase,
+    criteriaRevision,
+    workerIdentity: workerIdentity(worker),
     owner: /^\d+$/.test(gha) ? null : { host: hostname(), pid: process.pid },
   });
 }
@@ -606,9 +625,11 @@ function buildPrompt(
     `Implement only this work order for ${ticket.identifier}.`,
     orderText,
     `Acceptance matrix for implementation:\n${criteriaMatrix(parseWorkOrder(orderText)?.criteria ?? [])}`,
-    branches.length
-      ? `Push these branches from each repo trunk: ${branches.join(", ")}. Include repo and branch in the handoff. Do not merge.`
-      : "Stay inside the allowlist. Run the validation commands. Push a branch and report the branch name and commit. Do not merge.",
+    deps.worker.runnerPublishesCandidate
+      ? "Return the candidate through the worker handoff. Do not push or merge; the runner validates and publishes it."
+      : branches.length
+        ? `Push these branches from each repo trunk: ${branches.join(", ")}. Include repo and branch in the handoff. Do not merge.`
+        : "Stay inside the allowlist. Run the validation commands. Push a branch and report the branch name and commit. Do not merge.",
     "Stay inside the allowlist. Run the validation commands.",
     journeyWalkText(deps.pack.journeySpec?.trim() || DEFAULT_JOURNEY_SPEC),
     baselineText(parseWorkOrder(orderText)?.criteria ?? []),
@@ -825,9 +846,41 @@ function trunkTicketCommits(
   return rows;
 }
 
-async function finishWorker(worker: WorkerAdapter, runId: string) {
-  const joined = await worker.join(runId);
+class WorkerUncertainError extends Error {
+  constructor() {
+    super("Worker status is uncertain; no replacement was started");
+  }
+}
+
+async function startWorker(deps: LoopDeps, ticket: Ticket, phase: string, input: WorkerStart) {
+  requireActiveTicketLock(deps, ticket);
+  let reserved = "";
+  let started: { runId: string };
+  try {
+    started = await deps.worker.start({ ...input, criteriaRevision: ticket.criteriaRevision, identifier: ticket.identifier, onDispatch: async (runId) => {
+      if (reserved) throw new WorkerUncertainError();
+      if (leaseRunToken(runId) === "pending") throw new Error("Invalid worker dispatch ID");
+      await noteLiveRun(deps, ticket, phase, runId);
+      reserved = runId;
+    } });
+  } catch (error) {
+    if (reserved) throw new WorkerUncertainError();
+    throw error;
+  }
+  if (reserved && started.runId !== reserved) throw new WorkerUncertainError();
+  if (!reserved) await noteLiveRun(deps, ticket, phase, started.runId);
+  return started;
+}
+
+async function finishWorker(worker: WorkerAdapter, runId: string, ticket: Ticket) {
+  let joined;
+  try {
+    joined = await worker.join(runId, { criteriaRevision: ticket.criteriaRevision, identifier: ticket.identifier });
+  } catch {
+    throw new WorkerUncertainError();
+  }
   if (joined.status === "failed") {
+    if (joined.failure !== "terminal") throw new WorkerUncertainError();
     throw new Error(joined.text || "worker failed");
   }
   return joined;
@@ -899,11 +952,44 @@ export async function runTicket(deps: LoopDeps, ticket: Ticket): Promise<TicketR
     noteDone(deps, result);
     return result;
   }
+  if (deps.worker.requiresAtomicLease && !deps.withTicketLock) {
+    const result: TicketResult = { identifier: ticket.identifier, outcome: "policy-error",
+      reasonCode: "policy-error", detail: "This worker requires an atomic ticket lock" };
+    noteDone(deps, result);
+    return result;
+  }
   try {
-    const result = await executeTicket(deps, ticket);
+    let entered = false;
+    const run = async (): Promise<TicketResult> => {
+      if (entered) throw new Error("Ticket lock callback was invoked more than once");
+      entered = true;
+      return activeTicketLock.run({ deps, identifier: ticket.identifier }, async () => {
+        if (!deps.worker.requiresAtomicLease) return executeTicket(deps, ticket);
+        const fresh = await deps.tracker.get(ticket.identifier);
+        if (fresh.identifier !== ticket.identifier) {
+          return { identifier: ticket.identifier, outcome: "policy-error", reasonCode: "policy-error", detail: "Tracker returned a different ticket" };
+        }
+        if (fresh.criteriaRevision !== ticket.criteriaRevision) {
+          return { identifier: ticket.identifier, outcome: "blocked", reasonCode: "requirements-changed", detail: "Ticket requirements changed before worker admission" };
+        }
+        const decision = await checkEligibility(deps, fresh);
+        if (decision.outcome !== "eligible") {
+          return { identifier: ticket.identifier, outcome: decision.outcome, reasonCode: decision.reasonCode, detail: decision.reason };
+        }
+        return executeTicket(deps, fresh);
+      });
+    };
+    const result = deps.withTicketLock
+      ? await deps.withTicketLock(ticket.identifier, run)
+      : await executeTicket(deps, ticket);
     noteDone(deps, result);
     return result;
   } catch (error) {
+    if (error instanceof WorkerUncertainError) {
+      const result: TicketResult = { identifier: ticket.identifier, outcome: "worker-uncertain", detail: error.message };
+      noteDone(deps, result);
+      return result;
+    }
     if (error instanceof EligibilityGateError) {
       const result: TicketResult = {
         identifier: ticket.identifier,
@@ -963,23 +1049,51 @@ async function executeTicket(deps: LoopDeps, ticket: Ticket): Promise<TicketResu
   }
 
   const home = agentHome(deps.pack);
+  let resumedWorker: { ground: WorkerResult; build?: WorkerResult } | undefined;
   if (lease.cursorRunId && lease.cursorRunId !== "pending") {
-    const joined = await deps.worker.join(
-      JSON.stringify({ agentId: lease.cursorRunId, runId: lease.cursorRunId, status: "running" }),
-    );
+    if (lease.workerIdentity !== undefined && lease.workerIdentity !== workerIdentity(deps.worker)) {
+      return { identifier: ticket.identifier, outcome: "worker-uncertain", detail: "Previous worker belongs to a different backend; no replacement was started" };
+    }
+    let joined;
+    try {
+      joined = await deps.worker.join(
+        deps.worker.resumeRun?.(lease.cursorRunId) ?? lease.cursorRunId,
+        { criteriaRevision: ticket.criteriaRevision, identifier: ticket.identifier },
+      );
+    } catch {
+      return { identifier: ticket.identifier, outcome: "worker-uncertain", detail: "Previous worker status is unavailable; no replacement was started" };
+    }
+    if (joined.status === "failed" && joined.failure !== "terminal") {
+      return { identifier: ticket.identifier, outcome: "worker-uncertain", detail: "Previous worker failed or its status is uncertain; no replacement was started" };
+    }
     if (joined.status === "running") {
       return { identifier: ticket.identifier, outcome: "worker-running", detail: lease.cursorRunId };
     }
     if (joined.status === "finished" && joined.text.trim() && journeyProofReceiptState(deps, ticket)?.attempted) {
       await rememberJourneyReceipt(deps, ticket, joined.text);
     }
+    if (joined.status === "finished" && lease.criteriaRevision === ticket.criteriaRevision) {
+      if (lease.cursorPhase === "ground") resumedWorker = { ground: joined };
+      if (lease.cursorPhase === "build") {
+        const saved = resumeProofTexts(deps, ticket);
+        if (!saved.declared.trim()) {
+          return { identifier: ticket.identifier, outcome: "worker-uncertain", detail: "Previous build has no matching work order; no replacement was started" };
+        }
+        resumedWorker = { ground: { status: "finished", text: saved.declared }, build: joined };
+      }
+    }
   }
-  await writeMarker(deps, ticket, "delivery-lease", leaseMarkerBody(now, "ground", "pending"));
+  await writeMarker(deps, ticket, "delivery-lease", resumedWorker && lease.cursorRunId && lease.cursorPhase
+    ? leaseMarkerBody(now, lease.cursorPhase, lease.cursorRunId, ticket.criteriaRevision, deps.worker)
+    : leaseMarkerBody(now, "ground", "pending", ticket.criteriaRevision, deps.worker));
   let keepLease = false;
   try {
-    const result = await runHeldTicket(deps, ticket, home);
+    const result = await runHeldTicket(deps, ticket, home, resumedWorker);
     keepLease = result.outcome === "worker-running";
     return result;
+  } catch (error) {
+    if (error instanceof WorkerUncertainError) keepLease = true;
+    throw error;
   } finally {
     if (!keepLease) await writeMarker(deps, ticket, "delivery-lease", RELEASE_LEASE).catch(() => undefined);
   }
@@ -1001,6 +1115,7 @@ async function runHeldTicket(
   deps: LoopDeps,
   ticket: Ticket,
   home: { url: string; trunk: string },
+  resumedWorker?: { ground: WorkerResult; build?: WorkerResult },
 ): Promise<TicketResult> {
   const credential = await stopForMissingFigmaToken(deps, ticket);
   if (credential) return credential;
@@ -1016,21 +1131,26 @@ async function runHeldTicket(
   let ground;
   noteTicket(deps, { identifier: ticket.identifier, phase: "ground" });
   try {
-    const started = await deps.worker.start({
-      prompt: groundPrompt(ticket, deps),
-      repoUrl: home.url,
-      baseRef: home.trunk,
-    });
-    await noteLiveRun(deps, ticket, "ground", started.runId);
-    ground = await finishWorker(deps.worker, started.runId);
-    if (ground.status === "running") {
-      return {
-        identifier: ticket.identifier,
-        outcome: "worker-running",
-        detail: `cursor_run=${started.runId}`,
-      };
+    if (resumedWorker) {
+      ground = resumedWorker.ground;
+    } else {
+      const started = await startWorker(deps, ticket, "ground", {
+        prompt: groundPrompt(ticket, deps),
+        repoUrl: home.url,
+        baseRef: home.trunk,
+        phase: "ground",
+      });
+      ground = await finishWorker(deps.worker, started.runId, ticket);
+      if (ground.status === "running") {
+        return {
+          identifier: ticket.identifier,
+          outcome: "worker-running",
+          detail: `cursor_run=${started.runId}`,
+        };
+      }
     }
   } catch (error) {
+    if (error instanceof WorkerUncertainError) throw error;
     return {
       identifier: ticket.identifier,
       outcome: "worker-failed",
@@ -1269,6 +1389,7 @@ async function runHeldTicket(
         lookup,
       })
     : null;
+  if (resumedWorker?.build) landings = null;
   let retry = "";
   let builtReceipt = "";
   if (landings && deps.pack.landingStrategy === "pull-request") {
@@ -1299,23 +1420,28 @@ async function runHeldTicket(
     let built;
     noteTicket(deps, { identifier: ticket.identifier, phase: "build" });
     try {
-      const started = await deps.worker.start({
-        prompt: buildPrompt(ticket, ground.text, deps, order.repos, retry),
-        repoUrl: home.url,
-        baseRef: home.trunk,
-      });
-      await noteLiveRun(deps, ticket, "build", started.runId);
-      built = await finishWorker(deps.worker, started.runId);
-      if (built.status === "running") {
-        return {
-          identifier: ticket.identifier,
-          outcome: "worker-running",
-          detail: `cursor_run=${started.runId}`,
-        };
+      if (resumedWorker?.build) {
+        built = resumedWorker.build;
+      } else {
+        const started = await startWorker(deps, ticket, "build", {
+          prompt: buildPrompt(ticket, ground.text, deps, order.repos, retry),
+          repoUrl: home.url,
+          baseRef: home.trunk,
+          phase: "build",
+        });
+        built = await finishWorker(deps.worker, started.runId, ticket);
+        if (built.status === "running") {
+          return {
+            identifier: ticket.identifier,
+            outcome: "worker-running",
+            detail: `cursor_run=${started.runId}`,
+          };
+        }
       }
       builtReceipt = built.text;
       await writeMarker(deps, ticket, "work-order", JSON.stringify({ ground: ground.text, receipt: builtReceipt, criteriaRevision: ticket.criteriaRevision }));
     } catch (error) {
+      if (error instanceof WorkerUncertainError) throw error;
       return {
         identifier: ticket.identifier,
         outcome: "worker-failed",
@@ -1418,6 +1544,7 @@ async function settleLand(
   try {
     return await landPull(deps, ticket, pr, orderText);
   } catch (error) {
+    if (error instanceof WorkerUncertainError) throw error;
     if (error instanceof HealExhaustedError) {
       return {
         identifier: ticket.identifier,
@@ -3687,6 +3814,7 @@ async function applyOwnerHeal(
   reason: string,
 ): Promise<HealVerdict> {
   if (healAlready(deps, ticket, key)) return "wait";
+  if (!deps.ownerHeal) requireActiveTicketLock(deps, ticket);
   const type = failureTypeForHealKey(key);
   const state = await readDeliveryState(deps, ticket);
   const attempts = state.markers.filter(
@@ -3726,9 +3854,10 @@ async function applyOwnerHeal(
     const response = deps.ownerHeal
       ? await deps.ownerHeal({ prompt, repoUrl: home.url, baseRef: home.trunk, identifier: ticket.identifier, criteriaRevision: ticket.criteriaRevision, deadline })
       : await (async () => {
-        const started = await deps.worker.start({ prompt, repoUrl: home.url, baseRef: home.trunk });
-        await noteLiveRun(deps, ticket, "build", started.runId);
-        return finishWorker(deps.worker, started.runId);
+        const started = await startWorker(deps, ticket, "owner-heal", { prompt, repoUrl: home.url, baseRef: home.trunk, phase: "owner-heal" });
+        const finished = await finishWorker(deps.worker, started.runId, ticket);
+        if (finished.status === "running") throw new WorkerUncertainError();
+        return finished;
       })();
     outcome = ownerHealOutcome(response, home.url);
     if (outcome.verdict === "edit") {
@@ -3907,13 +4036,17 @@ async function spendFix(
   const home = agentHome(deps.pack);
   let text = "";
   try {
-    const started = await deps.worker.start({
+    const started = await startWorker(deps, ticket, "cifix", {
       prompt,
       repoUrl: home.url,
       baseRef: home.trunk,
+      phase: "repair",
     });
-    text = (await finishWorker(deps.worker, started.runId)).text;
+    const finished = await finishWorker(deps.worker, started.runId, ticket);
+    if (finished.status === "running") throw new WorkerUncertainError();
+    text = finished.text;
   } catch (error) {
+    if (error instanceof WorkerUncertainError) throw error;
     const reason = error instanceof Error ? error.message : String(error);
     const paused = pauseLand(
       ticket.identifier,

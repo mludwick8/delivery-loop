@@ -498,7 +498,7 @@ export function marketingBeatsReleasedFloor(
 }
 
 
-export type CursorLeasePhase = "ground" | "build" | "cifix";
+export type CursorLeasePhase = "ground" | "build" | "cifix" | "owner-heal";
 
 export type DeliveryLeaseStamp = {
   expiresAt: number | null;
@@ -506,11 +506,13 @@ export type DeliveryLeaseStamp = {
   cursorAgentId: string | null;
   cursorRunId: string | null;
   cursorPhase: CursorLeasePhase | null;
+  criteriaRevision?: string;
+  workerIdentity?: string;
   /** The local process that holds the lease. A dead process on this host no longer holds it. */
   owner: { host: string; pid: number } | null;
 };
 
-const CURSOR_LEASE_PHASES: Record<CursorLeasePhase, true> = { ground: true, build: true, cifix: true };
+const CURSOR_LEASE_PHASES: Record<CursorLeasePhase, true> = { ground: true, build: true, cifix: true, "owner-heal": true };
 
 function parseCursorLeasePhase(raw: unknown): CursorLeasePhase | null {
   if (typeof raw !== "string") return null;
@@ -540,7 +542,9 @@ export function parseDeliveryLeaseStamp(body: string): DeliveryLeaseStamp | null
       ? parsed.cursorAgentId
       : null;
     const cursorRun = "cursorRunId" in parsed && typeof parsed.cursorRunId === "string" ? parsed.cursorRunId : null;
-    return { expiresAt, ghaRunId: gha, cursorAgentId: cursorAgent, cursorRunId: cursorRun, cursorPhase: "cursorPhase" in parsed ? parseCursorLeasePhase(parsed.cursorPhase) : null, owner: parseLeaseOwner("owner" in parsed ? parsed.owner : null) };
+    return { expiresAt, ghaRunId: gha, cursorAgentId: cursorAgent, cursorRunId: cursorRun, cursorPhase: "cursorPhase" in parsed ? parseCursorLeasePhase(parsed.cursorPhase) : null, owner: parseLeaseOwner("owner" in parsed ? parsed.owner : null),
+      ...("criteriaRevision" in parsed && typeof parsed.criteriaRevision === "string" && parsed.criteriaRevision ? { criteriaRevision: parsed.criteriaRevision } : {}),
+      ...("workerIdentity" in parsed ? { workerIdentity: typeof parsed.workerIdentity === "string" ? parsed.workerIdentity : "" } : {}) };
   } catch {
     return null;
   }

@@ -62,6 +62,16 @@ A worker run may write `delivery-loop.run.started` and `delivery-loop.run.finish
 
 One runner holds the ticket with a `delivery-lease` marker in `DeliveryState`. The marker records the live agent id as soon as the worker starts.
 
+When an expired lease names a worker, the engine asks that adapter to rebuild its own join token when it needs one; otherwise it uses the recorded id directly. A failed or unavailable status does not start a replacement unless the adapter explicitly confirms `failure: terminal`, meaning the previous worker can no longer act. Unknown or omitted failure certainty stops the attempt without exposing transport output.
+
+The HTTP adapter records its generated ID in the lease before a start POST or forge issue request can dispatch work. An unconfirmed dispatch or join retains that lease and returns `worker-uncertain` rather than scheduling another page. An HTTP start is not replayed on credential refresh. A different adapter must provide equivalent pre-dispatch recovery before it can safely rely on this behavior. New leases hash the worker kind and optional adapter scope; the runner refuses to rejoin with a different backend. Legacy leases without that identity retain their previous behavior.
+
+The lease records the requirement revision alongside the worker role. When a grounding or build worker finishes after a restart, the loop reuses that result only for the same revision; a resumed build also requires its saved revision-matched work order. Normal work-order and candidate gates still run. If the work order is absent, the loop does not dispatch another build. Earlier leases without a revision keep their existing recovery behavior.
+
+The delivery-state marker is not an atomic distributed lock. A worker that sets `requiresAtomicLease` cannot be dispatched or resumed unless the runner supplies `withTicketLock`, whose implementation must exclude all runners for that ticket through the whole callback and prevent side effects after lock loss. This keeps the generic loop independent of any one lock provider; the client must establish and test the lock on its actual infrastructure.
+
+When a worker sets `runnerPublishesCandidate`, the build prompt asks for a candidate handoff instead of asking the worker to push a branch. The runner still validates and publishes the exact candidate; the flag changes instructions, not publication authority or proof.
+
 ## Bot definitions
 
 A leftover `bots` key is ignored with a warning.
@@ -86,13 +96,15 @@ A 5xx on a cursor launch waits one second and retries that slot once. A second 5
 
 ## HTTP worker
 
-`worker: http` posts a start request to `workerHttp.startUrl`, then reads until the result is terminal. The loop generates the request id and sends it on start. Without `statusStore`, it reads `workerHttp.statusUrl`. With `statusStore`, the loop writes a pending file through the forge before start, using the minted token or the forge token, and creates `branch` from the default branch when it is missing. Status reads then come from that file, so each read is a 200 file read. A non-2xx seed fails the worker and does not start. The seed logs `endpoint=worker-http-seed`. When `request` is set, start does not post `startUrl`. After the seed it opens one forge issue titled `worker-request <id>`, then assigns `assignee` in a second call. The issue body is a fenced JSON block of the start record plus `requestedBy`, the login recorded for the forge credential. When that block is longer than 65536 characters, the full record is written beside the pending file at `<path-without-json>.request.json` and the issue body is only that path. A non-2xx issue create or assign fails the worker and does not start another launcher. Those calls log `endpoint=worker-request-issue` and `endpoint=worker-request-assign`. A non-2xx `startUrl` post fails that worker the same way.
+`worker: http` posts a start request to `workerHttp.startUrl`, then reads until the result is terminal. The loop generates the request id and sends it on start. Without `statusStore`, it reads `workerHttp.statusUrl`. With `statusStore`, the loop writes a pending file through the forge before start, using the minted token or the forge token, and creates `branch` from the default branch when it is missing. Status reads then come from that file, so each read is a 200 file read. A non-2xx seed fails the worker and does not start. The seed logs `endpoint=worker-http-seed`. When `request` is set, start does not post `startUrl`. After the seed it opens one forge issue titled `worker-request <id>`, then assigns `assignee` in a second call. The issue body is a fenced JSON block of the start record plus `requestedBy`, the login recorded for the forge credential. When that block is longer than 65536 characters, the full record is written beside the pending file at `<path-without-json>.request.json` and the issue body is only that path. The runner records the ID before the issue or POST dispatch; a failed or lost response is uncertain and cannot authorize another start. Those calls log `endpoint=worker-request-issue` and `endpoint=worker-request-assign`.
 
-`workerHttp.pollMs` defaults to 15000. `workerHttp.maxWaitMs` defaults to 3600000. Join sleeps `pollMs` between reads. `pending` and `running` are not terminal. `finished` and `failed` are terminal. When `maxWaitMs` passes, the result is failed and the detail is `http worker join exceeded maxWaitMs`. `maxWaitMs` is at least `pollMs` and no greater than the hosted job budget of 360 minutes. A status may carry `model`, the model the run used. A finished run whose `model` differs from `workerModel` is failed with detail `worker used model X; requested Y`. A status with no `model` passes unless `workerHttp.requireModelEcho` is true.
+`workerHttp.pollMs` defaults to 15000. `workerHttp.maxWaitMs` defaults to 3600000. Join sleeps `pollMs` between reads. `pending` and `running` are not terminal. A `failed` status proves the worker stopped only when it carries `failure: terminal`. When `maxWaitMs` passes, the worker's status is uncertain and the lease is retained. `maxWaitMs` is at least `pollMs` and no greater than the hosted job budget of 360 minutes. A status may carry `model`, the model the run used. A finished run whose `model` differs from `workerModel` is failed with detail `worker used model X; requested Y`. A status with no `model` passes unless `workerHttp.requireModelEcho` is true.
 
 `workerHttp.startHeaders` and `workerHttp.statusHeaders` map a header name to an env var name. The names `mint` and `gh-token` are the minted installation token and the forge token. `mint` uses the forge token when `DELIVERY_LOOP_GITHUB_MINT` is unset. An `Authorization` value with no scheme is sent as a bearer token. The value is not written. `WORKER_HTTP_TOKEN` is the Authorization value when the maps omit it.
 
 `workerModel` is sent as `model: { id }` on start, the same shape as a cursor launch. An absent `workerModel` omits `model`. The prompt is the one the engine already builds.
+
+The runner also sends its trusted lifecycle `phase`: `ground`, `build`, `owner-heal`, or `repair`. The pending record carries it when present. Direct or older callers can omit it; a relay that requires a phase fails closed rather than infer one from prompt text.
 
 A status URL body with `encoding` of `base64` and `content`, and no `status`, is decoded and read as the result. A forge file read returns the record itself.
 
@@ -124,6 +136,7 @@ Start request:
   "prompt": "<prompt>",
   "repoUrl": "<repo-url>",
   "baseRef": "<base-ref>",
+  "phase": "ground",
   "model": { "id": "<workerModel>" },
   "statusStore": { "repo": "<owner/name>", "branch": "<branch>", "path": "worker-results/<request-id>.json" }
 }

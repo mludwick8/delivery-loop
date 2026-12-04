@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 
 import type { DeliveryState, ForgeAdapter, LinearProgramTracker, Ticket, TrackerAdapter, WorkerAdapter } from "../adapters/types.ts";
+import { httpWorker } from "../adapters/workers.ts";
+import { devinApi } from "../adapters/devin-api.ts";
+import { devinWorker } from "../adapters/devin-worker.ts";
+import { workerJournal } from "../adapters/worker-journal.ts";
 import type { ContractEdge, ProjectPack, PromotionStage, RepoSpec } from "../schema/pack.ts";
 import type { CompileProgramResult } from "./linear-harness-policy.ts";
 import { proofLinesFor } from "../../scripts/journey-proof.mjs";
@@ -705,7 +709,10 @@ describe("loop", () => {
     const start = env.deps.worker.start.bind(env.deps.worker);
     env.deps.worker.start = async (input) => {
       prompts.push(input.prompt);
-      if (input.prompt.includes("Resolve the merge conflict")) moved = true;
+      if (input.prompt.includes("Resolve the merge conflict")) {
+        assert.equal(input.phase, "repair");
+        moved = true;
+      }
       return start(input);
     };
     env.deps.forge.quality = async (input) =>
@@ -993,8 +1000,31 @@ describe("loop", () => {
     assert.ok(build);
     assert.match(build, /Acceptance matrix for implementation/);
     assert.match(build, /\| single-charge \| Preserve one charge path\. \| Issue description \|/);
+    assert.match(build, /Push a branch and report the branch name and commit/);
     assert.match(build, /The install owns the concrete proof/);
     assert.ok(build.indexOf("The install owns the concrete proof") < build.indexOf("INSTALL BUILD DOC"));
+  });
+
+  it("gives runner-published workers the same conduct without telling them to push", async () => {
+    for (const branchTemplate of [undefined, "worker/{identifier}"]) {
+      const env = harness(BUILDABLE);
+      env.deps.pack = { ...env.deps.pack, branchTemplate };
+      env.deps.worker.runnerPublishesCandidate = true;
+      const requests: Array<{ phase?: string; prompt: string }> = [];
+      env.deps.worker.start = async (input) => {
+        requests.push(input);
+        return { runId: "run-1" };
+      };
+      assert.equal((await runTicket(env.deps, ticket())).outcome, "landed");
+      const ground = requests.find((request) => request.phase === "ground")?.prompt;
+      const build = requests.find((request) => request.phase === "build")?.prompt;
+      assert.ok(ground);
+      assert.ok(build);
+      for (const prompt of [ground, build]) assert.match(prompt, /The install owns the concrete proof/);
+      assert.match(build, /Acceptance matrix for implementation/);
+      assert.match(build, /runner.*publish/i);
+      assert.doesNotMatch(build, /push (a branch|these branches)/i);
+    }
   });
 
   it("marks comments before the latest handoff as historical and includes the program", async () => {
@@ -1445,11 +1475,13 @@ describe("loop", () => {
     const ground = audit("api", "**Journey evidence:** recorded");
     const env = harness(ground);
     const prompts: string[] = [];
+    const phases: string[] = [];
     let starts = 0;
     const start = env.deps.worker.start.bind(env.deps.worker);
     env.deps.worker.start = async (input) => {
       starts += 1;
       prompts.push(input.prompt);
+      phases.push(input.phase ?? "missing");
       await start(input);
       return { runId: `run-${starts}` };
     };
@@ -1460,6 +1492,7 @@ describe("loop", () => {
     assert.equal(env.merged(), true);
     assert.equal(env.state(), "Todo");
     assert.equal(starts, 3);
+    assert.deepEqual(phases, ["ground", "build", "owner-heal"]);
     assert.equal(prompts.filter((prompt) => prompt.includes("Fix that owner")).length, 1);
     assert.equal(env.deliveryState().markers.some((marker) => marker.kind === "proof-receipt"), false);
   });
@@ -1632,7 +1665,14 @@ describe("loop", () => {
 
   it("lands a buildable ticket after quality is green", async () => {
     const env = harness(BUILDABLE);
+    const phases: string[] = [];
+    const start = env.deps.worker.start.bind(env.deps.worker);
+    env.deps.worker.start = async (input) => {
+      phases.push(input.phase ?? "missing");
+      return start(input);
+    };
     const result = await runTicket(env.deps, ticket());
+    assert.deepEqual(phases, ["ground", "build"]);
     assert.equal(result.outcome, "landed");
     assert.equal(env.merged(), true);
     assert.equal(env.state(), "Dev Complete");
@@ -1768,6 +1808,368 @@ describe("loop", () => {
     assert.equal(await run(false, here), "verdict");
     assert.equal(await run(true, here), "skipped-lease");
     assert.equal(await run(false, "another-host"), "skipped-lease");
+  });
+
+  it("resumes expired worker leases using each adapter's native run identifier", async () => {
+    for (const kind of ["http", "copilot", "codex", "claude", "cursor"]) {
+      const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+      env.deps.worker.kind = kind;
+      if (kind === "cursor") {
+        env.deps.worker.resumeRun = (id) => JSON.stringify({ agentId: id, runId: id, status: "running" });
+      }
+      let joined = "";
+      let starts = 0;
+      env.deps.worker.join = async (id) => {
+        joined = id;
+        return { status: "running", text: "" };
+      };
+      env.deps.worker.start = async () => {
+        starts++;
+        return { runId: "new" };
+      };
+      await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
+        ...env.deliveryState(),
+        markers: [{
+          kind: "delivery-lease",
+          body: JSON.stringify({ schemaVersion: 2, expiresAt: new Date(0).toISOString(), ghaRunId: null, cursorAgentId: null, cursorRunId: "run-9", cursorPhase: "build" }),
+          createdAt: new Date(0).toISOString(),
+        }],
+      });
+      const result = await runTicket(env.deps, ticket());
+      assert.equal(result.outcome, "worker-running", kind);
+      assert.equal(starts, 0, kind);
+      assert.equal(joined, kind === "cursor" ? JSON.stringify({ agentId: "run-9", runId: "run-9", status: "running" }) : "run-9", kind);
+    }
+  });
+
+  it("never joins a leased run through a different worker scope or backend", async () => {
+    for (const change of ["scope", "kind"]) {
+      const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+      let joins = 0;
+      let starts = 0;
+      env.deps.worker.leaseScope = "account-a";
+      env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
+      env.deps.worker.join = async () => { joins++; return { status: "running", text: "" }; };
+      assert.equal((await runTicket(env.deps, ticket())).outcome, "worker-running");
+      env.deps.processAlive = () => false;
+      if (change === "scope") env.deps.worker.leaseScope = "account-b";
+      else env.deps.worker.kind = "other";
+      env.deps.worker.join = async () => { joins++; return { status: "finished", text: "**Verdict:** WRONG DIAGNOSIS" }; };
+      const result = await runTicket(env.deps, ticket());
+      assert.equal(result.outcome, "worker-uncertain", change);
+      assert.equal(joins, 1, change);
+      assert.equal(starts, 1, change);
+    }
+  });
+
+  it("does not dispatch a worker that requires an atomic ticket lock without one", async () => {
+    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    let starts = 0;
+    env.deps.worker.requiresAtomicLease = true;
+    env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "policy-error");
+    assert.match(result.detail, /atomic.*lock/i);
+    assert.equal(starts, 0);
+    assert.equal(env.deliveryState().markers.length, 0);
+  });
+
+  it("serializes concurrent runners before they inspect or dispatch the same ticket", async () => {
+    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    let starts = 0;
+    env.deps.worker.requiresAtomicLease = true;
+    env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
+    env.deps.worker.join = async () => ({ status: "running", text: "" });
+    let previous = Promise.resolve();
+    env.deps.withTicketLock = async (_identifier, callback) => {
+      const prior = previous;
+      let release = () => {};
+      previous = new Promise<void>((resolve) => { release = resolve; });
+      await prior;
+      try { return await callback(); } finally { release(); }
+    };
+    const results = await Promise.all([runTicket(env.deps, ticket()), runTicket(env.deps, ticket())]);
+    assert.deepEqual(results.map((result) => result.outcome), ["worker-running", "skipped-lease"]);
+    assert.equal(starts, 1);
+  });
+
+  it("does not let a lock provider replay its protected callback", async () => {
+    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    let starts = 0;
+    env.deps.worker.requiresAtomicLease = true;
+    env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
+    env.deps.worker.join = async () => ({ status: "running", text: "" });
+    env.deps.withTicketLock = async (_identifier, run) => { await run(); return run(); };
+    await assert.rejects(runTicket(env.deps, ticket()), /callback was invoked more than once/);
+    assert.equal(starts, 1);
+    const lease = env.deliveryState().markers.find((marker) => marker.kind === "delivery-lease");
+    assert.equal(JSON.parse(lease?.body ?? "{}").cursorRunId, "run-1");
+  });
+
+  it("rechecks ticket requirements under the lock before dispatching", async () => {
+    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    let starts = 0;
+    env.deps.worker.requiresAtomicLease = true;
+    env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
+    env.deps.tracker.get = async () => ticket({ criteriaRevision: "b".repeat(64) });
+    env.deps.withTicketLock = async (_identifier, callback) => callback();
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "blocked");
+    assert.match(result.detail, /requirements changed/i);
+    assert.equal(starts, 0);
+  });
+
+  it("rechecks worker eligibility under the lock when approval is revoked", async () => {
+    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    let starts = 0;
+    env.deps.pack = { ...pack, eligibility: { mode: "command", command: "policy" } };
+    env.deps.runPackCommand = (_command, _cwd, stdin) => {
+      const approved = JSON.parse(stdin).labels.includes("approved");
+      return { status: 0, stdout: JSON.stringify(approved
+        ? { outcome: "eligible", reasonCode: "approved", reason: "approved" }
+        : { outcome: "blocked", reasonCode: "approval-missing", reason: "approval missing" }) };
+    };
+    env.deps.worker.requiresAtomicLease = true;
+    env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
+    env.deps.tracker.get = async () => ticket({ labels: [] });
+    env.deps.withTicketLock = async (_identifier, callback) => callback();
+    const result = await runTicket(env.deps, ticket({ labels: ["approved"] }));
+    assert.equal(result.outcome, "blocked");
+    assert.equal(result.reasonCode, "approval-missing");
+    assert.equal(starts, 0);
+  });
+
+  it("does not start a replacement when a previous worker's status is uncertain", async () => {
+    for (const mode of ["failed", "throw"]) {
+      const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+      let starts = 0;
+      env.deps.worker.join = async () => {
+        if (mode === "throw") throw new Error("secret from transport");
+        return { status: "failed", text: "http worker join exceeded maxWaitMs" };
+      };
+      env.deps.worker.start = async () => {
+        starts++;
+        return { runId: "new" };
+      };
+      await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
+        ...env.deliveryState(),
+        markers: [{
+          kind: "delivery-lease",
+          body: JSON.stringify({ schemaVersion: 2, expiresAt: new Date(0).toISOString(), ghaRunId: null, cursorAgentId: null, cursorRunId: "run-9", cursorPhase: "build" }),
+          createdAt: new Date(0).toISOString(),
+        }],
+      });
+      const result = await runTicket(env.deps, ticket());
+      assert.equal(result.outcome, "worker-uncertain", mode);
+      assert.equal(starts, 0, mode);
+      assert.match(result.detail, /previous worker.*status/i);
+      assert.doesNotMatch(result.detail, /secret/);
+    }
+  });
+
+  it("rejoins an expired HTTP worker at its real status URL without dispatching a replacement", async () => {
+    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const calls: string[] = [];
+    let now = 0;
+    env.deps.worker = httpWorker({
+      startUrl: "https://worker.example/start", statusUrl: "https://worker.example/status/{id}",
+      pollMs: 1, maxWaitMs: 1, nowMs: () => now, sleep: async (ms) => { now += ms; },
+      fetch: async (url, init) => {
+        calls.push(`${init?.method ?? "GET"} ${String(url)}`);
+        return Response.json({ status: "running" });
+      },
+    });
+    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
+      ...env.deliveryState(),
+      markers: [{
+        kind: "delivery-lease",
+        body: JSON.stringify({ schemaVersion: 2, expiresAt: new Date(0).toISOString(), ghaRunId: null, cursorAgentId: null, cursorRunId: "run-9", cursorPhase: "build" }),
+        createdAt: new Date(0).toISOString(),
+      }],
+    });
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "worker-uncertain", result.detail);
+    assert(calls.length > 0);
+    assert(calls.every((call) => call === "GET https://worker.example/status/run-9"));
+  });
+
+  it("can continue after an adapter confirms the previous worker is terminal", async () => {
+    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    let starts = 0;
+    env.deps.worker.join = async () => starts === 0
+      ? { status: "failed", failure: "terminal", text: "cancelled" }
+      : { status: "finished", text: "**Verdict:** NEEDS DIAGNOSIS" };
+    env.deps.worker.start = async () => {
+      starts++;
+      return { runId: "new" };
+    };
+    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
+      ...env.deliveryState(),
+      markers: [{
+        kind: "delivery-lease",
+        body: JSON.stringify({ schemaVersion: 2, expiresAt: new Date(0).toISOString(), ghaRunId: null, cursorAgentId: null, cursorRunId: "run-9", cursorPhase: "ground" }),
+        createdAt: new Date(0).toISOString(),
+      }],
+    });
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "verdict");
+    assert.equal(starts, 1);
+  });
+
+  it("uses a finished grounding result after restart instead of dispatching it again", async () => {
+    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    let starts = 0;
+    let joins = 0;
+    env.deps.worker.start = async () => { starts++; return { runId: "ground-1" }; };
+    env.deps.worker.join = async () => ++joins === 1
+      ? { status: "running", text: "" }
+      : { status: "finished", text: "**Verdict:** NEEDS DIAGNOSIS" };
+    assert.equal((await runTicket(env.deps, ticket())).outcome, "worker-running");
+    env.deps.processAlive = () => false;
+    assert.equal((await runTicket(env.deps, ticket())).outcome, "verdict");
+    assert.equal(starts, 1);
+  });
+
+  it("uses a finished build after restart with its original revision-bound work order", async () => {
+    const env = harness(BUILDABLE);
+    const starts: string[] = [];
+    let buildJoins = 0;
+    env.deps.worker.start = async (input) => {
+      starts.push(input.phase ?? "missing");
+      return { runId: `${input.phase}-1` };
+    };
+    env.deps.worker.join = async (id) => id === "build-1" && ++buildJoins === 1
+      ? { status: "running", text: "" }
+      : { status: "finished", branch: "delivery/api-1", head: "abc", text: BUILDABLE };
+    assert.equal((await runTicket(env.deps, ticket())).outcome, "worker-running");
+    env.deps.processAlive = () => false;
+    assert.equal((await runTicket(env.deps, ticket())).outcome, "landed");
+    assert.deepEqual(starts, ["ground", "build"]);
+    assert.equal(env.merged(), true);
+  });
+
+  it("does not reuse a worker handoff after the criteria revision changes", async () => {
+    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    let starts = 0;
+    let joins = 0;
+    env.deps.worker.start = async () => ({ runId: `ground-${++starts}` });
+    env.deps.worker.join = async () => ++joins === 1
+      ? { status: "running", text: "" }
+      : { status: "finished", text: joins === 2 ? "**Verdict:** WRONG DIAGNOSIS\nold revision" : "**Verdict:** NEEDS DIAGNOSIS\nnew revision" };
+    assert.equal((await runTicket(env.deps, ticket())).outcome, "worker-running");
+    env.deps.processAlive = () => false;
+    assert.equal((await runTicket(env.deps, ticket({ criteriaRevision: "b".repeat(64) }))).outcome, "verdict");
+    assert.equal(starts, 2);
+    assert(env.comments.some((comment) => comment.includes("new revision")));
+    assert(!env.comments.some((comment) => comment.includes("old revision")));
+  });
+
+  it("does not rebuild when a finished build's original work order is missing", async () => {
+    const env = harness(BUILDABLE);
+    const starts: string[] = [];
+    let buildJoins = 0;
+    env.deps.worker.start = async (input) => { starts.push(input.phase ?? "missing"); return { runId: `${input.phase}-1` }; };
+    env.deps.worker.join = async (id) => id === "build-1" && ++buildJoins === 1
+      ? { status: "running", text: "" }
+      : { status: "finished", branch: "delivery/api-1", head: "abc", text: BUILDABLE };
+    assert.equal((await runTicket(env.deps, ticket())).outcome, "worker-running");
+    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
+      ...env.deliveryState(), markers: env.deliveryState().markers.filter((marker) => marker.kind !== "work-order"),
+    });
+    env.deps.processAlive = () => false;
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "worker-uncertain");
+    assert.match(result.detail, /no matching work order/);
+    assert.deepEqual(starts, ["ground", "build"]);
+    assert.equal(env.merged(), false);
+  });
+
+  it("continues a Devin worker across ground and build restarts through the real loop", async () => {
+    const directory = realpathSync(mkdtempSync(join(tmpdir(), "loop-devin-")));
+    const env = harness(BUILDABLE);
+    let creates = 0;
+    let ids = 0;
+    const reads = new Map<string, number>();
+    const phases: string[] = [];
+    const sentPrompts: string[] = [];
+    const tags: string[] = [];
+    const api = devinApi({ baseUrl: "https://devin.example", organization: "org-1", token: "test", timeoutMs: 1000,
+      fetch: async (url, init) => {
+        if (init?.method === "POST") {
+          const request = JSON.parse(String(init.body));
+          sentPrompts.push(request.prompt);
+          tags.push(request.tags[0]);
+        }
+        const id = init?.method === "POST" ? `session-${++creates}` : String(url).split("/").at(-1)!;
+        const count = (reads.get(id) ?? 0) + (init?.method === "POST" ? 0 : 1);
+        reads.set(id, count);
+        return Response.json({ session_id: id, status: "running", status_detail: count > 1 ? "finished" : "working",
+          acus_consumed: 0.1, child_session_ids: [], security_profile: { selection: "profile", profile_id: "test" }, structured_output: { text: "test handoff" } });
+      } });
+    const make = () => devinWorker({ api, journal: workerJournal(directory), newId: () => `op-${++ids}`, maxRuntimeMs: 120_000,
+      turns: { run: async () => ({ stopReason: "end_turn", output: { text: "test handoff" } }) },
+      finalize: { prompt: "Finalize the existing handoff", schema: { type: "object" } },
+      prepare: async (input) => {
+        assert(input.phase && input.criteriaRevision && input.identifier);
+        phases.push(input.phase);
+        return { request: { prompt: input.prompt, repo: "acme/api", profileId: "test", maxAcu: 1, schema: { type: "object" } },
+          binding: { repoUrl: input.repoUrl, baseRef: input.baseRef, baseSha: "a".repeat(40), revision: input.criteriaRevision, identifier: input.identifier, phase: input.phase, actor: "test-runner", deadline: Date.now() + 60_000,
+            profileId: "test", providerRepo: "acme/api", maxAcu: 1, maxRuntimeMs: 120_000 } };
+      },
+      accept: async ({ binding }) => binding.phase === "ground"
+        ? { status: "finished", text: BUILDABLE }
+        : { status: "finished", branch: "delivery/api-1", head: "abc", text: BUILDABLE },
+    });
+    try {
+      env.deps.worker = make();
+      env.deps.withTicketLock = async (_identifier, run) => run(); // This test is serial; not proof of a distributed lock.
+      assert.equal((await runTicket(env.deps, ticket())).outcome, "worker-running");
+      env.deps.processAlive = () => false;
+      env.deps.worker = make();
+      assert.equal((await runTicket(env.deps, ticket())).outcome, "worker-running");
+      env.deps.worker = make();
+      assert.equal((await runTicket(env.deps, ticket())).outcome, "landed");
+      assert.deepEqual(phases, ["ground", "build"]);
+      assert.equal(creates, 2);
+      assert.equal(sentPrompts.length, 2);
+      for (const prompt of sentPrompts) assert.match(prompt, /The install owns the concrete proof/);
+      assert.match(sentPrompts[1], /runner.*publish/i);
+      assert.doesNotMatch(sentPrompts[1], /push (a branch|these branches)/i);
+      assert.deepEqual(tags, [api.operationTag("op-1"), api.operationTag("op-2")]);
+      assert.equal(env.merged(), true);
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  });
+
+  it("keeps the Devin lease and stops before build when a client policy rejects it", async () => {
+    const directory = realpathSync(mkdtempSync(join(tmpdir(), "loop-devin-model-")));
+    const env = harness(BUILDABLE);
+    let creates = 0;
+    const api = devinApi({ baseUrl: "https://devin.example", organization: "org-1", token: "test", timeoutMs: 1000,
+      fetch: async (_url, init) => {
+        if (init?.method === "POST") creates++;
+        return Response.json({ session_id: "session-1", status: "running", status_detail: "finished", devin_mode: "normal",
+          acus_consumed: 0.1, child_session_ids: [], security_profile: { selection: "profile", profile_id: "test" }, structured_output: { text: BUILDABLE } });
+      } });
+    env.deps.worker = devinWorker({ api, journal: workerJournal(directory), newId: () => "op-1", maxRuntimeMs: 120_000,
+      turns: { run: async () => ({ stopReason: "end_turn", output: { text: BUILDABLE } }) },
+      finalize: { prompt: "Finalize the existing handoff", schema: { type: "object" } },
+      prepare: async (input) => {
+        assert(input.phase && input.criteriaRevision && input.identifier);
+        return { request: { prompt: input.prompt, repo: "acme/api", profileId: "test", maxAcu: 1, schema: {} },
+          binding: { repoUrl: input.repoUrl, baseRef: input.baseRef, baseSha: "a".repeat(40), revision: input.criteriaRevision, identifier: input.identifier, phase: input.phase, actor: "test-runner", deadline: Date.now() + 60_000,
+            profileId: "test", providerRepo: "acme/api", maxAcu: 1, maxRuntimeMs: 120_000 } };
+      },
+      accept: async () => { throw new Error("client policy rejected the handoff"); },
+    });
+    env.deps.withTicketLock = async (_identifier, run) => run(); // This test is serial; not proof of a distributed lock.
+    try {
+      const result = await runTicket(env.deps, ticket());
+      assert.equal(result.outcome, "worker-uncertain");
+      assert.equal(creates, 1);
+      assert.equal(env.merged(), false);
+      const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
+      assert.equal(JSON.parse(lease?.body ?? "{}").cursorRunId, "op-1");
+    } finally { rmSync(directory, { recursive: true, force: true }); }
   });
 
   it("stamps the local owner on a lease while the run holds it", async () => {
@@ -3391,12 +3793,119 @@ describe("loop", () => {
     assert.equal(starts, 1);
   });
 
-  it("reports worker-failed when the worker join exceeds its wait", async () => {
+  it("retains the worker lease when join cannot confirm the prior worker stopped", async () => {
     const env = harness(BUILDABLE);
-    env.deps.worker.join = async () => ({ status: "failed", text: "http worker join exceeded maxWaitMs" });
+    let starts = 0;
+    env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
+    env.deps.worker.join = async () => ({ status: "failed", failure: "uncertain", text: "http worker join exceeded maxWaitMs" });
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "worker-uncertain");
+    assert.equal(deliveryExitCode(result), 1);
+    assert.equal(needsNextPage([result]), false);
+    const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
+    assert.equal(JSON.parse(lease?.body ?? "{}").cursorRunId, "run-1");
+    env.deps.processAlive = () => false;
+    assert.equal((await runTicket(env.deps, ticket())).outcome, "worker-uncertain");
+    assert.equal(starts, 1);
+  });
+
+  it("records the HTTP run before dispatch and does not repeat a lost start response", async () => {
+    const env = harness(BUILDABLE);
+    let posts = 0;
+    const urls: string[] = [];
+    env.deps.worker = httpWorker({
+      startUrl: "https://worker.example/start", statusUrl: "https://worker.example/status/{id}",
+      newId: () => "request-1", pollMs: 1, maxWaitMs: 1,
+      nowMs: () => 0, sleep: async () => {},
+      fetch: async (url, init) => {
+        urls.push(String(url));
+        if (init?.method === "POST") {
+          posts++;
+          const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
+          assert.equal(JSON.parse(lease?.body ?? "{}").cursorRunId, "request-1");
+          throw new Error("lost response with secret");
+        }
+        return Response.json({ status: "failed", failure: "uncertain" });
+      },
+    });
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "worker-uncertain");
+    assert.doesNotMatch(result.detail, /secret/);
+    env.deps.processAlive = () => false;
+    assert.equal((await runTicket(env.deps, ticket())).outcome, "worker-uncertain");
+    assert.equal(posts, 1);
+    assert.deepEqual(urls, ["https://worker.example/start", "https://worker.example/status/request-1"]);
+  });
+
+  it("retains a build lease when join throws, but releases a confirmed terminal failure", async () => {
+    for (const failure of ["throw", "terminal"]) {
+      const env = harness(BUILDABLE);
+      const start = env.deps.worker.start.bind(env.deps.worker);
+      const join = env.deps.worker.join.bind(env.deps.worker);
+      let phase = "";
+      env.deps.worker.start = async (input) => {
+        phase = input.phase ?? "";
+        if (phase === "build") return { runId: "build-1" };
+        return start(input);
+      };
+      env.deps.worker.join = async (id) => {
+        if (id !== "build-1") return join(id);
+        if (failure === "throw") throw new Error("secret from status");
+        return { status: "failed", failure: "terminal", text: "cancelled" };
+      };
+      const result = await runTicket(env.deps, ticket());
+      const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
+      const state = JSON.parse(lease?.body ?? "{}");
+      if (failure === "throw") {
+        assert.equal(result.outcome, "worker-uncertain");
+        assert.doesNotMatch(result.detail, /secret/);
+        assert.equal(state.cursorRunId, "build-1");
+      } else {
+        assert.equal(result.outcome, "worker-failed");
+        assert.equal(state.released, true);
+      }
+    }
+  });
+
+  it("retains the repair worker lease instead of scheduling another repair on an unknown status", async () => {
+    const env = harness(BUILDABLE);
+    env.deps.sleep = async () => {};
+    env.deps.qualityNoRunMs = 0;
+    env.deps.pack = { ...pack, design: { repos: [{ name: "api", check: "npm test", checkName: "ui-primitives", tokenFile: "tokens.css" }] } };
+    env.deps.lookupHead = () => "abc";
+    env.deps.forge.quality = async () => ({ state: "pending", detail: "no Actions runs yet" });
+    env.deps.forge.designCheck = async () => ({ state: "missing", detail: "design check missing", headSha: null });
+    env.deps.forge.mergeability = async () => ({ state: "conflict", headSha: "abc" });
+    const start = env.deps.worker.start.bind(env.deps.worker);
+    const join = env.deps.worker.join.bind(env.deps.worker);
+    env.deps.worker.start = async (input) => input.phase === "repair" ? { runId: "repair-1" } : start(input);
+    env.deps.worker.join = async (id) => id === "repair-1" ? { status: "running", text: "" } : join(id);
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "worker-uncertain", result.detail);
+    assert.equal(needsNextPage([result]), false);
+    const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
+    assert.equal(JSON.parse(lease?.body ?? "{}").cursorRunId, "repair-1");
+    assert.equal(env.merged(), false);
+  });
+
+  it("does not dispatch an HTTP worker if its run ID cannot be saved", async () => {
+    const env = harness(BUILDABLE);
+    const store = env.deps.tracker.stateStore;
+    const write = store.writeDeliveryState.bind(store);
+    store.writeDeliveryState = async (identifier, state) => {
+      const lease = state.markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
+      if (JSON.parse(lease?.body ?? "{}").cursorRunId === "request-1") throw new Error("state unavailable");
+      await write(identifier, state);
+    };
+    let posts = 0;
+    env.deps.worker = httpWorker({
+      startUrl: "https://worker.example/start", statusUrl: "https://worker.example/status/{id}",
+      newId: () => "request-1",
+      fetch: async () => { posts++; return Response.json({}); },
+    });
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "worker-failed");
-    assert.match(result.detail ?? "", /exceeded maxWaitMs/);
+    assert.equal(posts, 0);
   });
 
   it("keeps a progress line on one line", () => {
@@ -4193,6 +4702,24 @@ describe("loop", () => {
     assert.equal(env.merged(), false);
   });
 
+  it("retains the lease when an owner-heal worker is still running", async () => {
+    const env = harness(BUILDABLE);
+    env.deps.qualityContext = async () => ({
+      rerun: { state: "failure", detail: "quality failure" },
+      trunk: { state: "success", detail: "quality success" },
+      commandMatchesWorkflow: false,
+    });
+    env.deps.forge.quality = async () => ({ state: "failure", detail: "quality failure" });
+    const start = env.deps.worker.start.bind(env.deps.worker);
+    const join = env.deps.worker.join.bind(env.deps.worker);
+    env.deps.worker.start = async (input) => input.phase === "owner-heal" ? { runId: "heal-1" } : start(input);
+    env.deps.worker.join = async (id) => id === "heal-1" ? { status: "running", text: "" } : join(id);
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "worker-uncertain", result.detail);
+    const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
+    assert.equal(JSON.parse(lease?.body ?? "{}").cursorRunId, "heal-1");
+  });
+
   it("requests the runner owner without claiming an edit when that owner waits", async () => {
     const env = harness(BUILDABLE);
     env.deps.ciFixMax = 0;
@@ -4776,6 +5303,14 @@ describe("loop", () => {
     assert.equal(brokenResult.exitCode, 0);
     const brokenMarker = JSON.parse(broken.env.deliveryState().markers.find((item) => item.kind === "ship-retry")?.body ?? "{}") as { outcome: string };
     assert.equal(brokenMarker.outcome, "broken");
+    const unlocked = await ready("broken");
+    let workerStarts = 0;
+    unlocked.env.deps.ownerHeal = undefined;
+    unlocked.env.deps.worker.requiresAtomicLease = true;
+    unlocked.env.deps.worker.start = async () => { workerStarts++; return { runId: "unsafe" }; };
+    unlocked.env.deps.withTicketLock = async (_identifier, callback) => callback();
+    await assert.rejects(ship(unlocked.env.deps, "API-1"), /active atomic ticket lock/);
+    assert.equal(workerStarts, 0);
     for (const outcome of ["parked", "waiting", "needs-step", "transient"]) {
       const run = await ready(outcome);
       await ship(run.env.deps, "API-1");

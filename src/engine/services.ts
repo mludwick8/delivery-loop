@@ -67,9 +67,7 @@ const defaultRuntime: ServiceRuntime = {
     if (child.pid === undefined) return;
     try {
       process.kill(-child.pid, "SIGTERM");
-    } catch {
-      // Already gone.
-    }
+    } catch { /* the child already exited */ }
   },
 };
 

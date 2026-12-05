@@ -96,7 +96,7 @@ function qualityRuns(repo: string, branch: string, sha: string): QualityRun[] {
   return runs.filter((item) => (item.headSha ?? "").toLowerCase() === sha.toLowerCase());
 }
 
-/** Branch protection reads the pull_request quality check. A dispatched run does not. */
+/** Release gating considers only the pull_request quality check; a dispatched run is not evidence for this gate. */
 function pullRequestQuality(repo: string, branch: string, sha: string): ReturnType<typeof engineHealQualityState> {
   const runs = qualityRuns(repo, branch, sha).filter((item) => (item.event ?? "") === "pull_request");
   return engineHealQualityState(runs);
@@ -117,8 +117,8 @@ function inflight(run: QualityRun): boolean {
 }
 
 /**
- * Watch a pull_request quality run that is already in progress.
- * This job does not start a run and does not approve one. The opener's push does that.
+ * Watch an in-progress pull_request quality run started by the opener's push.
+ * This helper only observes that run; it does not start another one.
  */
 function watchPullRequestQuality(repo: string, branch: string, sha: string): boolean {
   const active = qualityRuns(repo, branch, sha)

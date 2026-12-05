@@ -1,15 +1,13 @@
-import { CloudDevin, type StandardSchema } from "@cognition-ai/sdk";
+import { CloudDevin } from "@cognition-ai/sdk";
 
 export type DevinTurnRequest = {
   sessionId: string;
   prompt: string;
-  schema: Record<string, unknown>;
   signal: AbortSignal;
 };
 
 export type DevinTurnOutcome = {
   stopReason: string;
-  output: unknown;
 };
 
 export type DevinTurnRunner = (request: DevinTurnRequest) => Promise<DevinTurnOutcome>;
@@ -20,16 +18,6 @@ export type DevinSdkTurns = {
   baseUrl: string;
   /** Bounds each SDK connection and attach operation, independently of the turn. */
   timeoutMs?: number;
-};
-
-const passthrough: StandardSchema<unknown> = {
-  "~standard": {
-    version: 1,
-    vendor: "delivery-loop",
-    // The client's acceptance callback owns validation. The SDK still needs a
-    // Standard Schema so it can append the explicit JSON Schema instruction.
-    validate: (value) => ({ value }),
-  },
 };
 
 function bounded<T>(promise: Promise<T>, timeoutMs: number, onTimeout?: () => void): Promise<T> {
@@ -60,9 +48,8 @@ function configuration(options: DevinSdkTurns): { apiKey: string; orgId: string;
 /** Native ACP turns are the completion authority; REST status is only a hint. */
 export function devinSdkTurns(options: DevinSdkTurns): DevinTurnRunner {
   const config = configuration(options);
-  return async ({ sessionId, prompt, schema, signal }) => {
+  return async ({ sessionId, prompt, signal }) => {
     if (!/^[A-Za-z0-9_-]{1,200}$/.test(sessionId) || !prompt.trim() ||
-        !schema || typeof schema !== "object" || Array.isArray(schema) ||
         !signal || typeof signal.aborted !== "boolean" ||
         typeof signal.addEventListener !== "function" || typeof signal.removeEventListener !== "function") {
       throw new Error("Invalid Devin finalization turn");
@@ -79,17 +66,12 @@ export function devinSdkTurns(options: DevinSdkTurns): DevinTurnRunner {
         void connecting.then((late) => late.close()).catch(() => {});
       });
       const session = await bounded(cloud.attach(attachId), config.timeoutMs, () => cloud?.close());
-      const turn = session.run(prompt, {
-        output: passthrough,
-        jsonSchema: schema,
-        signal,
-      });
+      // No output schema is supplied: this turn establishes finality only. Any
+      // structured-output call required by the session is deliberately ignored.
+      const turn = session.run(prompt, { signal });
       await turn.accepted;
       const outcome = await turn;
-      if (outcome.stopReason !== "end_turn") {
-        return { stopReason: outcome.stopReason, output: undefined };
-      }
-      return { stopReason: outcome.stopReason, output: outcome.output };
+      return { stopReason: outcome.stopReason };
     } finally {
       // close() only closes the transport. closeSession() would cancel our turn.
       // A transport close failure must not discard an already-settled end_turn.

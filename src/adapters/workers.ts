@@ -5,7 +5,7 @@ import { liveCredential, reacquireEnv } from "../engine/credentials.ts";
 import {
   isAgentCapacityRefusal,
   orderedCursorApiKeys,
-} from "../engine/linear-harness-policy.js";
+} from "./cursor-runtime.ts";
 import {
   DEFAULT_WORKER_HTTP_MAX_WAIT_MS,
   DEFAULT_WORKER_HTTP_POLL_MS,
@@ -304,10 +304,11 @@ export function httpWorker(opts: {
   const sleep = opts.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
   const modelId = opts.model?.trim() || "";
   const note = opts.credentialNote;
+  const scope = createHash("sha256").update(JSON.stringify({ startUrl: opts.startUrl ?? null,
+    statusUrl: opts.statusUrl ?? null, statusStore: opts.statusStore ?? null, request: opts.request ?? null })).digest("hex");
   return {
     kind: "http",
-    leaseScope: createHash("sha256").update(JSON.stringify({ startUrl: opts.startUrl ?? null,
-      statusUrl: opts.statusUrl ?? null, statusStore: opts.statusStore ?? null, request: opts.request ?? null })).digest("hex"),
+    contractFor: () => ({ lease: "none", publication: "worker", scope }),
     async start(input: WorkerStart) {
       if (input.phase !== undefined && !["ground", "build", "owner-heal", "repair"].includes(input.phase)) {
         throw new Error("Invalid worker phase");
@@ -514,8 +515,13 @@ export function copilotWorker(opts: {
     };
   }
   const base = `https://api.github.com/agents/repos/${opts.owner}/${opts.repo}/tasks`;
+  const scope = createHash("sha256").update(JSON.stringify({
+    base,
+    token: opts.token,
+  })).digest("hex");
   return {
     kind: "copilot",
+    contractFor: () => ({ lease: "none", publication: "worker", scope }),
     async start(input) {
       const response = await credentialFetch(
         "gh-token",
@@ -583,8 +589,13 @@ export function codexWorker(opts: { apiKey: string; fetch?: FetchLike }): Worker
       "OpenAI-Beta": "agents=v1",
     };
   }
+  const scope = createHash("sha256").update(JSON.stringify({
+    endpoint: "https://api.openai.com/v1/agents/sessions",
+    apiKey: opts.apiKey,
+  })).digest("hex");
   return {
     kind: "codex",
+    contractFor: () => ({ lease: "none", publication: "worker", scope }),
     async start(input) {
       const response = await credentialFetch("codex", "codex", () =>
         fetchImpl("https://api.openai.com/v1/agents/sessions", {
@@ -655,8 +666,13 @@ export function claudeWorker(opts: { apiKey: string; fetch?: FetchLike }): Worke
       "Content-Type": "application/json",
     };
   }
+  const scope = createHash("sha256").update(JSON.stringify({
+    endpoint: "https://api.anthropic.com/v1/sessions",
+    apiKey: opts.apiKey,
+  })).digest("hex");
   return {
     kind: "claude",
+    contractFor: () => ({ lease: "none", publication: "worker", scope }),
     async start(input) {
       const response = await credentialFetch("claude", "claude", () =>
         fetchImpl("https://api.anthropic.com/v1/sessions", {
@@ -870,8 +886,13 @@ export function cursorWorker(opts: {
   const emit: CredentialNoteFn = opts.credentialNote ?? ((call) => noteCredential(call, log));
   const sleep = opts.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
   const modelId = opts.model?.trim() || "";
+  const scope = createHash("sha256").update(JSON.stringify({
+    model: modelId,
+    keys: slots.map((slot) => slot.apiKey),
+  })).digest("hex");
   return {
     kind: "cursor",
+    contractFor: () => ({ lease: "none", publication: "worker", scope }),
     resumeRun(leaseId) {
       return JSON.stringify({ agentId: leaseId, runId: leaseId, status: "running" });
     },

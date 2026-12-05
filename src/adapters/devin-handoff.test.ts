@@ -56,7 +56,7 @@ it("carries a bounded Devin patch through runner-owned state for different clien
       const deadline = Date.now() + 60_000;
       const worker = () => devinWorker({ api, journal: workerJournal(state), newId: () => "operation-1", maxRuntimeMs: 120_000,
         turns: { run: async () => ({ stopReason: "end_turn", output: { base_sha: base, patch } }) },
-        finalize: { prompt: "Finalize the existing handoff", schema: { type: "object" } },
+        finalize: "Finalize the existing handoff",
         prepare: async () => ({ request: { prompt: input.prompt, repo: `example/${client}`, profileId: "read-only", maxAcu: 1, schema: { type: "object" } },
           binding: { repoUrl: input.repoUrl, baseRef: input.baseRef, baseSha: base, revision: input.criteriaRevision, identifier: input.identifier, phase: input.phase, actor: "runner", deadline,
             profileId: "read-only", providerRepo: `example/${client}`, maxAcu: 1, maxRuntimeMs: 120_000 } }),

@@ -11,8 +11,8 @@ import {
   credentialFetch,
   credentialLogText,
   formatCredentialLine,
-  githubEndpointClass,
 } from "./credential-log.ts";
+import { githubEndpointClass } from "../adapters/github-endpoint.ts";
 
 const MINT = "dummy-secret-mint-token";
 const FORGE = "dummy-secret-forge-token";

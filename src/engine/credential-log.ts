@@ -66,22 +66,6 @@ function cleanStatus(status: number): number {
   return status;
 }
 
-/** GitHub path or URL, reduced to an endpoint class. The path itself is not logged. */
-export function githubEndpointClass(path: string): string {
-  const clean = path.replace(/^https:\/\/api\.github\.com/i, "").split("?")[0] ?? "";
-  if (clean.includes("/check-runs")) return "check-runs";
-  if (clean.includes("/contents")) return "contents";
-  if (clean.includes("/pulls")) return "pulls";
-  if (clean.includes("/issues")) return "issues";
-  if (clean.includes("/actions/")) return "actions";
-  if (clean.includes("/compare/")) return "compare";
-  if (clean.includes("/commits")) return "commits";
-  if (clean.includes("/git/")) return "git";
-  if (clean === "/user" || clean.startsWith("/user/")) return "user";
-  if (clean === "/rate_limit" || clean.startsWith("/rate_limit/")) return "rate-limit";
-  return "github";
-}
-
 function cleanDetail(detail: string | undefined): string {
   if (!detail) return "";
   const clean = detail.replace(/[\r\n]+/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
@@ -182,9 +166,9 @@ export type CredentialReacquire = () => boolean | Promise<boolean>;
  * One authenticated call.
  *
  * HTTP 401 is an invalid credential (RFC 6750 `invalid_token`): expired,
- * revoked, or malformed. GitHub's expired installation token and Linear's
- * rejected app token are both 401, and either can happen before the stated
- * expiry. When `reacquire` is set it runs once and the call runs once more.
+ * revoked, or malformed. An expired installation token and a rejected app
+ * token are both 401, and either can happen before the stated expiry. When
+ * `reacquire` is set it runs once and the call runs once more.
  * The request closure must read the credential when it runs. A second 401
  * is returned. HTTP 403 is a scope or permission denial, not a new
  * credential, and is not retried. A static secret passes no `reacquire`.

@@ -13,6 +13,7 @@ import {
   stageGitPassword,
   type CredentialInspection,
 } from "./credentials.ts";
+import { providerCredentialProbe } from "../adapters/credential-probes.ts";
 
 const pack: ProjectPack = {
   schemaVersion: 2,
@@ -67,6 +68,7 @@ describe("credential audit", () => {
       nowMs: now,
       runMint: () => ({ status: 0, stdout: mintStdout("2026-11-20T00:00:00.000Z") }),
       fetch: fetchImpl,
+      probe: providerCredentialProbe,
     });
     const warnText = formatCredentialAudit(warned);
     assert.match(warnText, /credential DELIVERY_LOOP_GITHUB_MINT warn expiry 2026-11-20T00:00:00.000Z/);
@@ -86,6 +88,7 @@ describe("credential audit", () => {
       nowMs: now,
       runMint: () => ({ status: 0, stdout: mintStdout("2026-11-01T00:00:00.000Z") }),
       fetch: async () => new Response("{}", { status: 200 }),
+      probe: providerCredentialProbe,
     });
     const expiredRow = expired.find((row) => row.name === "DELIVERY_LOOP_GITHUB_MINT") as CredentialInspection;
     assert.equal(expiredRow.state, "expired");

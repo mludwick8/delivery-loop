@@ -98,9 +98,7 @@ export async function readGithubOidcToken(env: NodeJS.ProcessEnv): Promise<strin
       if (!response.ok) continue;
       const body = await response.json() as { value?: unknown };
       if (typeof body.value === "string" && body.value.trim()) return body.value;
-    } catch {
-      // The next attempt uses the same job request token.
-    }
+    } catch { /* retry with the same job request token */ }
   }
   throw new Error("aws session refresh failed");
 }

@@ -15,3 +15,33 @@ An edit of this package lands through a pull request. Routine engine heals use b
 Commit subjects are one plain sentence. The body explains the change. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Token and secret values are never printed or stored.
+
+## Source-comment policy
+
+Code, schemas, types, and tests define current implementation behavior. Product
+requirements and the versioned methodology define intended behavior; comments
+are not a competing specification.
+
+- JSDoc documents consumer-facing contracts where useful. Ordinary comments
+  explain intent, invariants, external constraints, rejected alternatives,
+  security reasoning, or non-obvious failure modes.
+- Do not narrate control flow, restate names or types, duplicate another
+  source, leave commented-out code, or invent an unverified rationale.
+- Update or delete an affected comment in the same change as its behavior.
+  A known-wrong comment is worse than no comment.
+- Time-sensitive wording needs an explicit condition or expiry. External
+  contract notes identify their source and, when discovered by introspection,
+  the date they were verified.
+- References provide context, not a competing source of truth. Jira, Linear,
+  design documents, and commit history are not silently treated as the current
+  implementation.
+- Engine-core comments use provider-neutral contracts. Provider-specific
+  comments belong in the adapter or configuration layer that owns the external
+  behavior. Tests may contain provider-specific fixtures because they verify
+  adapter contracts.
+- There is no comment coverage quota or reward for deleting accurate
+  constraints. Optimize for accuracy and signal.
+
+This repository uses JSDoc-first declaration and field documentation, with
+sparse local comments for implementation invariants. Every source comment is
+reviewed as keep, rewrite, move, or delete; there is no deletion target.

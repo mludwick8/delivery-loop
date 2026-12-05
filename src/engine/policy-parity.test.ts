@@ -14,8 +14,8 @@ import {
   shouldStopForPageReserve,
   pageBudgetRemainingMs,
   isSweepIntakeState,
-  isAgentCapacityRefusal,
-} from "./linear-harness-policy.ts";
+} from "./policy.ts";
+import { isAgentCapacityRefusal } from "../adapters/cursor-runtime.ts";
 
 describe("ported policy", () => {
   it("treats a prepaid balance refusal as capacity and leaves other failures alone", () => {
@@ -113,15 +113,15 @@ describe("ported policy", () => {
     );
   });
 
-  it("steals an expired v2 lease and keeps a live one", () => {
+  it("steals an expired worker lease and keeps a live one", () => {
     const markers = [{
       kind: "delivery-lease",
-      body: JSON.stringify({ schemaVersion: 2, expiresAt: "2026-01-01T00:00:00.000Z", ghaRunId: null, cursorAgentId: null, cursorRunId: "run-1", cursorPhase: "ground" }),
+      body: JSON.stringify({ schemaVersion: 3, expiresAt: "2026-01-01T00:00:00.000Z", hostRunId: null, workerRunId: "run-1", workerPhase: "ground" }),
       createdAt: "2025-12-01T00:00:00.000Z",
     }];
     const stamp = latestDeliveryLeaseStamp(markers);
     assert.equal(stamp.expiresAt, Date.parse("2026-01-01T00:00:00.000Z"));
-    assert.equal(stamp.cursorRunId, "run-1");
+    assert.equal(stamp.workerRunId, "run-1");
     assert.equal(
       shouldStealDeliveryLease({
         hasLeaseLabel: true,
@@ -142,10 +142,19 @@ describe("ported policy", () => {
     );
   });
 
-  it("lets a v2 release marker supersede a longer lease", () => {
+  it("marks a provider-shaped v2 lease for reconciliation instead of resuming it", () => {
     const stamp = latestDeliveryLeaseStamp([
       { kind: "delivery-lease", body: JSON.stringify({ schemaVersion: 2, expiresAt: "2026-06-01T00:00:00.000Z", cursorRunId: "run-1", cursorPhase: "ground" }), createdAt: "2026-01-01T00:00:00.000Z" },
-      { kind: "delivery-lease", body: JSON.stringify({ schemaVersion: 2, released: true }), createdAt: "2026-02-01T00:00:00.000Z" },
+    ]);
+    assert.equal(stamp.legacyProviderShaped, true);
+    assert.equal(stamp.workerRunId, null);
+    assert.equal(stamp.workerPhase, null);
+  });
+
+  it("lets a release marker supersede a longer lease", () => {
+    const stamp = latestDeliveryLeaseStamp([
+      { kind: "delivery-lease", body: JSON.stringify({ schemaVersion: 3, expiresAt: "2026-06-01T00:00:00.000Z", workerRunId: "run-1", workerPhase: "ground" }), createdAt: "2026-01-01T00:00:00.000Z" },
+      { kind: "delivery-lease", body: JSON.stringify({ schemaVersion: 3, released: true }), createdAt: "2026-02-01T00:00:00.000Z" },
     ]);
     assert.equal(stamp.expiresAt, null);
   });

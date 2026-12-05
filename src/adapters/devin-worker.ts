@@ -9,7 +9,7 @@ import {
   type WorkerReceipt,
   type workerJournal,
 } from "./worker-journal.ts";
-import { DELIVERY_LEASE_TTL_MS } from "../engine/linear-harness-policy.ts";
+import { DELIVERY_LEASE_TTL_MS } from "../engine/policy.ts";
 
 type Binding = {
   repoUrl: string;
@@ -30,7 +30,6 @@ type Binding = {
 
 export type DevinFinalization = {
   prompt: string;
-  schema: Record<string, unknown>;
 };
 
 export type DevinFinalizeInput = {
@@ -39,7 +38,7 @@ export type DevinFinalizeInput = {
   session: DevinSession;
 };
 
-type FinalizeOption = DevinFinalization | ((input: DevinFinalizeInput) => DevinFinalization | Promise<DevinFinalization>);
+type FinalizeOption = string | ((input: DevinFinalizeInput) => string | Promise<string>);
 type TurnsOption = DevinTurnRunner | { run: DevinTurnRunner };
 
 function bindingFor(value: unknown): Binding {
@@ -89,17 +88,11 @@ function outputRecord(value: unknown): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
-function finalization(value: unknown): DevinFinalization {
-  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid Devin finalization request");
-  const row = value as Record<string, unknown>;
-  if (typeof row.prompt !== "string" || !row.prompt.trim() || Buffer.byteLength(row.prompt) > 64 * 1024 ||
-      !row.schema || typeof row.schema !== "object" || Array.isArray(row.schema)) {
+function finalityPrompt(value: unknown): string {
+  if (typeof value !== "string" || !value.trim() || Buffer.byteLength(value) > 64 * 1024) {
     throw new Error("Invalid Devin finalization request");
   }
-  let schemaBytes: number;
-  try { schemaBytes = Buffer.byteLength(JSON.stringify(row.schema)); } catch { throw new Error("Invalid Devin finalization request"); }
-  if (schemaBytes > 64 * 1024) throw new Error("Invalid Devin finalization request");
-  return { prompt: row.prompt, schema: row.schema as Record<string, unknown> };
+  return value;
 }
 
 function runnerFor(turns: TurnsOption): DevinTurnRunner {
@@ -118,7 +111,7 @@ export function devinWorker(options: {
   recoverAccepted?(input: { operationId: string; binding: Binding; session: DevinSession; receipt: WorkerReceipt }): Promise<WorkerResult>;
   /** Native ACP turn transport used to obtain explicit end_turn finality. */
   turns: TurnsOption;
-  /** Finalization prompt and JSON Schema. A function may derive them from the bound operation. */
+  /** Finality-only prompt. Its text and any required structured-output call are ignored. */
   finalize: FinalizeOption;
   maxRuntimeMs: number;
   nowMs?: () => number;
@@ -128,14 +121,14 @@ export function devinWorker(options: {
     throw new Error("Devin worker runtime must fit within the delivery lease");
   }
   const runTurn = runnerFor(options.turns);
-  const staticFinalization = typeof options.finalize === "function"
+  const staticPrompt = typeof options.finalize === "function"
     ? null
-    : finalization(options.finalize);
+    : finalityPrompt(options.finalize);
   const nowMs = options.nowMs ?? Date.now;
-  const finalizeFor = async (input: DevinFinalizeInput): Promise<DevinFinalization> => {
-    if (staticFinalization) return staticFinalization;
-    if (typeof options.finalize !== "function") throw new Error("Devin worker requires a finalization request");
-    return finalization(await options.finalize(input));
+  const promptFor = async (input: DevinFinalizeInput): Promise<string> => {
+    if (staticPrompt !== null) return staticPrompt;
+    if (typeof options.finalize !== "function") throw new Error("Devin worker requires a finality prompt");
+    return finalityPrompt(await options.finalize(input));
   };
 
   const finalizeSession = async (input: {
@@ -161,8 +154,8 @@ export function devinWorker(options: {
     catch (error) {
       if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
     }
-    // Reuse is independent of the current REST projection and of a dynamic
-    // finalize callback. The immutable stored output is the authority.
+    // The journal is authoritative after finality, even if the provider later
+    // removes the session or its REST structured-output projection.
     if (existing?.state === "bound") return storedSession(existing);
     if (existing?.state === "unknown") {
       return { ok: false, result: { status: "failed", failure: "uncertain", text: "Devin finalization outcome is unknown; reconcile the session" } };
@@ -170,15 +163,21 @@ export function devinWorker(options: {
     if (!allowNew) {
       return { ok: false, result: { status: "failed", failure: "uncertain", text: "Devin accepted finalization is missing; reconcile the session" } };
     }
-    const prior = session.structuredOutput === null ? null : outputRecord(session.structuredOutput);
-    const request = await finalizeFor({ operationId, binding, session });
+
+    let handoff: Record<string, unknown>;
+    try {
+      // This snapshot is the handoff. The finality turn cannot replace it.
+      handoff = outputRecord(session.structuredOutput);
+    } catch {
+      return { ok: false, result: { status: "failed", failure: "uncertain", text: "Devin work output is missing or invalid; reconcile the session" } };
+    }
+    const prompt = await promptFor({ operationId, binding, session });
     const fingerprint = createHash("sha256").update(canonicalJson({
-      kind: "devin-finalization-v1",
+      kind: "devin-finalization-v2",
       binding: operationBinding,
       session: session.id,
-      output: prior,
-      prompt: request.prompt,
-      schema: request.schema,
+      handoff,
+      prompt,
     })).digest("hex");
     const reservation = options.journal.reserve(id, fingerprint, operationBinding);
     if (reservation.state === "unknown") {
@@ -204,8 +203,7 @@ export function devinWorker(options: {
     try {
       outcome = await Promise.race([runTurn({
         sessionId: session.id,
-        prompt: request.prompt,
-        schema: request.schema,
+        prompt,
         signal: AbortSignal.timeout(remaining),
       }), timeout]);
     } finally {
@@ -214,11 +212,10 @@ export function devinWorker(options: {
     if (outcome.stopReason !== "end_turn") {
       return { ok: false, result: { status: "failed", failure: "uncertain", text: `Devin finalization stopped with ${outcome.stopReason}` } };
     }
-    const finalized = outputRecord(outcome.output);
-    // Persist the final turn's own output before acceptance. A restart uses this
-    // exact handoff, even if the provider later changes its REST projection.
-    options.journal.bindOutput(id, fingerprint, session.id, canonicalJson(finalized));
-    return { ok: true, session: { ...session, structuredOutput: finalized } };
+    // Journal the pre-finality snapshot only after the native turn ends. The
+    // final message and any required structured-output call are irrelevant.
+    options.journal.bindOutput(id, fingerprint, session.id, canonicalJson(handoff));
+    return { ok: true, session: { ...session, structuredOutput: handoff } };
   };
 
   const finalizationState = (operationId: string): "missing" | "unknown" | "bound" => {
@@ -231,9 +228,11 @@ export function devinWorker(options: {
 
   return {
     kind: "devin",
-    leaseScope: options.api.leaseScope,
-    requiresAtomicLease: true,
-    runnerPublishesCandidate: true,
+    contractFor: () => ({
+      lease: "atomic",
+      publication: "runner",
+      scope: options.api.leaseScope,
+    }),
     async start(input) {
       if (!input.onDispatch) throw new Error("Devin worker requires a durable dispatch lease");
       const id = (options.newId ?? randomUUID)();
@@ -289,48 +288,65 @@ export function devinWorker(options: {
       if (nowMs() >= binding.deadline && !canRecover) {
         return { status: "failed", failure: "uncertain", text: "Devin operation deadline expired; reconcile the session" };
       }
-      const session = await options.api.get(saved.remoteId);
-      if (session.childSessionIds === null || session.childSessionIds.length > 0) {
-        return { status: "failed", failure: "uncertain", text: "Devin child-session scope is not confirmed" };
-      }
-      if (session.securityProfile?.selection !== "profile" || session.securityProfile.profileId !== binding.profileId) {
-        return { status: "failed", failure: "uncertain", text: "Devin security profile binding is not confirmed" };
-      }
-      const active = session.status === "running" &&
-        (session.detail === "finished" || session.detail === "waiting_for_user");
-      const recoverable = canRecover &&
-        (session.status === "exit" || (session.status === "suspended" && session.detail === "inactivity"));
       const finalization = finalizationState(id);
+      if (finalization === "unknown") {
+        return { status: "failed", failure: "uncertain", text: "Devin finalization outcome is unknown; reconcile the session" };
+      }
+      if (finalization === "missing" && canRecover) {
+        // Pre-finality acceptance receipts are not evidence of a completed
+        // handoff. They require human reconciliation.
+        return { status: "failed", failure: "uncertain", text: "Devin candidate acceptance lacks required finality; reconcile the session" };
+      }
       let finalSession: DevinSession | undefined;
-      if (finalization === "bound" && (!canRecover || active || recoverable)) {
-        // A completed final turn remains usable even if the provider session
-        // later exits or clears its REST projection. Accepted build receipts
-        // keep their existing recovery states.
+      if (finalization === "bound") {
+        // The finalization journal already proved this binding. Reuse its
+        // handoff without another provider read or finality turn.
         const finalized = await finalizeSession({
           operationId: id,
           binding,
           operationBinding: saved.binding,
-          session,
+          session: {
+            id: saved.remoteId,
+            status: "exit",
+            detail: null,
+            mode: null,
+            structuredOutput: null,
+            acusConsumed: 0,
+            childSessionIds: [],
+            securityProfile: { selection: "profile", profileId: binding.profileId },
+          },
           allowNew: false,
         });
         if (!finalized.ok) return finalized.result;
         finalSession = finalized.session;
-      } else if (finalization === "unknown") {
-        return { status: "failed", failure: "uncertain", text: "Devin finalization outcome is unknown; reconcile the session" };
-      } else if (active) {
-        const finalized = await finalizeSession({
-          operationId: id,
-          binding,
-          operationBinding: saved.binding,
-          session,
-          allowNew: true,
-        });
-        if (!finalized.ok) return finalized.result;
-        finalSession = finalized.session;
-      } else if (recoverable) {
-        // Compatibility for an acceptance receipt written before native
-        // finalization existed. Fresh completion never uses this path.
-        finalSession = session;
+      } else {
+        const session = await options.api.get(saved.remoteId);
+        if (session.childSessionIds === null || session.childSessionIds.length > 0) {
+          return { status: "failed", failure: "uncertain", text: "Devin child-session scope is not confirmed" };
+        }
+        if (session.securityProfile?.selection !== "profile" || session.securityProfile.profileId !== binding.profileId) {
+          return { status: "failed", failure: "uncertain", text: "Devin security profile binding is not confirmed" };
+        }
+        const active = session.status === "running" &&
+          (session.detail === "finished" || session.detail === "waiting_for_user");
+        if (active) {
+          const finalized = await finalizeSession({
+            operationId: id,
+            binding,
+            operationBinding: saved.binding,
+            session,
+            allowNew: true,
+          });
+          if (!finalized.ok) return finalized.result;
+          finalSession = finalized.session;
+        } else {
+          if (["new", "claimed", "resuming", "running"].includes(session.status)) {
+            // Running status details are provider progress hints, not completion
+            // authority. A missing or unfamiliar detail must not fail the lease.
+            return { status: "running", text: "" };
+          }
+          return { status: "failed", failure: "uncertain", text: "Devin session needs reconciliation" };
+        }
       }
       if (finalSession) {
         // A provider completion is only a handoff. The client must validate identity and candidate independently.
@@ -344,11 +360,11 @@ export function devinWorker(options: {
             : { status: "failed", failure: "uncertain", text: "Devin grounding exceeded its deadline; reconcile the session" };
         }
         const fingerprint = createHash("sha256").update(canonicalJson({ binding: saved.binding,
-          session: session.id, output: finalSession.structuredOutput })).digest("hex");
+          session: finalSession.id, output: finalSession.structuredOutput })).digest("hex");
         const reserved = options.journal.reserve(acceptanceId, fingerprint, saved.binding);
         if (reserved.state === "bound") {
           const accepted = options.journal.lookup(acceptanceId);
-          if (accepted.state !== "bound" || accepted.remoteId !== session.id || !accepted.receipt || !options.recoverAccepted) {
+          if (accepted.state !== "bound" || accepted.remoteId !== finalSession.id || !accepted.receipt || !options.recoverAccepted) {
             return { status: "failed", failure: "uncertain", text: "Devin candidate acceptance requires reconciliation" };
           }
           const recovered = await options.recoverAccepted({ operationId: id, binding, session: finalSession, receipt: accepted.receipt });
@@ -368,20 +384,15 @@ export function devinWorker(options: {
           if (nowMs() >= binding.deadline) {
             return { status: "failed", failure: "uncertain", text: "Devin candidate exceeded its deadline; reconcile the session" };
           }
-          options.journal.bind(acceptanceId, fingerprint, session.id, accepted);
+          options.journal.bind(acceptanceId, fingerprint, finalSession.id, accepted);
           return accepted;
         }
         if (accepted.status === "failed" && accepted.failure === "terminal") {
           const text = truncateUtf8(accepted.text, WORKER_JOURNAL_MAX_TERMINAL_BYTES);
-          options.journal.bindTerminal(acceptanceId, fingerprint, session.id, text);
+          options.journal.bindTerminal(acceptanceId, fingerprint, finalSession.id, text);
           return text === accepted.text ? accepted : { ...accepted, text };
         }
         return { status: "failed", failure: "uncertain", text: "Devin candidate acceptance is not settled" };
-      }
-      if (["new", "claimed", "resuming", "running"].includes(session.status)) {
-        // Running status details are provider progress hints, not completion
-        // authority. A missing or unfamiliar detail must not fail the lease.
-        return { status: "running", text: "" };
       }
       return { status: "failed", failure: "uncertain", text: "Devin session needs reconciliation" };
     },

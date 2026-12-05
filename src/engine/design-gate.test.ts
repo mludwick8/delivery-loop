@@ -114,6 +114,7 @@ function harness(text: string) {
   };
   const worker: WorkerAdapter = {
     kind: "http",
+    contractFor: () => ({ lease: "none", publication: "worker", scope: "test" }),
     async start(input) {
       starts += 1;
       prompts.push(input.prompt);

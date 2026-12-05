@@ -1,13 +1,14 @@
 import {
   credentialFetch,
-  githubEndpointClass,
   type CredentialNoteFn,
   type CredentialReacquire,
 } from "../engine/credential-log.ts";
 import { liveCredential, reacquireEnv } from "../engine/credentials.ts";
 import { figmaUrlsFromText } from "../engine/design-gate.ts";
-import type { IssueBlocker, LinearProgramSnapshot } from "../engine/linear-harness-policy.js";
+import type { IssueBlocker } from "../engine/policy.js";
 import type { JiraConfig } from "../schema/pack.ts";
+import { compileDeliveryProgramFromLinear } from "./linear-program.ts";
+import { githubEndpointClass } from "./github-endpoint.ts";
 import { jiraComment, jiraIssueKey, jiraIssueToTicket, jiraList, jiraObject, jiraString } from "./jira-ticket.ts";
 import { criteriaRevision, isJsonValue } from "./ticket-revision.ts";
 import type {
@@ -15,6 +16,8 @@ import type {
   FetchLike,
   JsonValue,
   LinearProgramTracker,
+  ProgramSnapshot,
+  ProgramTracker,
   Ticket,
   TicketAttachment,
   TicketComment,
@@ -86,8 +89,10 @@ function deliveryStateSubtitle(state: DeliveryState): string {
   try {
     const parsed: unknown = JSON.parse(lease.body);
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      const record = parsed as { released?: unknown; cursorPhase?: unknown };
+      const record = parsed as { released?: unknown; workerPhase?: unknown; cursorPhase?: unknown };
       if (record.released === true) return "released";
+      if (typeof record.workerPhase === "string" && record.workerPhase.trim()) return record.workerPhase.trim();
+      // Read-only legacy subtitle; the engine refuses to resume these leases.
       if (typeof record.cursorPhase === "string" && record.cursorPhase.trim()) return record.cursorPhase.trim();
     }
   } catch {
@@ -374,9 +379,19 @@ export function linearTracker(opts: {
   }
 
   const stateStore = linearAttachmentStateStore(gql, fetchStateIssue);
+  const program: ProgramTracker = {
+    projectSnapshot(name) {
+      return linearProjectSnapshot(gql, name);
+    },
+    compileProgram(snapshot, rules) {
+      return compileDeliveryProgramFromLinear(snapshot, rules);
+    },
+  };
 
   return {
     kind: "linear",
+    groundingComment: true,
+    program,
     stateStore,
     async listIntake(filter?: { project?: string }) {
       const projectFilter = filter?.project
@@ -488,7 +503,7 @@ export function linearTracker(opts: {
 async function linearProjectSnapshot(
   gql: <T>(query: string, variables: Record<string, unknown>) => Promise<T>,
   name: string,
-): Promise<LinearProgramSnapshot> {
+): Promise<ProgramSnapshot> {
   const query = name.trim();
   if (!query) throw new Error("Empty project name");
   const found = await gql<{ projects: { nodes: { id: string; name: string; url: string }[] } }>(
@@ -924,6 +939,7 @@ export function jiraTracker(opts: JiraConfig & {
 
   return {
     kind: "jira",
+    groundingComment: false,
     stateStore,
     listIntake,
     get,

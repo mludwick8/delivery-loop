@@ -1,4 +1,77 @@
-import type { LinearProgramSnapshot } from "../engine/linear-harness-policy.ts";
+export type ProgramMilestoneSnapshot = {
+  id: string;
+  name: string;
+  description: string | null;
+  sortOrder: number;
+};
+
+export type ProgramIssueSnapshot = {
+  identifier: string;
+  stateName: string;
+  labels: string[];
+  milestoneId: string | null;
+  blockedBy: { identifier: string; stateName: string; relationId?: string }[];
+};
+
+export type ProgramSnapshot = {
+  projectId: string;
+  projectName: string;
+  projectUrl: string;
+  milestones: ProgramMilestoneSnapshot[];
+  issues: ProgramIssueSnapshot[];
+};
+
+/** Opaque gate — not a harness enum of product domains. */
+export type ProgramPark = {
+  kind: string;
+  before: "ship" | "intake";
+};
+
+export type ProgramBlockedByEdge = {
+  blocker: string;
+  relationId: string;
+};
+
+export type ProgramIssue = {
+  id: string;
+  blockedBy: string[];
+  /** Relation ids for the compiled `blockedBy` edges, when the tracker supplies them. */
+  blockedByRelations?: ProgramBlockedByEdge[];
+};
+
+export type ProgramSlice = {
+  id: string;
+  title: string;
+  /** How far the factory may go unattended for this slice. */
+  afkTo: "complete" | "none";
+  intake: "auto" | "park";
+  park: ProgramPark[];
+  issues: ProgramIssue[];
+};
+
+export type DeliveryProgram = {
+  id: string;
+  spec: string;
+  projectName: string | null;
+  slices: ProgramSlice[];
+};
+
+export type CompileProgramResult = {
+  program: DeliveryProgram;
+  states: Record<string, string>;
+  warnings: string[];
+};
+
+export type ParkMilestoneRule = {
+  match: string;
+  kind: string;
+  where?: "name" | "text";
+};
+
+export type ProgramTracker = {
+  projectSnapshot(name: string): Promise<ProgramSnapshot | null>;
+  compileProgram(snapshot: ProgramSnapshot, rules: readonly ParkMilestoneRule[]): CompileProgramResult;
+};
 
 export type TicketComment = {
   body: string;
@@ -45,7 +118,7 @@ export type TrackerStateStore = {
 };
 
 export type LinearProgramTracker = {
-  projectSnapshot(name: string): Promise<LinearProgramSnapshot | null>;
+  projectSnapshot(name: string): Promise<ProgramSnapshot | null>;
 };
 
 export type Ticket = {
@@ -73,6 +146,10 @@ export type Ticket = {
 
 export type TrackerAdapter = {
   kind: string;
+  /** False when the tracker must not receive routine grounding handoffs. */
+  groundingComment?: boolean;
+  /** Optional tracker-native program discovery and compilation capability. */
+  program?: ProgramTracker;
   listIntake(opts?: { project?: string }): Promise<Ticket[]>;
   get(identifier: string): Promise<Ticket>;
   comment(identifier: string, body: string): Promise<void>;
@@ -109,14 +186,24 @@ export type WorkerResult = {
   text: string;
 };
 
+/** Provider-neutral execution semantics declared by each worker adapter. */
+export type WorkerRuntimeContract = {
+  /** Whether dispatch and recovery require a runner-owned atomic ticket lock. */
+  lease: "none" | "atomic";
+  /** Who publishes the validated candidate: the worker or the runner. */
+  publication: "worker" | "runner";
+  /** Stable, non-secret, adapter-owned identity for the worker backend. */
+  scope: string;
+};
+
 export type WorkerAdapter = {
   kind: string;
-  /** Stable, non-secret scope that distinguishes independent worker backends. */
-  leaseScope?: string;
-  /** Requires a runner-owned atomic ticket lock before any dispatch or recovery. */
-  requiresAtomicLease?: boolean;
-  /** The runner, rather than the worker, publishes a validated candidate. */
-  runnerPublishesCandidate?: boolean;
+  /**
+   * Resolve execution semantics without exposing provider identity to the
+   * engine. Implementations may use the phase/repository input but must not
+   * inspect prompt contents.
+   */
+  contractFor(input: WorkerStart): WorkerRuntimeContract;
   start(input: WorkerStart): Promise<{ runId: string }>;
   join(runId: string, context?: { criteriaRevision: string; identifier?: string }): Promise<WorkerResult>;
   /** Rebuild a join token from a persisted lease identifier when the adapter needs one. */
@@ -182,14 +269,16 @@ export type ForgeAdapter = {
     base: string;
   }): Promise<PullRequest>;
   quality(input: { repoUrl: string; headSha: string; workflow: string }): Promise<QualityProbe>;
+  /** Whether a hosted CI run still owns a delivery lease. Null means unknown. */
+  hostedRunActive?(runId: string): boolean | null;
   /**
    * One check run on `headSha`. A run recorded on another sha is not a result.
    * Forges that have no check API omit this.
    */
   designCheck?(input: { repoUrl: string; headSha: string; name: string }): Promise<DesignCheckProbe>;
   /**
-   * One startup read of each configured credential. A forge with nothing to
-   * probe omits this. A failed probe is logged and does not stop the run.
+   * One startup probe of the forge credential. A forge with nothing to probe
+   * omits this. Non-mint failures are logged; a mint failure stops the run.
    */
   probeCredentials?(): Promise<void>;
   /**

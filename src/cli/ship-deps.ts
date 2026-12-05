@@ -12,6 +12,7 @@ function requireEnv(name: string): string {
 function idleWorker(): WorkerAdapter {
   return {
     kind: "ship-idle",
+    contractFor: () => ({ lease: "none", publication: "worker", scope: "ship-idle" }),
     start: async () => {
       throw new Error("ship does not start a worker");
     },

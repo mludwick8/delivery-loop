@@ -38,11 +38,12 @@ import { findConnector } from "../connectors/catalog.js";
 import { ensureAwsSession } from "../engine/aws-session.js";
 import { writeCredentialSummary } from "../engine/credential-log.js";
 import { assertReferencedCredentials, credentialAuditFailed, formatCredentialAudit, inspectCredentials } from "../engine/credentials.js";
+import { providerCredentialProbe } from "../adapters/credential-probes.js";
 import { auditEligibility, deliver, deliveryExitCode, needsNextPage, repoCheckoutDir, ship, shipSweep, sweep, type TicketResult } from "../engine/loop.js";
 export { validateStageReceipt, type StageVerifyInput } from "../engine/loop.js";
 export type { StageVerificationReceipt } from "../adapters/types.js";
 import { shipInvocationDeps } from "./ship-deps.js";
-import { ghaDispatchFields, planDeliveryInvocation } from "../engine/delivery-runtime.js";
+import { ghaDispatchFields, planDeliveryInvocation } from "./delivery-runtime.js";
 import { defaultStatus, loadPack, workerKeyNames, type ProjectPack } from "../schema/pack.js";
 
 const packageRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
@@ -513,7 +514,7 @@ function dispatchOrRun(mode: string, argv: string[]): void {
     const rest = argv.filter((item) => item !== "continue" && item !== "sweep");
     const shipAction = sweepMode ? "sweep" : continueMode ? "continue" : "ship";
     const plan = planDeliveryInvocation({
-      githubActions: process.env.GITHUB_ACTIONS === "true",
+      insideHostedRunner: process.env.GITHUB_ACTIONS === "true",
       envRuntime: packRunner === "local" ? "local" : process.env.DELIVERY_LOOP_RUNTIME,
       mode: "ship",
       argv: rest,
@@ -600,7 +601,7 @@ function dispatchOrRun(mode: string, argv: string[]): void {
     ? loadPack(packPath(process.cwd())).runner
     : undefined;
   const plan = planDeliveryInvocation({
-    githubActions: process.env.GITHUB_ACTIONS === "true",
+    insideHostedRunner: process.env.GITHUB_ACTIONS === "true",
     envRuntime: packRunner === "local" ? "local" : process.env.DELIVERY_LOOP_RUNTIME,
     mode,
     argv,
@@ -631,7 +632,7 @@ function dispatchOrRun(mode: string, argv: string[]): void {
   if (mode === "audit") {
     const runAudit = async () => {
       assertReferencedCredentials(pack);
-      const credentials = await inspectCredentials({ pack });
+      const credentials = await inspectCredentials({ pack, probe: providerCredentialProbe });
       const credentialText = formatCredentialAudit(credentials);
       if (credentialText) console.log(credentialText);
       if (credentialAuditFailed(credentials)) process.exitCode = 1;
@@ -818,6 +819,12 @@ const command = argv[0];
 
 const isCli = (process.argv[1] ?? "").endsWith("main.ts") || (process.argv[1] ?? "").endsWith("delivery-loop.js");
 if (isCli) {
+  // CLI configuration maps the hosted runner's identity into the neutral
+  // engine variable. The engine never inspects provider-specific env names.
+  if (!process.env.DELIVERY_LOOP_RUN_ID?.trim() && process.env.GITHUB_ACTIONS === "true") {
+    const hostedRun = process.env.GITHUB_RUN_ID?.trim();
+    if (hostedRun) process.env.DELIVERY_LOOP_RUN_ID = hostedRun;
+  }
   if (command === "init") init(argv.slice(1));
   else if (command === "update") update(argv.slice(1));
   else if (command === "connector" && argv[1] === "add") {

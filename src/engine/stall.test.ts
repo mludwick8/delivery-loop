@@ -78,8 +78,32 @@ describe("stall", () => {
     assert.throws(() => healVerdict("**Verdict:** BUILDABLE"), /exactly one named/);
   });
 
-  it("fails closed on absent, malformed, or conflicting owner outcomes", () => {
-    for (const text of ["", "unknown", "**Heal:** edited", "**Heal:** wait\nHeal: edit", "Heal: wait\nHeal: wait"]) {
+  it("accepts one verdict line with a same-line explanation", () => {
+    for (const verdict of ["edit", "wait", "login"] as const) {
+      assert.equal(healVerdict(`**Heal:** ${verdict}. The repair is committed.`), verdict);
+      assert.equal(healVerdict(`Heal: ${verdict}, because the owner must change.`), verdict);
+      assert.equal(
+        healVerdict(`**Heal:** ${verdict}. The repair is committed as \`6edd692\`.\n\nDetails follow.`),
+        verdict,
+      );
+    }
+  });
+
+  it("fails closed on absent, malformed, lookalike, or conflicting owner outcomes", () => {
+    for (const text of [
+      "",
+      "unknown",
+      "**Heal:** edited",
+      "**Heal:** editing",
+      "**Heal:** waiter",
+      "**Heal:** login-required",
+      "Heal: edit2",
+      "Heal: editor",
+      "Heal: edit/fs",
+      "**Heal:** wait\nHeal: edit",
+      "Heal: wait\nHeal: wait",
+      "**Heal:** edit. The repair is committed.\n**Heal:** wait for the owner.",
+    ]) {
       assert.throws(() => healVerdict(text), /exactly one named/);
     }
     for (const verdict of ["edit", "wait", "login"] as const) {

@@ -43,7 +43,9 @@ export function shipNoSignature(tail: string): string {
 export type HealVerdict = "edit" | "wait" | "login";
 
 export function healVerdict(text: string): HealVerdict {
-  const named = [...text.matchAll(/^(?:\*\*Heal:\*\*|Heal:)\s*(edit|wait|login)\s*$/gim)];
+  const named = [
+    ...text.matchAll(/^(?:\*\*Heal:\*\*|Heal:)[ \t]*(edit|wait|login)(?=$|[\s.,;:!?)\]])/gim),
+  ];
   assert.equal(named.length, 1, "Owner healing requires exactly one named verdict");
   return named[0][1].toLowerCase() as HealVerdict;
 }

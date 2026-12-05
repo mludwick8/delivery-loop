@@ -7,9 +7,9 @@ import { devinApi } from "./devin-api.ts";
 import { devinWorker } from "./devin-worker.ts";
 import { workerJournal } from "./worker-journal.ts";
 
-const finality = (output: () => unknown, stopReason = "end_turn") => ({
-  turns: { run: async () => ({ stopReason, output: output() }) },
-  finalize: { prompt: "Finalize the existing handoff", schema: { type: "object" } },
+const finality = (_output: () => unknown, stopReason = "end_turn") => ({
+  turns: { run: async () => ({ stopReason }) },
+  finalize: "Finalize the existing handoff",
 });
 
 it("uses the worker contract, persists binding before restart, and requires client acceptance", async () => {
@@ -35,12 +35,14 @@ it("uses the worker contract, persists binding before restart, and requires clie
     accept: async (result) => {
       accepted++;
       assert.deepEqual(result.binding, binding);
-      assert.equal(result.session.mode, "normal"); // Never an attested model identity.
+      assert.equal(result.session.id, "devin-1");
+      assert.equal(result.session.structuredOutput?.text, "handoff");
       return { status: "finished", text: "independently validated" };
     },
   });
   try {
-    assert.equal(create().runnerPublishesCandidate, true);
+    assert.equal(create().contractFor(input).publication, "runner");
+    assert.equal(create().contractFor(input).lease, "atomic");
     await assert.rejects(create().start(input), /durable dispatch lease/);
     assert.deepEqual(calls, []);
     const started = await create().start({ ...input, onDispatch: async (id) => {
@@ -70,7 +72,7 @@ it("uses the worker contract, persists binding before restart, and requires clie
     assert.equal(accepted, 1);
     assert.deepEqual(await create().join(started.runId, { criteriaRevision: binding.revision, identifier: binding.identifier }), { status: "finished", text: "independently validated" });
     assert.equal(accepted, 2);
-    assert.deepEqual(calls, ["POST", "GET", "GET", "GET", "GET", "GET", "GET", "GET"]);
+    assert.deepEqual(calls, ["POST", "GET", "GET", "GET", "GET", "GET", "GET"]);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
@@ -248,7 +250,7 @@ it("replays a confirmed terminal build failure after restart", async () => {
     criteriaRevision: "r1", identifier: "TEST-1", onDispatch: async () => {} };
   const make = () => devinWorker({ api, journal: workerJournal(directory), newId: () => "op-1", maxRuntimeMs: 1000, nowMs: () => 1000,
     turns: { run: async () => { turns++; return { stopReason: "end_turn", output: { text: "candidate" } }; } },
-    finalize: { prompt: "Finalize the existing handoff", schema: { type: "object" } },
+    finalize: "Finalize the existing handoff",
     prepare: async () => ({ request: { prompt: input.prompt, repo: "acme/repo", profileId: "p", schema: {} },
       binding: { repoUrl: input.repoUrl, baseRef: input.baseRef, baseSha: "a".repeat(40), revision: input.criteriaRevision,
         identifier: input.identifier, phase: input.phase, actor: "runner", deadline: 2000,
@@ -276,7 +278,7 @@ it("bounds a large terminal failure before journaling it", async () => {
     criteriaRevision: "r1", identifier: "TEST-1", onDispatch: async () => {} };
   const make = () => devinWorker({ api, journal: workerJournal(directory), newId: () => "op-1", maxRuntimeMs: 1000, nowMs: () => 1000,
     turns: { run: async () => ({ stopReason: "end_turn", output: { text: "candidate" } }) },
-    finalize: { prompt: "Finalize the existing handoff", schema: { type: "object" } },
+    finalize: "Finalize the existing handoff",
     prepare: async () => ({ request: { prompt: input.prompt, repo: "acme/repo", profileId: "p", schema: {} },
       binding: { repoUrl: input.repoUrl, baseRef: input.baseRef, baseSha: "a".repeat(40), revision: input.criteriaRevision,
         identifier: input.identifier, phase: input.phase, actor: "runner", deadline: 2000,
@@ -434,9 +436,9 @@ it("recovers a saved receipt after the session exits or sleeps and the deadline 
     assert.deepEqual(await make().join(run.runId, context), first);
     output = "handoff";
     detail = "usage_limit_exceeded";
-    assert.equal((await make().join(run.runId, context)).failure, "uncertain");
+    assert.deepEqual(await make().join(run.runId, context), first);
     assert.equal(accepts, 1);
-    assert.equal(recoveries, 3);
+    assert.equal(recoveries, 4);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
@@ -498,7 +500,7 @@ it("keeps a running session with no progress detail in flight", async () => {
     criteriaRevision: "r1", identifier: "TEST-1", onDispatch: async () => {} };
   const worker = devinWorker({ api, journal: workerJournal(directory), newId: () => "op-1", maxRuntimeMs: 1000, nowMs: () => 1000,
     turns: { run: async () => { turns++; return { stopReason: "end_turn", output: {} }; } },
-    finalize: { prompt: "Finalize the existing handoff", schema: { type: "object" } },
+    finalize: "Finalize the existing handoff",
     prepare: async () => ({ request: { prompt: input.prompt, repo: "acme/repo", profileId: "p", schema: {} },
       binding: { repoUrl: input.repoUrl, baseRef: input.baseRef, baseSha: "a".repeat(40), revision: input.criteriaRevision,
         identifier: input.identifier, phase: input.phase, actor: "runner", deadline: 2000,
@@ -513,31 +515,63 @@ it("keeps a running session with no progress detail in flight", async () => {
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
-it("uses a native final turn even when the REST projection has no output", async () => {
+it("fails closed without pre-finality structured output and never starts a native turn", async () => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "devin-finality-no-rest-")));
   let turns = 0;
   let accepted = 0;
+  let reads = 0;
   const api = devinApi({ baseUrl: "https://devin.example", organization: "org-1", token: "test", timeoutMs: 1000,
-    fetch: async () => Response.json({ session_id: "session-1", status: "running", status_detail: "waiting_for_user", child_session_ids: [],
-      security_profile: { selection: "profile", profile_id: "p" }, acus_consumed: 0.1, structured_output: null }) });
+    fetch: async (_url, init) => { if (init?.method !== "POST") reads++; return Response.json({ session_id: "session-1", status: "running", status_detail: "waiting_for_user", child_session_ids: [],
+      security_profile: { selection: "profile", profile_id: "p" }, acus_consumed: 0.1, structured_output: null }); } });
   const input = { prompt: "ground", repoUrl: "https://github.com/acme/repo", baseRef: "main", phase: "ground" as const,
     criteriaRevision: "r1", identifier: "TEST-1", onDispatch: async () => {} };
   const worker = devinWorker({ api, journal: workerJournal(directory), newId: () => "op-1", maxRuntimeMs: 1000, nowMs: () => 1000,
-    turns: { run: async () => { turns++; return { stopReason: "end_turn", output: { text: "native handoff" } }; } },
-    finalize: { prompt: "Finalize the existing handoff", schema: { type: "object" } },
+    turns: { run: async () => { turns++; return { stopReason: "end_turn" }; } },
+    finalize: "Finalize the existing handoff",
     prepare: async () => ({ request: { prompt: input.prompt, repo: "acme/repo", profileId: "p", schema: {} },
       binding: { repoUrl: input.repoUrl, baseRef: input.baseRef, baseSha: "a".repeat(40), revision: input.criteriaRevision,
         identifier: input.identifier, phase: input.phase, actor: "runner", deadline: 2000,
         profileId: "p", providerRepo: "acme/repo", maxRuntimeMs: 1000 } }),
-    accept: async ({ session }) => { accepted++; return { status: "finished", text: String(session.structuredOutput?.text) }; },
+    accept: async () => { accepted++; return { status: "finished", text: "unexpected" }; },
   });
   try {
     const run = await worker.start(input);
     const context = { criteriaRevision: input.criteriaRevision, identifier: input.identifier };
-    assert.deepEqual(await worker.join(run.runId, context), { status: "finished", text: "native handoff" });
-    assert.deepEqual(await worker.join(run.runId, context), { status: "finished", text: "native handoff" });
+    const result = await worker.join(run.runId, context);
+    assert.equal(result.failure, "uncertain");
+    assert.match(result.text, /missing or invalid/);
+    assert.equal(turns, 0);
+    assert.equal(accepted, 0);
+    assert.equal(reads, 1);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+it("does not retry a failed native finality turn through another transport", async () => {
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), "devin-finality-sdk-error-")));
+  let turns = 0;
+  let accepted = 0;
+  let reads = 0;
+  const api = devinApi({ baseUrl: "https://devin.example", organization: "org-1", token: "test", timeoutMs: 1000,
+    fetch: async (_url, init) => { if (init?.method !== "POST") reads++; return Response.json({ session_id: "session-1", status: "running", status_detail: "finished", child_session_ids: [],
+      security_profile: { selection: "profile", profile_id: "p" }, acus_consumed: 0.1, structured_output: { text: "handoff" } }); } });
+  const input = { prompt: "ground", repoUrl: "https://github.com/acme/repo", baseRef: "main", phase: "ground" as const,
+    criteriaRevision: "r1", identifier: "TEST-1", onDispatch: async () => {} };
+  const worker = devinWorker({ api, journal: workerJournal(directory), newId: () => "op-1", maxRuntimeMs: 1000, nowMs: () => 1000,
+    turns: { run: async () => { turns++; throw new Error("native transport unavailable"); } },
+    finalize: "Finalize the existing handoff",
+    prepare: async () => ({ request: { prompt: input.prompt, repo: "acme/repo", profileId: "p", schema: {} },
+      binding: { repoUrl: input.repoUrl, baseRef: input.baseRef, baseSha: "a".repeat(40), revision: input.criteriaRevision,
+        identifier: input.identifier, phase: input.phase, actor: "runner", deadline: 2000,
+        profileId: "p", providerRepo: "acme/repo", maxRuntimeMs: 1000 } }),
+    accept: async () => { accepted++; return { status: "finished", text: "handoff" }; },
+  });
+  try {
+    const run = await worker.start(input);
+    const context = { criteriaRevision: input.criteriaRevision, identifier: input.identifier };
+    await assert.rejects(worker.join(run.runId, context), /native transport unavailable/);
     assert.equal(turns, 1);
-    assert.equal(accepted, 2);
+    assert.equal(reads, 1);
+    assert.equal(accepted, 0);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
@@ -555,7 +589,7 @@ it("holds REST output until a native turn ends and never replays a non-final tur
     finalize: ({ binding, session }) => {
       assert.equal(binding.identifier, "TEST-1");
       assert.equal(session.id, "session-1");
-      return { prompt: "Return the handoff without doing more work", schema: { type: "object" } };
+      return "Return the handoff without doing more work";
     },
     prepare: async () => ({ request: { prompt: input.prompt, repo: "acme/repo", profileId: "p", schema: {} },
       binding: { repoUrl: input.repoUrl, baseRef: input.baseRef, baseSha: "a".repeat(40), revision: input.criteriaRevision,
@@ -592,7 +626,7 @@ it("recovers a finalized ground handoff after the session exits", async () => {
     criteriaRevision: "r1", identifier: "TEST-1", onDispatch: async () => {} };
   const worker = devinWorker({ api, journal: workerJournal(directory), newId: () => "op-1", maxRuntimeMs: 1000, nowMs: () => 1000,
     turns: { run: async () => { turns++; return { stopReason: "end_turn", output: { text: "handoff" } }; } },
-    finalize: { prompt: "Finalize the existing handoff", schema: { type: "object" } },
+    finalize: "Finalize the existing handoff",
     prepare: async () => ({ request: { prompt: input.prompt, repo: "acme/repo", profileId: "p", schema: {} },
       binding: { repoUrl: input.repoUrl, baseRef: input.baseRef, baseSha: "a".repeat(40), revision: input.criteriaRevision,
         identifier: input.identifier, phase: input.phase, actor: "runner", deadline: 2000,
@@ -627,7 +661,7 @@ it("bounds a finalization runner that ignores its abort signal", async () => {
     criteriaRevision: "r1", identifier: "TEST-1", onDispatch: async () => {} };
   const worker = devinWorker({ api, journal: workerJournal(directory), newId: () => "op-1", maxRuntimeMs: 1000, nowMs: () => 1000,
     turns: { run: () => { turns++; return new Promise(() => {}); } },
-    finalize: { prompt: "Finalize the existing handoff", schema: { type: "object" } },
+    finalize: "Finalize the existing handoff",
     prepare: async () => ({ request: { prompt: input.prompt, repo: "acme/repo", profileId: "p", schema: {} },
       binding: { repoUrl: input.repoUrl, baseRef: input.baseRef, baseSha: "a".repeat(40), revision: input.criteriaRevision,
         identifier: input.identifier, phase: input.phase, actor: "runner", deadline: 1050,
@@ -644,18 +678,19 @@ it("bounds a finalization runner that ignores its abort signal", async () => {
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
-it("uses and journals the native final turn's own validated output", async () => {
+it("ignores final-turn output and journals the pre-finality snapshot", async () => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "devin-finality-output-")));
   let turns = 0;
   let accepted = 0;
+  let reads = 0;
   const api = devinApi({ baseUrl: "https://devin.example", organization: "org-1", token: "test", timeoutMs: 1000,
-    fetch: async () => Response.json({ session_id: "session-1", status: "running", status_detail: "finished", child_session_ids: [],
-      security_profile: { selection: "profile", profile_id: "p" }, acus_consumed: 0.1, structured_output: { text: "handoff" } }) });
+    fetch: async (_url, init) => { if (init?.method !== "POST") reads++; return Response.json({ session_id: "session-1", status: "running", status_detail: "finished", child_session_ids: [],
+      security_profile: { selection: "profile", profile_id: "p" }, acus_consumed: 0.1, structured_output: { text: "handoff" } }); } });
   const input = { prompt: "ground", repoUrl: "https://github.com/acme/repo", baseRef: "main", phase: "ground" as const,
     criteriaRevision: "r1", identifier: "TEST-1", onDispatch: async () => {} };
   const worker = devinWorker({ api, journal: workerJournal(directory), newId: () => "op-1", maxRuntimeMs: 1000, nowMs: () => 1000,
     turns: { run: async () => { turns++; return { stopReason: "end_turn", output: { text: "different" } }; } },
-    finalize: { prompt: "Finalize the existing handoff", schema: { type: "object" } },
+    finalize: "Finalize the existing handoff",
     prepare: async () => ({ request: { prompt: input.prompt, repo: "acme/repo", profileId: "p", schema: {} },
       binding: { repoUrl: input.repoUrl, baseRef: input.baseRef, baseSha: "a".repeat(40), revision: input.criteriaRevision,
         identifier: input.identifier, phase: input.phase, actor: "runner", deadline: 2000,
@@ -665,10 +700,11 @@ it("uses and journals the native final turn's own validated output", async () =>
   try {
     const run = await worker.start(input);
     const context = { criteriaRevision: input.criteriaRevision, identifier: input.identifier };
-    assert.deepEqual(await worker.join(run.runId, context), { status: "finished", text: "different" });
-    assert.deepEqual(await worker.join(run.runId, context), { status: "finished", text: "different" });
+    assert.deepEqual(await worker.join(run.runId, context), { status: "finished", text: "handoff" });
+    assert.deepEqual(await worker.join(run.runId, context), { status: "finished", text: "handoff" });
     assert.equal(turns, 1);
     assert.equal(accepted, 2);
+    assert.equal(reads, 1, "finality and journal reuse must not re-read the session");
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
@@ -687,7 +723,7 @@ it("reuses a stored finalization without re-evaluating a dynamic finalize callba
     turns: { run: async () => { turns++; return { stopReason: "end_turn", output: { text: "handoff" } }; } },
     finalize: ({ session }) => {
       finalizations++;
-      return { prompt: `Finalize ${String(session.structuredOutput?.text)}`, schema: { type: "object" } };
+      return `Finalize ${String(session.structuredOutput?.text)}`;
     },
     prepare: async () => ({ request: { prompt: input.prompt, repo: "acme/repo", profileId: "p", schema: {} },
       binding: { repoUrl: input.repoUrl, baseRef: input.baseRef, baseSha: "a".repeat(40), revision: input.criteriaRevision,
@@ -723,11 +759,11 @@ it("reuses a journaled end_turn finalization after restart", async () => {
       turns++;
       assert.equal(request.sessionId, "session-1");
       assert.equal(request.prompt, "Finalize the existing handoff");
-      assert.deepEqual(request.schema, { type: "object" });
+      assert.equal("schema" in request, false);
       assert(request.signal instanceof AbortSignal);
       return { stopReason: "end_turn", output: { text: "handoff" } };
     } },
-    finalize: { prompt: "Finalize the existing handoff", schema: { type: "object" } },
+    finalize: "Finalize the existing handoff",
     prepare: async () => ({ request: { prompt: input.prompt, repo: "acme/repo", profileId: "p", schema: {} },
       binding: { repoUrl: input.repoUrl, baseRef: input.baseRef, baseSha: "a".repeat(40), revision: input.criteriaRevision,
         identifier: input.identifier, phase: input.phase, actor: "runner", deadline: 2000,

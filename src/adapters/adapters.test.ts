@@ -484,10 +484,11 @@ describe("adapters", () => {
     const first = httpWorker({ ...options, token: "first-secret" });
     const rotated = httpWorker({ ...options, token: "second-secret" });
     const different = httpWorker({ ...options, statusUrl: "https://other.example/status/{id}" });
-    assert.equal(first.leaseScope, rotated.leaseScope);
-    assert.notEqual(first.leaseScope, different.leaseScope);
-    assert.match(first.leaseScope ?? "", /^[a-f0-9]{64}$/);
-    assert(!first.leaseScope?.includes("secret"));
+    const input = { prompt: "", repoUrl: "", baseRef: "" };
+    assert.equal(first.contractFor(input).scope, rotated.contractFor(input).scope);
+    assert.notEqual(first.contractFor(input).scope, different.contractFor(input).scope);
+    assert.match(first.contractFor(input).scope, /^[a-f0-9]{64}$/);
+    assert(!first.contractFor(input).scope.includes("secret"));
   });
 
   it("preserves only recognized failure certainty from HTTP status", () => {
@@ -892,6 +893,21 @@ describe("adapters", () => {
     assert.equal(joined.head, "def");
   });
 
+  it("declares the same worker-publication and lease contract for hosted adapters", () => {
+    const workers = [
+      ["copilot", copilotWorker({ token: "t", owner: "acme", repo: "api", fetch: async () => jsonResponse({}) })],
+      ["codex", codexWorker({ apiKey: "k", fetch: async () => jsonResponse({}) })],
+      ["claude", claudeWorker({ apiKey: "k", fetch: async () => jsonResponse({}) })],
+    ] as const;
+    for (const [name, worker] of workers) {
+      const contract = worker.contractFor({ prompt: "", repoUrl: "", baseRef: "" });
+      assert.equal(contract.lease, "none", name);
+      assert.equal(contract.publication, "worker", name);
+      assert.match(contract.scope, /^[a-f0-9]{64}$/, name);
+      assert.equal(contract.scope.includes("k"), false, name);
+    }
+  });
+
   it("marks provider-confirmed worker failures as terminal", async () => {
     const workers = [
       ["copilot", copilotWorker({ token: "t", owner: "acme", repo: "api", fetch: async () => jsonResponse({ state: "failed" }) })],
@@ -1167,7 +1183,7 @@ describe("adapters", () => {
   it("stores v2 snapshots in a Linear attachment and GitHub comments", async () => {
     const state = {
       schemaVersion: 2 as const,
-      markers: [{ kind: "delivery-lease", body: JSON.stringify({ cursorPhase: "build" }), createdAt: "2026-10-01T12:00:00.000Z" }],
+      markers: [{ kind: "delivery-lease", body: JSON.stringify({ workerPhase: "build" }), createdAt: "2026-10-01T12:00:00.000Z" }],
       stageReceipts: [],
     };
     const legacyState = { schemaVersion: 2, markers: [], stageReceipts: [] };

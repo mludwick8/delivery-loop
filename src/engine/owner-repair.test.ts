@@ -162,6 +162,7 @@ it("owns exact-SHA cold quality, landing and native release handoff for differen
           },
           worker: {
             kind: "http",
+            contractFor: () => ({ lease: "none", publication: "worker", scope: "test" }),
             async start() {
               assert.fail("Landing must not start another model");
             },

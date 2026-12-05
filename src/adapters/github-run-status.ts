@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 
-const ACTIVE_GHA_STATUSES = new Set([
+const ACTIVE_HOSTED_STATUSES = new Set([
   "in_progress",
   "queued",
   "waiting",
@@ -9,10 +9,10 @@ const ACTIVE_GHA_STATUSES = new Set([
 ]);
 
 /**
- * Whether a GitHub Actions run id still owns a delivery lease.
+ * Whether a hosted CI run id still owns a delivery lease.
  * `null` means unknown: missing id, or `gh` failed. Callers fail closed.
  */
-export function isGithubActionsRunActive(
+export function isHostedRunActive(
   runId: string | null | undefined,
   opts?: {
     currentRunId?: string | null;
@@ -30,7 +30,7 @@ export function isGithubActionsRunActive(
     const parsed = JSON.parse(view(runId)) as { status?: string };
     const status = (parsed.status ?? "").trim().toLowerCase();
     if (!status) return null;
-    return ACTIVE_GHA_STATUSES.has(status);
+    return ACTIVE_HOSTED_STATUSES.has(status);
   } catch {
     return null;
   }

@@ -73,22 +73,19 @@ function expiryFromBody(body: string): number | null {
   }
 }
 
-async function identityCall(
-  fetchImpl: FetchLike,
-  url: string,
-  headers: Record<string, string>,
-): Promise<{ status: number; body: string }> {
-  const response = await fetchImpl(url, { headers });
-  const body = await response.text().catch(() => "");
-  return { status: response.status, body };
-}
-
 function rowFromIdentity(name: string, status: number, body: string, nowMs: number, windowMs: number): CredentialInspection {
   if (status === 401) return { name, state: "invalid", expiry: "unknown" };
   const expiresAtMs = expiryFromBody(body);
   if (expiresAtMs === null) return { name, state: "unknown", expiry: "unknown" };
   return { name, ...classifyExpiry(expiresAtMs, nowMs, windowMs) };
 }
+
+export type CredentialProbe = (
+  pack: ProjectPack,
+  name: string,
+  value: string,
+  fetchImpl: FetchLike,
+) => Promise<{ status: number; body: string } | null>;
 
 /**
  * Expiry or validity for credentials the engine can inspect.
@@ -101,6 +98,8 @@ export async function inspectCredentials(input: {
   nowMs?: number;
   runMint?: (command: string) => MintRun;
   fetch?: FetchLike;
+  /** Adapter-supplied provider inspection. The engine core owns only generic expiry logic. */
+  probe?: CredentialProbe;
 }): Promise<CredentialInspection[]> {
   const env = input.env ?? process.env;
   const nowMs = input.nowMs ?? Date.now();
@@ -128,7 +127,9 @@ export async function inspectCredentials(input: {
       rows.push({ name, state: "invalid", expiry: "unknown" });
       continue;
     }
-    const call = await providerCall(input.pack, name, value, fetchImpl);
+    const call = input.probe
+      ? await input.probe(input.pack, name, value, fetchImpl)
+      : null;
     if (!call) {
       rows.push({ name, state: "unknown", expiry: "unknown" });
       continue;
@@ -136,45 +137,6 @@ export async function inspectCredentials(input: {
     rows.push(rowFromIdentity(name, call.status, call.body, nowMs, windowMs));
   }
   return rows;
-}
-
-async function providerCall(
-  pack: ProjectPack,
-  name: string,
-  value: string,
-  fetchImpl: FetchLike,
-): Promise<{ status: number; body: string } | null> {
-  if (name === "GH_TOKEN" || name === "GITHUB_TOKEN" || name === pack.commitActorTokenEnv) {
-    return identityCall(fetchImpl, "https://api.github.com/user", {
-      Authorization: `Bearer ${value}`,
-      Accept: "application/vnd.github+json",
-    });
-  }
-  if (pack.design?.figmaTokenEnv === name) {
-    return identityCall(fetchImpl, "https://api.figma.com/v1/me", { "X-Figma-Token": value });
-  }
-  if (name === "LINEAR_API_KEY") {
-    return identityCall(fetchImpl, "https://api.linear.app/graphql", {
-      Authorization: value,
-      "Content-Type": "application/json",
-    });
-  }
-  if (name === "OPENAI_API_KEY") {
-    return identityCall(fetchImpl, "https://api.openai.com/v1/models", { Authorization: `Bearer ${value}` });
-  }
-  if (name === "ANTHROPIC_API_KEY") {
-    return identityCall(fetchImpl, "https://api.anthropic.com/v1/models", {
-      "x-api-key": value,
-      "anthropic-version": "2023-06-01",
-    });
-  }
-  if (pack.jira?.authHeaderEnv === name) {
-    return identityCall(fetchImpl, `${pack.jira.apiBaseUrl.replace(/\/$/, "")}/rest/api/3/myself`, {
-      Authorization: value,
-      Accept: "application/json",
-    });
-  }
-  return null;
 }
 
 /** Password for stage git. A mint identity uses only the minted token. */

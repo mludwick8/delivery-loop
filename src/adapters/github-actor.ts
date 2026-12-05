@@ -1,8 +1,8 @@
 import {
   credentialFetch,
-  githubEndpointClass,
   type CredentialNoteFn,
 } from "../engine/credential-log.ts";
+import { githubEndpointClass } from "./github-endpoint.ts";
 import type { CommitActor } from "../schema/pack.js";
 import type { FetchLike } from "./types.js";
 

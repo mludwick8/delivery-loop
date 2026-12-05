@@ -6,7 +6,6 @@ import { interpretDesignChecks, type DesignCheckRun } from "../engine/design-gat
 import { reacquireEnv } from "../engine/credentials.ts";
 import {
   credentialFetch,
-  githubEndpointClass,
   noteMint,
   noteCredential,
   type CredentialNoteFn,
@@ -20,7 +19,7 @@ import {
   interpretQualityActions,
   qualityRunUnscheduled,
   type QualityRunLite,
-} from "../engine/linear-harness-policy.js";
+} from "../engine/policy.js";
 import {
   assertCommitActor,
   commitActorLogin,
@@ -28,6 +27,8 @@ import {
   type CommitActor,
 } from "./github-actor.js";
 import { gitForge, type GitRun } from "./forge-git.js";
+import { isHostedRunActive } from "./github-run-status.js";
+import { githubEndpointClass } from "./github-endpoint.js";
 import type { CompareStatus, FetchLike, ForgeAdapter, ListedPull, PullMerge, PullRequest } from "./types.js";
 import { githubRepoFromUrl } from "./types.js";
 
@@ -463,6 +464,9 @@ export function githubForge(opts: {
   }
 
   return {
+    hostedRunActive(runId) {
+      return isHostedRunActive(runId);
+    },
     async openPullRequest(input): Promise<PullRequest> {
       await requireActor(input.repoUrl);
       const { owner, repo } = githubRepoFromUrl(input.repoUrl);

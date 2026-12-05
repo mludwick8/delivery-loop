@@ -29,7 +29,7 @@ function trimTrailingUrlJunk(value: string): string {
   return value.slice(0, end);
 }
 
-/** Drop wrappers and trailing punctuation, then keep the URL's own characters. */
+/** Extract one Figma URL, stripping Markdown wrappers and trailing punctuation. */
 function figmaUrlText(raw: string): string {
   const value = raw.trim();
   const start = value.search(/https?:\/\/(?:www\.)?figma\.com\//i);
@@ -39,7 +39,7 @@ function figmaUrlText(raw: string): string {
   return trimTrailingUrlJunk(value.slice(start, end));
 }
 
-/** One Figma URL, comparable across description, comments, and attachments. */
+/** A comparable Figma URL has no Markdown wrappers or trailing punctuation. */
 export function normalizeFigmaUrl(raw: string): string {
   const trimmed = figmaUrlText(raw);
   let parsed: URL;

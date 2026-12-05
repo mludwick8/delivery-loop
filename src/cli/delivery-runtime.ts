@@ -1,12 +1,11 @@
 /**
- * Durable-parent routing for Linear delivery.
- *
- * Chat / laptop CLI is the lever. GitHub Actions is the parent that stays
- * awake. Cursor cloud VMs hibernate between conversation turns — do not run
- * the sweep/pipeline join loop there.
+ * Parse a delivery invocation and choose local or hosted execution.
+ * Hosted-runner detection belongs to CLI configuration; this module receives
+ * it as an explicit input.
  */
 
 export type ShipAction = "ship" | "continue" | "sweep";
+export type DeliveryRuntime = "gha" | "local";
 export type DeliveryMode = "ground" | "build" | "land" | "pipeline" | "sweep" | "audit" | "ship";
 
 export type DeliveryPlan = {
@@ -48,7 +47,7 @@ function takeValue(
 }
 
 export function planDeliveryInvocation(input: {
-  githubActions: boolean;
+  insideHostedRunner: boolean;
   envRuntime?: string;
   mode: string;
   argv: string[];
@@ -159,12 +158,12 @@ export function planDeliveryInvocation(input: {
   const lever = mode === "sweep" || mode === "pipeline" || mode === "audit" || mode === "ship";
   let runtime: DeliveryRuntime = lever ? "gha" : "local";
   let reason = lever
-    ? "default: GitHub Actions is the durable parent (chat VMs hibernate between turns)"
+    ? "default: the hosted runner is the durable parent (chat VMs hibernate between turns)"
     : "ground/build/land stay in-process so they cannot cancel a live sweep";
 
-  if (input.githubActions) {
+  if (input.insideHostedRunner) {
     runtime = "local";
-    reason = "already inside GitHub Actions — run in-process (do not re-dispatch)";
+    reason = "already inside the hosted runner — run in-process (do not re-dispatch)";
   } else if (flagRuntime === "local" || envRuntime === "local") {
     runtime = "local";
     reason = flagRuntime === "local"
@@ -218,7 +217,7 @@ if (isMainModule()) {
     process.exit(1);
   }
   const plan = planDeliveryInvocation({
-    githubActions: process.env.GITHUB_ACTIONS === "true",
+    insideHostedRunner: process.env.GITHUB_ACTIONS === "true",
     envRuntime: process.env.DELIVERY_LOOP_RUNTIME,
     mode,
     argv: process.argv.slice(3),

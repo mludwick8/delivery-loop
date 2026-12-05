@@ -1,6 +1,6 @@
 /**
- * A durable recording URL. The journey command and the engine parser both
- * use this check. A presigned download expires, so it is not proof.
+ * A recording URL accepted as durable by the journey command and engine parser.
+ * Known expiring S3 artifact URLs are rejected.
  */
 const RECORDING = /^https:\/\/\S+$/i;
 const RECORDING_SHAPE = /\.(?:png|jpe?g|webp|gif|mp4|webm|mov)(?:[?#]\S*)?$|\/artifacts\//i;

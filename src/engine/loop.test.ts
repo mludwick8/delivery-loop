@@ -5,13 +5,14 @@ import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, it } from "node:test";
 
-import type { DeliveryState, ForgeAdapter, LinearProgramTracker, Ticket, TrackerAdapter, WorkerAdapter } from "../adapters/types.ts";
+import type { DeliveryState, ForgeAdapter, Ticket, TrackerAdapter, WorkerAdapter } from "../adapters/types.ts";
+import { compileDeliveryProgramFromLinear } from "../adapters/linear-program.ts";
 import { httpWorker } from "../adapters/workers.ts";
 import { devinApi } from "../adapters/devin-api.ts";
 import { devinWorker } from "../adapters/devin-worker.ts";
 import { workerJournal } from "../adapters/worker-journal.ts";
 import type { ContractEdge, ProjectPack, PromotionStage, RepoSpec } from "../schema/pack.ts";
-import type { CompileProgramResult } from "./linear-harness-policy.ts";
+import type { CompileProgramResult } from "./policy.ts";
 import { proofLinesFor } from "../../scripts/journey-proof.mjs";
 import { gitAskpassPath } from "./credentials.ts";
 import { auditEligibility, candidateFetchEnvironment, ciFixLimit, deleteLandedBranches, deliver, deliveryExitCode, formatTicketProgress, repoCheckoutDir, runTicket, ship, shipSweep, sortByPack, sweep, needsNextPage, stageCommandFailure, type LoopDeps, type StageVerifyInput } from "./loop.ts";
@@ -90,6 +91,7 @@ function harness(text: string, opts?: { quality?: "success" | "failure" | "pendi
   let workerPrompt = "";
   const worker: WorkerAdapter = {
     kind: "http",
+    contractFor: () => ({ lease: "none", publication: "worker", scope: "test" }),
     async start(input) {
       workerPrompt = input.prompt;
       return { runId: "run-1" };
@@ -149,7 +151,7 @@ function harness(text: string, opts?: { quality?: "success" | "failure" | "pendi
   };
   // Tests simulate restarts inside one process. An ambient CI run id must
   // not make the lease written by an earlier test look live.
-  deps.githubRunActive = () => false;
+  deps.hostedRunActive = () => false;
   return {
     comments,
     labels,
@@ -1013,7 +1015,7 @@ describe("loop", () => {
     for (const branchTemplate of [undefined, "worker/{identifier}"]) {
       const env = harness(BUILDABLE);
       env.deps.pack = { ...env.deps.pack, branchTemplate };
-      env.deps.worker.runnerPublishesCandidate = true;
+      env.deps.worker.contractFor = () => ({ lease: "none", publication: "runner", scope: "test" });
       const requests: Array<{ phase?: string; prompt: string }> = [];
       env.deps.worker.start = async (input) => {
         requests.push(input);
@@ -1720,25 +1722,26 @@ describe("loop", () => {
     const env = harness("**Verdict:** NEEDS DIAGNOSIS");
     env.deps.tracker.listIntake = async () => [ticket({ projectName: "Billing" })];
     let saw = "";
-    const linearTracker = env.deps.tracker as TrackerAdapter & LinearProgramTracker;
-    linearTracker.kind = "linear";
-    linearTracker.projectSnapshot = async (name) => {
-      saw = name;
-      return {
-        projectId: "p1",
-        projectName: "Billing",
-        projectUrl: "https://example.test/p",
-        milestones: [{ id: "m1", name: "Stage 1", description: null, sortOrder: 1 }],
-        issues: [
-          {
-            identifier: "API-1",
-            stateName: "Todo",
-            labels: [],
-            milestoneId: "m1",
-            blockedBy: [],
-          },
-        ],
-      };
+    env.deps.tracker.program = {
+      projectSnapshot: async (name) => {
+        saw = name;
+        return {
+          projectId: "p1",
+          projectName: "Billing",
+          projectUrl: "https://example.test/p",
+          milestones: [{ id: "m1", name: "Stage 1", description: null, sortOrder: 1 }],
+          issues: [
+            {
+              identifier: "API-1",
+              stateName: "Todo",
+              labels: [],
+              milestoneId: "m1",
+              blockedBy: [],
+            },
+          ],
+        };
+      },
+      compileProgram: (snapshot, rules) => compileDeliveryProgramFromLinear(snapshot, rules),
     };
     let prompt = "";
     env.deps.worker.start = async (input) => {
@@ -1782,7 +1785,7 @@ describe("loop", () => {
       ...env.deliveryState(),
       markers: [{
         kind: "delivery-lease",
-        body: JSON.stringify({ schemaVersion: 2, expiresAt: future, ghaRunId: null, cursorAgentId: null, cursorRunId: "pending", cursorPhase: "ground" }),
+        body: JSON.stringify({ schemaVersion: 3, expiresAt: future, hostRunId: null, workerRunId: "pending", workerPhase: "ground" }),
         createdAt: new Date(0).toISOString(),
       }],
     });
@@ -1791,6 +1794,67 @@ describe("loop", () => {
     const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
     assert.equal(JSON.parse(lease?.body ?? "{}").released, true);
     assert.equal(env.comments.some((body) => body.includes("DELIVERY_LEASE")), false);
+  });
+
+  it("rejects a legacy provider-shaped lease without starting a replacement", async () => {
+    const env = harness(BUILDABLE);
+    let starts = 0;
+    env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
+    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
+      ...env.deliveryState(),
+      markers: [{
+        kind: "delivery-lease",
+        body: JSON.stringify({
+          schemaVersion: 2,
+          expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          hostRunId: null,
+          cursorAgentId: "bc-old",
+          cursorRunId: "run-old",
+          cursorPhase: "build",
+        }),
+        createdAt: new Date(0).toISOString(),
+      }],
+    });
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "worker-uncertain");
+    assert.match(result.detail, /Legacy provider-shaped lease/);
+    assert.equal(starts, 0);
+  });
+
+  it("uses publication and scope from two arbitrary adapter contracts", async () => {
+    for (const adapter of [
+      { kind: "alpha", contract: { lease: "none", publication: "worker", scope: "alpha-scope" } },
+      { kind: "beta", contract: { lease: "atomic", publication: "runner", scope: "beta-scope" } },
+    ] as const) {
+      const env = harness(BUILDABLE);
+      const prompts: string[] = [];
+      let identity = "";
+      const stateStore = env.deps.tracker.stateStore;
+      const writeState = stateStore.writeDeliveryState.bind(stateStore);
+      stateStore.writeDeliveryState = async (identifier, state) => {
+        const lease = state.markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
+        if (lease) identity = JSON.parse(lease.body).workerIdentity ?? identity;
+        await writeState(identifier, state);
+      };
+      env.deps.worker.kind = adapter.kind;
+      env.deps.worker.contractFor = () => adapter.contract;
+      env.deps.withTicketLock = async (_identifier, run) => run();
+      env.deps.worker.start = async (input) => {
+        prompts.push(input.prompt);
+        return { runId: `run-${adapter.kind}` };
+      };
+      const result = await runTicket(env.deps, ticket());
+      assert.equal(result.outcome, "landed");
+      const build = prompts.find((prompt) => prompt.includes("Acceptance matrix for implementation"));
+      assert.ok(build);
+      if (adapter.contract.publication === "runner") {
+        assert.match(build, /runner validates and publishes it/);
+      } else {
+        assert.doesNotMatch(build, /runner validates and publishes it/);
+      }
+      assert.match(identity, /^[a-f0-9]{64}$/);
+      assert.equal(identity.includes(adapter.kind), false);
+    }
   });
 
   it("releases a lease whose local owner process is gone and keeps one that is alive", async () => {
@@ -1802,7 +1866,7 @@ describe("loop", () => {
         ...env.deliveryState(),
         markers: [{
           kind: "delivery-lease",
-          body: JSON.stringify({ schemaVersion: 2, expiresAt: future, ghaRunId: null, cursorAgentId: null, cursorRunId: "run-9", cursorPhase: "build", owner: { host, pid: 4242 } }),
+          body: JSON.stringify({ schemaVersion: 3, expiresAt: future, hostRunId: null, workerRunId: "run-9", workerPhase: "build", owner: { host, pid: 4242 } }),
           createdAt: new Date(0).toISOString(),
         }],
       });
@@ -1835,7 +1899,7 @@ describe("loop", () => {
         ...env.deliveryState(),
         markers: [{
           kind: "delivery-lease",
-          body: JSON.stringify({ schemaVersion: 2, expiresAt: new Date(0).toISOString(), ghaRunId: null, cursorAgentId: null, cursorRunId: "run-9", cursorPhase: "build" }),
+          body: JSON.stringify({ schemaVersion: 3, expiresAt: new Date(0).toISOString(), hostRunId: null, workerRunId: "run-9", workerPhase: "build" }),
           createdAt: new Date(0).toISOString(),
         }],
       });
@@ -1851,12 +1915,12 @@ describe("loop", () => {
       const env = harness("**Verdict:** NEEDS DIAGNOSIS");
       let joins = 0;
       let starts = 0;
-      env.deps.worker.leaseScope = "account-a";
+      env.deps.worker.contractFor = () => ({ lease: "none", publication: "worker", scope: "account-a" });
       env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
       env.deps.worker.join = async () => { joins++; return { status: "running", text: "" }; };
       assert.equal((await runTicket(env.deps, ticket())).outcome, "worker-running");
       env.deps.processAlive = () => false;
-      if (change === "scope") env.deps.worker.leaseScope = "account-b";
+      if (change === "scope") env.deps.worker.contractFor = () => ({ lease: "none", publication: "worker", scope: "account-b" });
       else env.deps.worker.kind = "other";
       env.deps.worker.join = async () => { joins++; return { status: "finished", text: "**Verdict:** WRONG DIAGNOSIS" }; };
       const result = await runTicket(env.deps, ticket());
@@ -1869,7 +1933,7 @@ describe("loop", () => {
   it("does not dispatch a worker that requires an atomic ticket lock without one", async () => {
     const env = harness("**Verdict:** NEEDS DIAGNOSIS");
     let starts = 0;
-    env.deps.worker.requiresAtomicLease = true;
+    env.deps.worker.contractFor = () => ({ lease: "atomic", publication: "worker", scope: "test" });
     env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "policy-error");
@@ -1880,9 +1944,9 @@ describe("loop", () => {
 
   it("serializes concurrent runners before they inspect or dispatch the same ticket", async () => {
     const env = harness("**Verdict:** NEEDS DIAGNOSIS");
-    env.deps.githubRunActive = () => true;
+    env.deps.hostedRunActive = () => true;
     let starts = 0;
-    env.deps.worker.requiresAtomicLease = true;
+    env.deps.worker.contractFor = () => ({ lease: "atomic", publication: "worker", scope: "test" });
     env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
     env.deps.worker.join = async () => ({ status: "running", text: "" });
     let previous = Promise.resolve();
@@ -1901,20 +1965,20 @@ describe("loop", () => {
   it("does not let a lock provider replay its protected callback", async () => {
     const env = harness("**Verdict:** NEEDS DIAGNOSIS");
     let starts = 0;
-    env.deps.worker.requiresAtomicLease = true;
+    env.deps.worker.contractFor = () => ({ lease: "atomic", publication: "worker", scope: "test" });
     env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
     env.deps.worker.join = async () => ({ status: "running", text: "" });
     env.deps.withTicketLock = async (_identifier, run) => { await run(); return run(); };
     await assert.rejects(runTicket(env.deps, ticket()), /callback was invoked more than once/);
     assert.equal(starts, 1);
     const lease = env.deliveryState().markers.find((marker) => marker.kind === "delivery-lease");
-    assert.equal(JSON.parse(lease?.body ?? "{}").cursorRunId, "run-1");
+    assert.equal(JSON.parse(lease?.body ?? "{}").workerRunId, "run-1");
   });
 
   it("rechecks ticket requirements under the lock before dispatching", async () => {
     const env = harness("**Verdict:** NEEDS DIAGNOSIS");
     let starts = 0;
-    env.deps.worker.requiresAtomicLease = true;
+    env.deps.worker.contractFor = () => ({ lease: "atomic", publication: "worker", scope: "test" });
     env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
     env.deps.tracker.get = async () => ticket({ criteriaRevision: "b".repeat(64) });
     env.deps.withTicketLock = async (_identifier, callback) => callback();
@@ -1934,7 +1998,7 @@ describe("loop", () => {
         ? { outcome: "eligible", reasonCode: "approved", reason: "approved" }
         : { outcome: "blocked", reasonCode: "approval-missing", reason: "approval missing" }) };
     };
-    env.deps.worker.requiresAtomicLease = true;
+    env.deps.worker.contractFor = () => ({ lease: "atomic", publication: "worker", scope: "test" });
     env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
     env.deps.tracker.get = async () => ticket({ labels: [] });
     env.deps.withTicketLock = async (_identifier, callback) => callback();
@@ -1960,7 +2024,7 @@ describe("loop", () => {
         ...env.deliveryState(),
         markers: [{
           kind: "delivery-lease",
-          body: JSON.stringify({ schemaVersion: 2, expiresAt: new Date(0).toISOString(), ghaRunId: null, cursorAgentId: null, cursorRunId: "run-9", cursorPhase: "build" }),
+          body: JSON.stringify({ schemaVersion: 3, expiresAt: new Date(0).toISOString(), hostRunId: null, workerRunId: "run-9", workerPhase: "build" }),
           createdAt: new Date(0).toISOString(),
         }],
       });
@@ -1988,7 +2052,7 @@ describe("loop", () => {
       ...env.deliveryState(),
       markers: [{
         kind: "delivery-lease",
-        body: JSON.stringify({ schemaVersion: 2, expiresAt: new Date(0).toISOString(), ghaRunId: null, cursorAgentId: null, cursorRunId: "run-9", cursorPhase: "build" }),
+        body: JSON.stringify({ schemaVersion: 3, expiresAt: new Date(0).toISOString(), hostRunId: null, workerRunId: "run-9", workerPhase: "build" }),
         createdAt: new Date(0).toISOString(),
       }],
     });
@@ -2012,7 +2076,7 @@ describe("loop", () => {
       ...env.deliveryState(),
       markers: [{
         kind: "delivery-lease",
-        body: JSON.stringify({ schemaVersion: 2, expiresAt: new Date(0).toISOString(), ghaRunId: null, cursorAgentId: null, cursorRunId: "run-9", cursorPhase: "ground" }),
+        body: JSON.stringify({ schemaVersion: 3, expiresAt: new Date(0).toISOString(), hostRunId: null, workerRunId: "run-9", workerPhase: "ground" }),
         createdAt: new Date(0).toISOString(),
       }],
     });
@@ -2113,7 +2177,7 @@ describe("loop", () => {
       } });
     const make = () => devinWorker({ api, journal: workerJournal(directory), newId: () => `op-${++ids}`, maxRuntimeMs: 120_000,
       turns: { run: async () => ({ stopReason: "end_turn", output: { text: "test handoff" } }) },
-      finalize: { prompt: "Finalize the existing handoff", schema: { type: "object" } },
+      finalize: "Finalize the existing handoff",
       prepare: async (input) => {
         assert(input.phase && input.criteriaRevision && input.identifier);
         phases.push(input.phase);
@@ -2157,7 +2221,7 @@ describe("loop", () => {
       } });
     env.deps.worker = devinWorker({ api, journal: workerJournal(directory), newId: () => "op-1", maxRuntimeMs: 120_000,
       turns: { run: async () => ({ stopReason: "end_turn", output: { text: BUILDABLE } }) },
-      finalize: { prompt: "Finalize the existing handoff", schema: { type: "object" } },
+      finalize: "Finalize the existing handoff",
       prepare: async (input) => {
         assert(input.phase && input.criteriaRevision && input.identifier);
         return { request: { prompt: input.prompt, repo: "acme/api", profileId: "test", maxAcu: 1, schema: {} },
@@ -2173,7 +2237,7 @@ describe("loop", () => {
       assert.equal(creates, 1);
       assert.equal(env.merged(), false);
       const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
-      assert.equal(JSON.parse(lease?.body ?? "{}").cursorRunId, "op-1");
+      assert.equal(JSON.parse(lease?.body ?? "{}").workerRunId, "op-1");
     } finally { rmSync(directory, { recursive: true, force: true }); }
   });
 
@@ -2199,13 +2263,13 @@ describe("loop", () => {
 
   it("keeps a v2 lease whose Actions run is still live", async () => {
     const env = harness("**Verdict:** NEEDS DIAGNOSIS");
-    env.deps.githubRunActive = () => true;
+    env.deps.hostedRunActive = () => true;
     const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
     await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
       ...env.deliveryState(),
       markers: [{
         kind: "delivery-lease",
-        body: JSON.stringify({ schemaVersion: 2, expiresAt: future, ghaRunId: "42", cursorAgentId: null, cursorRunId: "run-9", cursorPhase: "ground" }),
+        body: JSON.stringify({ schemaVersion: 3, expiresAt: future, hostRunId: "42", workerRunId: "run-9", workerPhase: "ground" }),
         createdAt: new Date(0).toISOString(),
       }],
     });
@@ -3815,7 +3879,7 @@ describe("loop", () => {
     assert.equal(deliveryExitCode(result), 1);
     assert.equal(needsNextPage([result]), false);
     const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
-    assert.equal(JSON.parse(lease?.body ?? "{}").cursorRunId, "run-1");
+    assert.equal(JSON.parse(lease?.body ?? "{}").workerRunId, "run-1");
     env.deps.processAlive = () => false;
     assert.equal((await runTicket(env.deps, ticket())).outcome, "worker-uncertain");
     assert.equal(starts, 1);
@@ -3834,7 +3898,7 @@ describe("loop", () => {
         if (init?.method === "POST") {
           posts++;
           const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
-          assert.equal(JSON.parse(lease?.body ?? "{}").cursorRunId, "request-1");
+          assert.equal(JSON.parse(lease?.body ?? "{}").workerRunId, "request-1");
           throw new Error("lost response with secret");
         }
         return Response.json({ status: "failed", failure: "uncertain" });
@@ -3871,7 +3935,7 @@ describe("loop", () => {
       if (failure === "throw") {
         assert.equal(result.outcome, "worker-uncertain");
         assert.doesNotMatch(result.detail, /secret/);
-        assert.equal(state.cursorRunId, "build-1");
+        assert.equal(state.workerRunId, "build-1");
       } else {
         assert.equal(result.outcome, "worker-failed");
         assert.equal(state.released, true);
@@ -3896,7 +3960,7 @@ describe("loop", () => {
     assert.equal(result.outcome, "worker-uncertain", result.detail);
     assert.equal(needsNextPage([result]), false);
     const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
-    assert.equal(JSON.parse(lease?.body ?? "{}").cursorRunId, "repair-1");
+    assert.equal(JSON.parse(lease?.body ?? "{}").workerRunId, "repair-1");
     assert.equal(env.merged(), false);
   });
 
@@ -3906,7 +3970,7 @@ describe("loop", () => {
     const write = store.writeDeliveryState.bind(store);
     store.writeDeliveryState = async (identifier, state) => {
       const lease = state.markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
-      if (JSON.parse(lease?.body ?? "{}").cursorRunId === "request-1") throw new Error("state unavailable");
+      if (JSON.parse(lease?.body ?? "{}").workerRunId === "request-1") throw new Error("state unavailable");
       await write(identifier, state);
     };
     let posts = 0;
@@ -4729,7 +4793,7 @@ describe("loop", () => {
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "worker-uncertain", result.detail);
     const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
-    assert.equal(JSON.parse(lease?.body ?? "{}").cursorRunId, "heal-1");
+    assert.equal(JSON.parse(lease?.body ?? "{}").workerRunId, "heal-1");
   });
 
   it("requests the runner owner without claiming an edit when that owner waits", async () => {
@@ -5318,7 +5382,7 @@ describe("loop", () => {
     const unlocked = await ready("broken");
     let workerStarts = 0;
     unlocked.env.deps.ownerHeal = undefined;
-    unlocked.env.deps.worker.requiresAtomicLease = true;
+    unlocked.env.deps.worker.contractFor = () => ({ lease: "atomic", publication: "worker", scope: "test" });
     unlocked.env.deps.worker.start = async () => { workerStarts++; return { runId: "unsafe" }; };
     unlocked.env.deps.withTicketLock = async (_identifier, callback) => callback();
     await assert.rejects(ship(unlocked.env.deps, "API-1"), /active atomic ticket lock/);
@@ -5418,7 +5482,7 @@ describe("loop", () => {
       assert.equal(takenLock.runId, "run-b");
 
       delete process.env.DELIVERY_LOOP_RUN_ID;
-      process.env.GITHUB_RUN_ID = "4242";
+      process.env.DELIVERY_LOOP_RUN_ID = "4242";
       const gha = await ready();
       const fromGithub = await ship(gha.env.deps, "API-1");
       assert.equal(fromGithub.exitCode, 0);
@@ -5880,6 +5944,7 @@ function parallelSweep(input: {
   });
   const worker: WorkerAdapter = {
     kind: "http",
+    contractFor: () => ({ lease: "none", publication: "worker", scope: "test" }),
     async start(request) {
       const id = /Ticket ([A-Za-z0-9-]+)/.exec(request.prompt)?.[1]
         ?? /work order for ([A-Za-z0-9-]+)/.exec(request.prompt)?.[1];

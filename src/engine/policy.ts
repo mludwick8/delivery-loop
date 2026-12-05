@@ -4,6 +4,29 @@
  */
 
 import { Read } from "./read.ts";
+import type {
+  CompileProgramResult,
+  DeliveryProgram,
+  ParkMilestoneRule,
+  ProgramBlockedByEdge,
+  ProgramIssue,
+  ProgramMilestoneSnapshot,
+  ProgramPark,
+  ProgramSlice,
+  ProgramSnapshot,
+} from "../adapters/types.ts";
+
+export type {
+  CompileProgramResult,
+  DeliveryProgram,
+  ParkMilestoneRule,
+  ProgramBlockedByEdge,
+  ProgramIssue,
+  ProgramMilestoneSnapshot,
+  ProgramPark,
+  ProgramSlice,
+  ProgramSnapshot,
+} from "../adapters/types.ts";
 
 /** `/sweep` intake — archived mid-states (In Progress, Ready for Dev) are not restored. */
 export const SWEEP_INTAKE_STATES = ["Todo"] as const;
@@ -18,8 +41,8 @@ export function isSweepIntakeState(stateName: string | null | undefined): boolea
 
 /**
  * `blockedBy` is satisfied when the blocker is a delivery/closed terminal.
- * Linear stores the edge as inverse `blocks` (this issue is relatedIssue).
- * Resolved blockers often move to `related` — missing edge also means unblocked.
+ * A tracker may expose the inverse `blocks` edge as a related issue. Resolved
+ * blockers can move to `related`; a missing edge also means unblocked.
  */
 export const GRAPH_UNBLOCKING_STATES = ["Canceled", "Duplicate"] as const;
 
@@ -36,133 +59,9 @@ export function isGraphUnblockingState(
 export type IssueBlocker = {
   identifier: string;
   stateName: string;
-  /** Linear `IssueRelation` id (inverse `blocks`) — required to delete the edge. */
+  /** Tracker relation id for an inverse `blocks` edge, required to delete it. */
   relationId?: string;
 };
-
-export type RelatedTicketKind =
-  | "parent"
-  | "blocked-by"
-  | "blocks"
-  | "related"
-  | "duplicate";
-
-export type RelatedTicket = {
-  identifier: string;
-  title: string;
-  stateName: string;
-  kind: RelatedTicketKind;
-};
-
-function relatedKindFromLinearType(
-  type: string,
-  side: "outgoing" | "inverse",
-): RelatedTicketKind | null {
-  const t = type.trim().toLowerCase();
-  if (t === "blocks") return side === "outgoing" ? "blocks" : null;
-  if (t === "related") return "related";
-  if (t === "duplicate") return "duplicate";
-  return null;
-}
-
-function pushRelated(
-  out: RelatedTicket[],
-  seen: Set<string>,
-  currentId: string,
-  ticket: RelatedTicket,
-): void {
-  const id = ticket.identifier.trim().toUpperCase();
-  if (!id || id === currentId.trim().toUpperCase()) return;
-  const key = `${ticket.kind}:${id}`;
-  if (seen.has(key) || seen.has(`id:${id}`)) return;
-  seen.add(key);
-  seen.add(`id:${id}`);
-  out.push({ ...ticket, identifier: ticket.identifier.trim() });
-}
-
-/** Declared Linear cousins only — not leftover chat from another ticket. */
-export function collectDeclaredRelatedTickets(opts: {
-  currentIssueId: string;
-  parent?: { identifier: string; title?: string | null; stateName: string } | null;
-  blockedBy?: readonly IssueBlocker[];
-  outgoing?: readonly {
-    type: string;
-    relatedIssue?: {
-      identifier: string;
-      title?: string | null;
-      state: { name: string } | null;
-    };
-  }[];
-  inverse?: readonly {
-    type: string;
-    issue?: {
-      identifier: string;
-      title?: string | null;
-      state: { name: string } | null;
-    };
-  }[];
-}): RelatedTicket[] {
-  const current = opts.currentIssueId;
-  const out: RelatedTicket[] = [];
-  const seen = new Set<string>();
-  if (opts.parent?.identifier) {
-    pushRelated(out, seen, current, {
-      identifier: opts.parent.identifier,
-      title: (opts.parent.title ?? "").trim(),
-      stateName: opts.parent.stateName,
-      kind: "parent",
-    });
-  }
-  for (const b of opts.blockedBy ?? []) {
-    pushRelated(out, seen, current, {
-      identifier: b.identifier,
-      title: "",
-      stateName: b.stateName,
-      kind: "blocked-by",
-    });
-  }
-  for (const n of opts.outgoing ?? []) {
-    const kind = relatedKindFromLinearType(n.type, "outgoing");
-    const other = n.relatedIssue;
-    if (!kind || !other?.identifier) continue;
-    pushRelated(out, seen, current, {
-      identifier: other.identifier,
-      title: (other.title ?? "").trim(),
-      stateName: other.state?.name ?? "",
-      kind,
-    });
-  }
-  for (const n of opts.inverse ?? []) {
-    const kind = relatedKindFromLinearType(n.type, "inverse");
-    const other = n.issue;
-    if (!kind || !other?.identifier) continue;
-    pushRelated(out, seen, current, {
-      identifier: other.identifier,
-      title: (other.title ?? "").trim(),
-      stateName: other.state?.name ?? "",
-      kind,
-    });
-  }
-  return out;
-}
-
-export function formatRelatedTicketContext(
-  tickets: readonly RelatedTicket[],
-): string {
-  const header = [
-    "## Related tickets (Linear links — read, do not build)",
-    "These are declared cousins of this issue. Use them as story context. Execute **only this issue**. Do not treat leftover chat from another ticket as relatedness.",
-  ];
-  if (!tickets.length) {
-    return [...header, "(none declared)"].join("\n");
-  }
-  const lines = tickets.map((t) => {
-    const title = t.title.trim() ? ` — ${t.title.trim()}` : "";
-    const state = t.stateName.trim() ? ` (${t.stateName.trim()})` : "";
-    return `- ${t.kind}: ${t.identifier}${title}${state}`;
-  });
-  return [...header, ...lines].join("\n");
-}
 
 export type GraphReadyVerdict = {
   ready: boolean;
@@ -172,8 +71,8 @@ export type GraphReadyVerdict = {
 /**
  * Grounding agents write a one-sentence `**Harness packet:**` on the audit.
  * That line is execution SSOT for this ticket — not a per-project identifier
- * allowlist. The sequencer stays project-agnostic: Linear project + milestones
- * + declared `blockedBy` + parks.
+ * allowlist. The sequencer stays tracker-agnostic: project + milestones +
+ * declared `blockedBy` + parks.
  */
 export function groundingCitedHarnessPacket(
   body: string | null | undefined,
@@ -287,7 +186,7 @@ export type QualityRunLite = {
 };
 
 /**
- * Interpret GitHub Actions runs for a PR/tip SHA.
+ * Interpret hosted CI runs for a PR/tip SHA.
  * Only a workflow named `quality` counts. Another green workflow on the same
  * SHA is not this gate. No quality run yet → pending. Completed non-success → failure.
  */
@@ -336,7 +235,7 @@ export function interpretQualityActions(
 
 /**
  * A pending quality probe that will never start. Polling the same SHA cannot
- * create the Actions run. Distinct from a timeout, a token error, or red CI.
+ * create a quality run. Distinct from a timeout, a token error, or red CI.
  */
 export function qualityRunUnscheduled(detail: string): boolean {
   return /no Actions runs yet|no quality run/i.test(detail);
@@ -498,26 +397,33 @@ export function marketingBeatsReleasedFloor(
 }
 
 
-export type CursorLeasePhase = "ground" | "build" | "cifix" | "owner-heal";
+export type WorkerLeasePhase = "ground" | "build" | "cifix" | "repair" | "owner-heal";
 
 export type DeliveryLeaseStamp = {
   expiresAt: number | null;
-  ghaRunId: string | null;
-  cursorAgentId: string | null;
-  cursorRunId: string | null;
-  cursorPhase: CursorLeasePhase | null;
+  hostRunId: string | null;
+  workerRunId: string | null;
+  workerPhase: WorkerLeasePhase | null;
   criteriaRevision?: string;
   workerIdentity?: string;
+  /** True for an old provider-shaped lease that must be reconciled, never resumed. */
+  legacyProviderShaped?: boolean;
   /** The local process that holds the lease. A dead process on this host no longer holds it. */
   owner: { host: string; pid: number } | null;
 };
 
-const CURSOR_LEASE_PHASES: Record<CursorLeasePhase, true> = { ground: true, build: true, cifix: true, "owner-heal": true };
+const WORKER_LEASE_PHASES: Record<WorkerLeasePhase, true> = {
+  ground: true,
+  build: true,
+  cifix: true,
+  repair: true,
+  "owner-heal": true,
+};
 
-function parseCursorLeasePhase(raw: unknown): CursorLeasePhase | null {
+function parseWorkerLeasePhase(raw: unknown): WorkerLeasePhase | null {
   if (typeof raw !== "string") return null;
   const phase = raw.trim().toLowerCase();
-  return Object.hasOwn(CURSOR_LEASE_PHASES, phase) ? phase as CursorLeasePhase : null;
+  return Object.hasOwn(WORKER_LEASE_PHASES, phase) ? phase as WorkerLeasePhase : null;
 }
 
 function parseLeaseOwner(raw: unknown): DeliveryLeaseStamp["owner"] {
@@ -530,21 +436,47 @@ function parseLeaseOwner(raw: unknown): DeliveryLeaseStamp["owner"] {
 export function parseDeliveryLeaseStamp(body: string): DeliveryLeaseStamp | null {
   try {
     const parsed: unknown = JSON.parse(body);
-    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed) || !("schemaVersion" in parsed) || parsed.schemaVersion !== 2) return null;
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed) || !("schemaVersion" in parsed)) return null;
     if ("released" in parsed && parsed.released === true) return emptyDeliveryLeaseStamp();
     if (!("expiresAt" in parsed) || typeof parsed.expiresAt !== "string") return null;
     const expiresAt = Date.parse(parsed.expiresAt);
     if (!Number.isFinite(expiresAt)) return null;
-    const gha = "ghaRunId" in parsed && typeof parsed.ghaRunId === "string" && /^\d+$/.test(parsed.ghaRunId)
-      ? parsed.ghaRunId
-      : null;
-    const cursorAgent = "cursorAgentId" in parsed && typeof parsed.cursorAgentId === "string" && /^bc-[a-z0-9-]+$/i.test(parsed.cursorAgentId)
-      ? parsed.cursorAgentId
-      : null;
-    const cursorRun = "cursorRunId" in parsed && typeof parsed.cursorRunId === "string" ? parsed.cursorRunId : null;
-    return { expiresAt, ghaRunId: gha, cursorAgentId: cursorAgent, cursorRunId: cursorRun, cursorPhase: "cursorPhase" in parsed ? parseCursorLeasePhase(parsed.cursorPhase) : null, owner: parseLeaseOwner("owner" in parsed ? parsed.owner : null),
-      ...("criteriaRevision" in parsed && typeof parsed.criteriaRevision === "string" && parsed.criteriaRevision ? { criteriaRevision: parsed.criteriaRevision } : {}),
-      ...("workerIdentity" in parsed ? { workerIdentity: typeof parsed.workerIdentity === "string" ? parsed.workerIdentity : "" } : {}) };
+    const host = "hostRunId" in parsed && typeof parsed.hostRunId === "string" && /^\d+$/.test(parsed.hostRunId)
+      ? parsed.hostRunId
+      : "ghaRunId" in parsed && typeof parsed.ghaRunId === "string" && /^\d+$/.test(parsed.ghaRunId)
+        ? parsed.ghaRunId
+        : null;
+    const owner = parseLeaseOwner("owner" in parsed ? parsed.owner : null);
+    const criteriaRevision = "criteriaRevision" in parsed && typeof parsed.criteriaRevision === "string" && parsed.criteriaRevision
+      ? parsed.criteriaRevision
+      : undefined;
+    const workerIdentity = "workerIdentity" in parsed
+      ? typeof parsed.workerIdentity === "string" ? parsed.workerIdentity : ""
+      : undefined;
+    if (parsed.schemaVersion === 2) {
+      // Provider-shaped v2 leases are not resumed. Keep them visible as held so
+      // an upgrade cannot start duplicate remote work.
+      return {
+        ...emptyDeliveryLeaseStamp(),
+        expiresAt,
+        hostRunId: host,
+        owner,
+        legacyProviderShaped: true,
+        ...(criteriaRevision ? { criteriaRevision } : {}),
+        ...(workerIdentity === undefined ? {} : { workerIdentity }),
+      };
+    }
+    if (parsed.schemaVersion !== 3) return null;
+    const workerRun = "workerRunId" in parsed && typeof parsed.workerRunId === "string" ? parsed.workerRunId : null;
+    return {
+      expiresAt,
+      hostRunId: host,
+      workerRunId: workerRun,
+      workerPhase: "workerPhase" in parsed ? parseWorkerLeasePhase(parsed.workerPhase) : null,
+      owner,
+      ...(criteriaRevision ? { criteriaRevision } : {}),
+      ...(workerIdentity === undefined ? {} : { workerIdentity }),
+    };
   } catch {
     return null;
   }
@@ -553,22 +485,20 @@ export function parseDeliveryLeaseStamp(body: string): DeliveryLeaseStamp | null
 export function emptyDeliveryLeaseStamp(): DeliveryLeaseStamp {
   return {
     expiresAt: null,
-    ghaRunId: null,
-    cursorAgentId: null,
-    cursorRunId: null,
-    cursorPhase: null,
+    hostRunId: null,
+    workerRunId: null,
+    workerPhase: null,
     owner: null,
   };
 }
 
-/** Live lease TTL shared by v2 delivery-state markers and agent-run timeouts. */
+/** Live lease TTL shared by delivery-state markers and agent-run timeouts. */
 export const DELIVERY_LEASE_TTL_MS = 2 * 60 * 60 * 1000;
 
 /**
- * One SDK `send` must not outlive the delivery lease we advertised on Linear.
- * This is lease enforcement, not “the log went quiet.” `@cursor/sdk` `wait()`
- * is implemented as drain-the-SSE (`streamPromise`); silence ≠ terminal.
- * Join SSOT is GetRun / `run.status` — see `agent-run-join.ts`.
+ * One worker SDK send must not outlive the delivery lease. This is lease
+ * enforcement, not “the log went quiet”: an SDK wait may drain a stream, and
+ * silence is not terminal. Join authority is the adapter's run status.
  */
 export const AGENT_RUN_HARD_TIMEOUT_MS = DELIVERY_LEASE_TTL_MS;
 
@@ -643,9 +573,9 @@ export function formatGroundingCommentSample(
   ].join("\n");
 }
 
-/** Last v2 lease marker wins; release markers supersede an earlier live lease. */
+/** The last delivery-lease marker wins; release markers supersede an earlier live lease. */
 export function latestDeliveryLeaseStamp(
-  markers: readonly { kind: string; body: string }[],
+  markers: readonly { kind: string; body: string; createdAt?: string }[],
 ): DeliveryLeaseStamp {
   let best = emptyDeliveryLeaseStamp();
   for (const marker of markers) {
@@ -657,7 +587,7 @@ export function latestDeliveryLeaseStamp(
 }
 
 export function latestDeliveryLeaseExpiryMs(
-  markers: readonly { kind: string; body: string }[],
+  markers: readonly { kind: string; body: string; createdAt?: string }[],
 ): number | null {
   return latestDeliveryLeaseStamp(markers).expiresAt;
 }
@@ -721,9 +651,10 @@ export function decidePipelineLeaseAction(input: {
 }
 
 /**
- * Program runner — same ground/build/land factory, a slice cursor instead of
- * “every Todo.” SSOT is a Linear **project**: milestones = slices, issue
- * `blockedBy` = graph, `park:*` labels (+ milestone copy) = parks.
+ * Program runner — same ground/build/land factory with a slice position
+ * instead of “every Todo.” The program source is a tracker project:
+ * milestones = slices, issue `blockedBy` = graph, `park:*` labels (+ milestone
+ * copy) = parks.
  * `--file` JSON is a test/debug escape hatch, not the authoring surface.
  */
 export const PROGRAM_ID_RE = /^[a-z0-9][a-z0-9-]*$/;
@@ -736,7 +667,7 @@ export function programFileRelPath(id: string): string {
       `Invalid program file id "${id}". Use kebab-case [a-z0-9-]+.`,
     );
   }
-  return `.cursor/dispatch/fixtures/programs/${n}.json`;
+  return `.delivery-loop/programs/${n}.json`;
 }
 
 export function slugifyProgramId(name: string): string {
@@ -750,70 +681,6 @@ export function slugifyProgramId(name: string): string {
   }
   return s;
 }
-
-/** Opaque gate — not a harness enum of product domains. */
-export type ProgramPark = {
-  kind: string;
-  before: "ship" | "intake";
-};
-
-export type ProgramBlockedByEdge = {
-  blocker: string;
-  relationId: string;
-};
-
-export type ProgramIssue = {
-  id: string;
-  blockedBy: string[];
-  /** Present when compiled from Linear — used to prune stale fill edges. */
-  blockedByRelations?: ProgramBlockedByEdge[];
-};
-
-export type ProgramSlice = {
-  id: string;
-  title: string;
-  /** How far the factory may go unattended for this slice. */
-  afkTo: "complete" | "none";
-  intake: "auto" | "park";
-  park: ProgramPark[];
-  issues: ProgramIssue[];
-};
-
-export type DeliveryProgram = {
-  id: string;
-  spec: string;
-  projectName: string | null;
-  slices: ProgramSlice[];
-};
-
-export type LinearProgramMilestoneSnapshot = {
-  id: string;
-  name: string;
-  description: string | null;
-  sortOrder: number;
-};
-
-export type LinearProgramIssueSnapshot = {
-  identifier: string;
-  stateName: string;
-  labels: string[];
-  milestoneId: string | null;
-  blockedBy: IssueBlocker[];
-};
-
-export type LinearProgramSnapshot = {
-  projectId: string;
-  projectName: string;
-  projectUrl: string;
-  milestones: LinearProgramMilestoneSnapshot[];
-  issues: LinearProgramIssueSnapshot[];
-};
-
-export type CompileProgramResult = {
-  program: DeliveryProgram;
-  states: Record<string, string>;
-  warnings: string[];
-};
 
 const PARK_LABEL_RE =
   /^park:(?:(ship|intake):)?([a-z0-9][a-z0-9-]*)$/i;
@@ -860,13 +727,6 @@ export function shouldSkipProgramMilestone(name: string): boolean {
   return false;
 }
 
-export type ParkMilestoneRule = {
-  match: string;
-  kind: string;
-  /** `name` matches the milestone title. `text` matches the title and description. */
-  where?: "name" | "text";
-};
-
 function milestoneRuleHits(match: string, hay: string): boolean {
   const words = match
     .trim()
@@ -910,8 +770,8 @@ export function parseStageRank(name: string): number | null {
 }
 
 export function compareProgramMilestones(
-  a: LinearProgramMilestoneSnapshot,
-  b: LinearProgramMilestoneSnapshot,
+  a: ProgramMilestoneSnapshot,
+  b: ProgramMilestoneSnapshot,
 ): number {
   const ra = parseStageRank(a.name);
   const rb = parseStageRank(b.name);
@@ -922,7 +782,7 @@ export function compareProgramMilestones(
   return a.name.localeCompare(b.name);
 }
 
-function sliceIdFromMilestone(
+export function sliceIdFromMilestone(
   name: string,
   milestoneId: string,
   used: Set<string>,
@@ -941,101 +801,6 @@ function sliceIdFromMilestone(
   }
   used.add(id);
   return id;
-}
-
-export function compileDeliveryProgramFromLinear(
-  snap: LinearProgramSnapshot,
-  parkRules: readonly ParkMilestoneRule[] = [],
-): CompileProgramResult {
-  const warnings: string[] = [];
-  const ordered = [...snap.milestones].sort(compareProgramMilestones);
-  const skipped = ordered.filter((m) => shouldSkipProgramMilestone(m.name));
-  const kept = ordered.filter((m) => !shouldSkipProgramMilestone(m.name));
-  const keptIds = new Set(kept.map((m) => m.id));
-  const skippedIds = new Set(skipped.map((m) => m.id));
-
-  for (const m of skipped) {
-    const n = snap.issues.filter((i) => i.milestoneId === m.id).length;
-    warnings.push(
-      `Skipped milestone "${m.name}" (${n} issue${n === 1 ? "" : "s"})`,
-    );
-  }
-
-  const unscheduled = snap.issues.filter(
-    (i) => !i.milestoneId || (!keptIds.has(i.milestoneId) && !skippedIds.has(i.milestoneId)),
-  );
-  const skippedIssues = snap.issues.filter(
-    (i) => i.milestoneId !== null && skippedIds.has(i.milestoneId),
-  );
-  if (unscheduled.length) {
-    warnings.push(
-      `${unscheduled.length} issue(s) have no project milestone — excluded from AFK`,
-    );
-  }
-
-  const usedIds = new Set<string>();
-  const slices: ProgramSlice[] = kept.map((m) => {
-    const issues = snap.issues
-      .filter((i) => i.milestoneId === m.id)
-      .map((i) => {
-        const blockedBy = i.blockedBy.map((b) => b.identifier.toUpperCase());
-        const blockedByRelations = i.blockedBy
-          .filter((b) => (b.relationId ?? "").trim())
-          .map((b) => ({
-            blocker: b.identifier.toUpperCase(),
-            relationId: (b.relationId ?? "").trim(),
-          }));
-        return {
-          id: i.identifier.toUpperCase(),
-          blockedBy,
-          ...(blockedByRelations.length ? { blockedByRelations } : {}),
-        };
-      });
-    const issueParks = mergeProgramParks(
-      ...snap.issues
-        .filter((i) => i.milestoneId === m.id)
-        .map((i) => parseParkLabels(i.labels)),
-    );
-    const park = mergeProgramParks(
-      parksFromMilestoneCopy(m.name, m.description, parkRules),
-      issueParks,
-    );
-    const intakePark = park.some((p) => p.before === "intake");
-    return {
-      id: sliceIdFromMilestone(m.name, m.id, usedIds),
-      title: m.name,
-      afkTo: intakePark ? "none" : "complete",
-      intake: intakePark ? "park" : "auto",
-      park,
-      issues,
-    };
-  });
-
-  const states: Record<string, string> = {};
-  for (const i of snap.issues) {
-    states[i.identifier.toUpperCase()] = i.stateName;
-    for (const b of i.blockedBy) {
-      const id = b.identifier.toUpperCase();
-      if (!states[id]) states[id] = b.stateName;
-    }
-  }
-
-  if (kept.length === 0) {
-    warnings.push(
-      `Linear project "${snap.projectName}" has no usable milestones (legacy/do-not-use skipped, ${skippedIssues.length} parked there)`,
-    );
-  }
-
-  return {
-    program: {
-      id: slugifyProgramId(snap.projectName),
-      spec: snap.projectUrl,
-      projectName: snap.projectName,
-      slices,
-    },
-    states,
-    warnings,
-  };
 }
 
 /** Do not Todo tickets that are already intake or delivery-terminal. */
@@ -1097,10 +862,11 @@ export function normalizeProgramStates(
 
 /**
  * A slice is complete when every remaining ticket is terminal or held-off
- * (packet-cited NEEDS RESCOPE). Unparked AFK work keeps the cursor even
- * when those tickets still wait on a declared `blockedBy` (including a park).
- * Identifier-fill edges must not complete the slice by hiding independent
- * tickets behind a park. Parked-intake slices are never the cursor.
+ * (packet-cited NEEDS RESCOPE). Unparked AFK work keeps the current position
+ * even when those tickets still wait on a declared `blockedBy` (including a
+ * park). Identifier-fill edges must not complete the slice by hiding
+ * independent tickets behind a park. Parked-intake slices never hold the
+ * current position.
  */
 export function sliceIsComplete(
   slice: ProgramSlice,
@@ -1134,20 +900,20 @@ export function currentProgramSlice(
   );
 }
 
-export type ProgramCursorKind = "slice" | "empty-bag" | "complete";
+export type ProgramPositionKind = "slice" | "empty-bag" | "complete";
 
-export type ProgramCursorVerdict =
+export type ProgramPositionVerdict =
   | { kind: "slice"; slice: ProgramSlice }
   | { kind: "empty-bag" }
   | { kind: "complete" };
 
 /** Parks + dependents of parks are not AFK. That is not the same as Done. */
-export function describeProgramCursor(
+export function describeProgramPosition(
   program: DeliveryProgram,
   states: Readonly<Record<string, string | undefined>>,
   heldOff: ReadonlySet<string> = new Set(),
   board?: ProgramBoard,
-): ProgramCursorVerdict {
+): ProgramPositionVerdict {
   const slice = currentProgramSlice(program, states, heldOff, board);
   if (slice) return { kind: "slice", slice };
   const s = normalizeProgramStates(states);
@@ -1183,7 +949,7 @@ export function programIntakeAllowed(slice: ProgramSlice): {
   return { ok: true, reason: null };
 }
 
-/** Program-graph ready: slice membership + compiled `blockedBy` (from Linear). */
+/** Program-graph ready: slice membership + compiled `blockedBy`. */
 export function evaluateProgramIssueReady(
   identifier: string,
   slice: ProgramSlice,
@@ -1274,7 +1040,7 @@ export function formatDeliveryProgramContext(opts: {
   program: DeliveryProgram;
   states: Readonly<Record<string, string | undefined>>;
   heldOff?: ReadonlySet<string>;
-  cursorSliceId?: string | null;
+  activeSliceId?: string | null;
   currentIssueId?: string | null;
   board?: ProgramBoard;
 }): string {
@@ -1292,17 +1058,17 @@ export function formatDeliveryProgramContext(opts: {
   const lines: string[] = [
     "## Delivery program (full project)",
     `Project: ${opts.program.projectName ?? opts.program.id}`,
-    `Cursor slice: ${opts.cursorSliceId ?? "(none)"}`,
+    `Active slice: ${opts.activeSliceId ?? "(none)"}`,
     `This snapshot is **context for every sibling**, including ${named} and held-off. Execute **only this issue**. Do not Todo or implement siblings.`,
     "If a later-stage ticket is already delivered, extend those primitives — do not fork a parallel path for the same behavior.",
     "Re-ground when the latest audit lacks **Program graph:** — unchanged description is not a skip.",
-    "Linear ticket text is **product intent**, not a closed spec. Engineering owns closed defaults: BUILDABLE the smallest safe change from current code and documented invariants. Write `**Harness packet:**` (one sentence) on the audit. Do not wait for a PM rewrite.",
+    "Tracker ticket text is **product intent**, not a closed spec. Engineering owns closed defaults: BUILDABLE the smallest safe change from current code and documented invariants. Write `**Harness packet:**` (one sentence) on the audit. Do not wait for a PM rewrite.",
     `Smallest safe change does not leave other callers of the same primitive on the old behavior. Inventory remaining same-behavior callers (or name a category exclusion with a path). Sweep completes engineering e2e; product uses ${complete} and files a new ticket. Do not park leftover callers in Recommendations. Do not rely on a second ground after land.`,
     `NEEDS RESCOPE without that line is a retry, not a park. NEEDS RESCOPE after a cited harness packet means no safe default — ${hold}. WRONG DIAGNOSIS parks to Canceled. Phase parks and real \`blockedBy\` still bind.`,
     "",
   ];
   for (const sl of opts.program.slices) {
-    const mark = sl.id === opts.cursorSliceId ? " [cursor]" : "";
+    const mark = sl.id === opts.activeSliceId ? " [active]" : "";
     lines.push(
       `### ${sl.id}${mark} intake=${sl.intake} afkTo=${sl.afkTo}`,
     );
@@ -1562,81 +1328,17 @@ export function capProgramWip<T extends { identifier: string }>(
     .slice(0, Math.max(0, wip));
 }
 
-/** Statuses worth one recreate. A capacity refusal is not one of them. */
-const RETRIABLE_AGENT_RUN_STATUSES = new Set([
-  "error",
-  "cancelled",
-  "startup_error",
-]);
-
-/**
- * Cursor refused to start an agent because the account spend limit, included
- * usage, or prepaid balance is exhausted. Retrying the same key cannot succeed.
- * A rate limit, an authentication failure, and a network failure stay false.
- */
-export function isAgentCapacityRefusal(
-  notes: string | null | undefined,
-): boolean {
-  const n = (notes ?? "").toLowerCase();
-  return (
-    n.includes("usage_limit_exceeded") ||
-    n.includes("usage-based pricing") ||
-    n.includes("on-demand usage") ||
-    n.includes("hard limit") ||
-    n.includes("spend limit") ||
-    n.includes("prepaid balance")
-  );
-}
-
-export function shouldRetryAgentRun(input: {
-  status: string;
-  notes?: string | null;
-}): boolean {
-  if (isAgentCapacityRefusal(input.notes)) return false;
-  return RETRIABLE_AGENT_RUN_STATUSES.has(input.status);
-}
-
-/**
- * Primary key, then one fallback. Blanks and duplicates drop out so a missing
- * fallback is a one-key list and a copied primary cannot switch to itself.
- */
-export function orderedCursorApiKeys(
-  primary: string | null | undefined,
-  fallback: string | null | undefined,
-): string[] {
-  const keys: string[] = [];
-  for (const raw of [primary, fallback]) {
-    const key = (raw ?? "").trim();
-    if (!key || keys.includes(key)) continue;
-    keys.push(key);
-  }
-  return keys;
-}
-
-/**
- * Sweep and dispatch cloud agents. Medium effort, standard 256k context.
- * Fast stays off: it bills at twice the standard token rate.
- */
-export const HARNESS_AGENT_MODEL = {
-  id: "grok-4.7",
-  params: [
-    { id: "context", value: "256k" },
-    { id: "reasoning_effort", value: "medium" },
-    { id: "fast", value: "false" },
-  ],
-} as const;
-
-/** GitHub-hosted job max (`timeout-minutes: 360`). Larger runners do not extend this. */
-export const GHA_HOSTED_PAGE_BUDGET_MINUTES = 360;
+/** Hosted CI job max (`timeout-minutes: 360`). Larger runners do not extend this. */
+export const HOSTED_CI_PAGE_BUDGET_MINUTES = 360;
 
 /**
  * Do not start another ticket/wave when less than this remains on the page.
  * Finish the current ticket; the chain job starts page N+1.
  */
-export const GHA_PAGE_RESERVE_MINUTES = 45;
+export const HOSTED_CI_PAGE_RESERVE_MINUTES = 45;
 
 /** Treat cancelled/failure as the 6h cap when the job ran at least this fraction of the budget. */
-export const GHA_PAGE_TIMEOUT_FRACTION = 0.9;
+export const HOSTED_CI_PAGE_TIMEOUT_FRACTION = 0.9;
 
 export type DeliveryPageChainDecision = {
   chain: boolean;
@@ -1644,7 +1346,7 @@ export type DeliveryPageChainDecision = {
 };
 
 /**
- * Continue-as-new for the GHA parent. Chain when this page hit the hosted
+ * Continue-as-new for the hosted parent. Chain when this page hit the hosted
  * cap (or stopped itself for the 45m reserve). Do not chain a short cancel
  * (human stop) or when another parent is already live (queued successor /
  * kicker race).
@@ -1669,10 +1371,10 @@ export function shouldChainDeliveryPage(input: {
     return { chain: true, reason: "explicit-page-budget" };
   }
   const budgetMs =
-    (input.budgetMinutes ?? GHA_HOSTED_PAGE_BUDGET_MINUTES) * 60_000;
+    (input.budgetMinutes ?? HOSTED_CI_PAGE_BUDGET_MINUTES) * 60_000;
   const long =
     input.durationMs >=
-    budgetMs * (input.timeoutFraction ?? GHA_PAGE_TIMEOUT_FRACTION);
+    budgetMs * (input.timeoutFraction ?? HOSTED_CI_PAGE_TIMEOUT_FRACTION);
   const result = input.parentResult.trim().toLowerCase();
   if (result === "timed_out") {
     return { chain: true, reason: "timed_out" };
@@ -1695,7 +1397,7 @@ export function pageBudgetRemainingMs(input: {
     return null;
   }
   const budget =
-    (input.budgetMinutes ?? GHA_HOSTED_PAGE_BUDGET_MINUTES) * 60_000;
+    (input.budgetMinutes ?? HOSTED_CI_PAGE_BUDGET_MINUTES) * 60_000;
   return budget - (input.nowMs - input.startedAtMs);
 }
 
@@ -1705,6 +1407,6 @@ export function shouldStopForPageReserve(input: {
 }): boolean {
   if (input.remainingMs == null) return false;
   const reserve =
-    (input.reserveMinutes ?? GHA_PAGE_RESERVE_MINUTES) * 60_000;
+    (input.reserveMinutes ?? HOSTED_CI_PAGE_RESERVE_MINUTES) * 60_000;
   return input.remainingMs <= reserve;
 }

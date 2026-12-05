@@ -3,7 +3,7 @@ import { parse } from "yaml";
 
 import { Read } from "../engine/read.ts";
 
-import { GHA_HOSTED_PAGE_BUDGET_MINUTES } from "../engine/linear-harness-policy.ts";
+import { HOSTED_CI_PAGE_BUDGET_MINUTES } from "../engine/policy.ts";
 import { journeySpecPattern } from "../../scripts/journey-proof.mjs";
 import type { ServiceSpec } from "../engine/services.ts";
 /** Writes to `repos` are refused unless the token's GitHub login is `login`. */
@@ -71,7 +71,7 @@ export const DEFAULT_WORKER_HTTP_POLL_MS = 15_000;
 export const DEFAULT_WORKER_HTTP_MAX_WAIT_MS = 60 * 60 * 1000;
 
 /** Hosted job budget. `workerHttp.maxWaitMs` cannot exceed this. */
-export const WORKER_HTTP_JOB_BUDGET_MS = GHA_HOSTED_PAGE_BUDGET_MINUTES * 60_000;
+export const WORKER_HTTP_JOB_BUDGET_MS = HOSTED_CI_PAGE_BUDGET_MINUTES * 60_000;
 
 /** Header name to an env var, or the source `mint` or `gh-token`. Values are not secrets. */
 export type WorkerHttpHeaders = Record<string, string>;
@@ -249,7 +249,8 @@ export type ProjectPack = {
   runner?: RunnerKind;
   /**
    * `mint` uses `DELIVERY_LOOP_GITHUB_MINT` for every forge call and worker request.
-   * Absent keeps the forge token for calls other than check-runs.
+   * Without it, ordinary forge calls keep the forge token; check-run, worker
+   * file/issue, and explicitly `mint`-sourced calls still use the mint command.
    */
   identity?: "mint";
   /** owner/repo used when the tracker is GitHub Issues. */

@@ -131,6 +131,9 @@ export function devinWorker(options: {
     return finalityPrompt(await options.finalize(input));
   };
 
+  const finalityId = (operationId: string) => `${operationId}-final2`;
+  const legacyFinalityId = (operationId: string) => `${operationId}-final`;
+
   const finalizeSession = async (input: {
     operationId: string;
     binding: Binding;
@@ -139,7 +142,7 @@ export function devinWorker(options: {
     allowNew: boolean;
   }): Promise<{ ok: true; session: DevinSession } | { ok: false; result: WorkerResult }> => {
     const { operationId, binding, operationBinding, session, allowNew } = input;
-    const id = `${operationId}-final`;
+    const id = finalityId(operationId);
     const storedSession = (saved: { remoteId: string; binding?: string; output?: string }) => {
       if (saved.remoteId !== session.id || saved.binding !== operationBinding || saved.output === undefined) {
         return { ok: false as const, result: { status: "failed" as const, failure: "uncertain" as const,
@@ -218,9 +221,19 @@ export function devinWorker(options: {
     return { ok: true, session: { ...session, structuredOutput: handoff } };
   };
 
-  const finalizationState = (operationId: string): "missing" | "unknown" | "bound" => {
-    try { return options.journal.lookup(`${operationId}-final`).state; }
-    catch (error) {
+  const finalizationState = (operationId: string): "missing" | "legacy" | "unknown" | "bound" => {
+    try {
+      return options.journal.lookup(finalityId(operationId)).state;
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+    }
+    try {
+      options.journal.lookup(legacyFinalityId(operationId));
+      // The pre-snapshot protocol journaled the finality turn's own output.
+      // It cannot prove the handoff was captured before finality, so an
+      // upgrade must reconcile it rather than silently reusing it.
+      return "legacy";
+    } catch (error) {
       if (error instanceof Error && "code" in error && error.code === "ENOENT") return "missing";
       throw error;
     }
@@ -289,6 +302,9 @@ export function devinWorker(options: {
         return { status: "failed", failure: "uncertain", text: "Devin operation deadline expired; reconcile the session" };
       }
       const finalization = finalizationState(id);
+      if (finalization === "legacy") {
+        return { status: "failed", failure: "uncertain", text: "Devin legacy finalization requires reconciliation" };
+      }
       if (finalization === "unknown") {
         return { status: "failed", failure: "uncertain", text: "Devin finalization outcome is unknown; reconcile the session" };
       }

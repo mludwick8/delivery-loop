@@ -546,6 +546,40 @@ it("fails closed without pre-finality structured output and never starts a nativ
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
+it("rejects a pre-snapshot finalization journal instead of reusing it", async () => {
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), "devin-legacy-finality-")));
+  let turns = 0;
+  let accepted = 0;
+  let reads = 0;
+  const api = devinApi({ baseUrl: "https://devin.example", organization: "org-1", token: "test", timeoutMs: 1000,
+    fetch: async (_url, init) => { if (init?.method !== "POST") reads++; return Response.json({ session_id: "session-1", status: "running", status_detail: "finished", child_session_ids: [],
+      security_profile: { selection: "profile", profile_id: "p" }, acus_consumed: 0.1, structured_output: { text: "handoff" } }); } });
+  const input = { prompt: "ground", repoUrl: "https://github.com/acme/repo", baseRef: "main", phase: "ground" as const,
+    criteriaRevision: "r1", identifier: "TEST-1", onDispatch: async () => {} };
+  const journal = workerJournal(directory);
+  const worker = devinWorker({ api, journal, newId: () => "op-1", maxRuntimeMs: 1000, nowMs: () => 1000,
+    turns: { run: async () => { turns++; return { stopReason: "end_turn" }; } },
+    finalize: "Finalize the existing handoff",
+    prepare: async () => ({ request: { prompt: input.prompt, repo: "acme/repo", profileId: "p", schema: {} },
+      binding: { repoUrl: input.repoUrl, baseRef: input.baseRef, baseSha: "a".repeat(40), revision: input.criteriaRevision,
+        identifier: input.identifier, phase: input.phase, actor: "runner", deadline: 2000,
+        profileId: "p", providerRepo: "acme/repo", maxRuntimeMs: 1000 } }),
+    accept: async () => { accepted++; return { status: "finished", text: "handoff" }; },
+  });
+  try {
+    const run = await worker.start(input);
+    const saved = journal.lookup(run.runId);
+    assert.equal(saved.state, "bound");
+    journal.reserve(`${run.runId}-final`, "a".repeat(64), saved.binding);
+    const result = await worker.join(run.runId, { criteriaRevision: input.criteriaRevision, identifier: input.identifier });
+    assert.equal(result.failure, "uncertain");
+    assert.match(result.text, /legacy finalization requires reconciliation/);
+    assert.equal(turns, 0);
+    assert.equal(reads, 0);
+    assert.equal(accepted, 0);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
 it("does not retry a failed native finality turn through another transport", async () => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), "devin-finality-sdk-error-")));
   let turns = 0;

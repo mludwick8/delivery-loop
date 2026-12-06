@@ -1,4 +1,5 @@
 import { existsSync, readFileSync } from "node:fs";
+import "../adapters/credential-vocabulary.ts";
 import { join } from "node:path";
 
 import type { DesignCheckProbe, FetchLike, Ticket } from "../adapters/types.ts";

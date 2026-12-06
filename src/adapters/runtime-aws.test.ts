@@ -11,7 +11,7 @@ import {
   resetAwsRoleMemory,
   roleArnFromAssumedArn,
   type AwsRunner,
-} from "./aws-session.ts";
+} from "./runtime-aws.ts";
 
 const expired = new Error("expired");
 (expired as Error & { stderr: string }).stderr =
@@ -218,11 +218,15 @@ describe("aws session", () => {
     assert.equal(input.WebIdentityToken, "header.payload.sig");
   });
 
-  it("renews the session before a stage command copies it", () => {
-    const loop = readFileSync(new URL("./loop.ts", import.meta.url), "utf8");
+  it("renews the selected runtime before a stage command copies it", () => {
+    const loop = readFileSync(new URL("../engine/loop.ts", import.meta.url), "utf8");
     const stage = loop.slice(loop.indexOf("async function runStageCommand"), loop.indexOf("async function blockTimedOutStage"));
-    assert.ok(stage.indexOf("await ensureAwsSession(process.env)") < stage.indexOf("commandEnvironment(deps.pack, true)"));
+    assert.ok(
+      stage.indexOf("await deps.runtime?.refreshEnvironment?.(process.env)") <
+        stage.indexOf("commandEnvironmentFor(deps, true)"),
+    );
     const main = readFileSync(new URL("../cli/main.ts", import.meta.url), "utf8");
-    assert.equal(main.split("await ensureAwsSession(process.env)").length - 1, 2);
+    assert.equal(main.includes("ensureAwsSession"), false);
+    assert.equal(main.split("runtime?.refreshEnvironment?.(process.env)").length - 1, 2);
   });
 });

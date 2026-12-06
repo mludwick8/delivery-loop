@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import "./credential-vocabulary.ts";
 
 import { credentialFetch, noteCredential, type CredentialNoteFn, type CredentialReacquire } from "../engine/credential-log.ts";
 import { liveCredential, reacquireEnv } from "../engine/credentials.ts";
@@ -306,8 +307,15 @@ export function httpWorker(opts: {
   const note = opts.credentialNote;
   const scope = createHash("sha256").update(JSON.stringify({ startUrl: opts.startUrl ?? null,
     statusUrl: opts.statusUrl ?? null, statusStore: opts.statusStore ?? null, request: opts.request ?? null })).digest("hex");
+  const headerEnvNames = [
+    ...Object.values(opts.startHeaders ?? {}),
+    ...Object.values(opts.statusHeaders ?? {}),
+  ].filter((source) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(source));
   return {
     kind: "http",
+    credentialEnvironment: {
+      excludeNames: ["WORKER_HTTP_TOKEN", ...headerEnvNames],
+    },
     contractFor: () => ({ lease: "none", publication: "worker", scope }),
     async start(input: WorkerStart) {
       if (input.phase !== undefined && !["ground", "build", "owner-heal", "repair"].includes(input.phase)) {
@@ -521,6 +529,9 @@ export function copilotWorker(opts: {
   })).digest("hex");
   return {
     kind: "copilot",
+    credentialEnvironment: {
+      deploymentNames: ["GH_TOKEN", "GITHUB_TOKEN"],
+    },
     contractFor: () => ({ lease: "none", publication: "worker", scope }),
     async start(input) {
       const response = await credentialFetch(
@@ -595,6 +606,9 @@ export function codexWorker(opts: { apiKey: string; fetch?: FetchLike }): Worker
   })).digest("hex");
   return {
     kind: "codex",
+    credentialEnvironment: {
+      excludeNames: ["OPENAI_API_KEY"],
+    },
     contractFor: () => ({ lease: "none", publication: "worker", scope }),
     async start(input) {
       const response = await credentialFetch("codex", "codex", () =>
@@ -672,6 +686,9 @@ export function claudeWorker(opts: { apiKey: string; fetch?: FetchLike }): Worke
   })).digest("hex");
   return {
     kind: "claude",
+    credentialEnvironment: {
+      excludeNames: ["ANTHROPIC_API_KEY"],
+    },
     contractFor: () => ({ lease: "none", publication: "worker", scope }),
     async start(input) {
       const response = await credentialFetch("claude", "claude", () =>
@@ -879,6 +896,8 @@ export function cursorWorker(opts: {
   log?: (line: string) => void;
   credentialNote?: CredentialNoteFn;
   sleep?: (ms: number) => Promise<void>;
+  /** Env names that hold the cursor key slots when the pack renamed them. */
+  credentialEnvNames?: readonly string[];
 }): WorkerAdapter {
   const live = new Map<string, CursorLiveRun>();
   const slots = (opts.slots ?? cursorKeySlots(opts.apiKey, undefined)).slice(0, 2);
@@ -892,6 +911,13 @@ export function cursorWorker(opts: {
   })).digest("hex");
   return {
     kind: "cursor",
+    credentialEnvironment: {
+      excludeNames:
+        opts.credentialEnvNames ?? [
+          "CURSOR_API_KEY",
+          "CURSOR_API_KEY_FALLBACK",
+        ],
+    },
     contractFor: () => ({ lease: "none", publication: "worker", scope }),
     resumeRun(leaseId) {
       return JSON.stringify({ agentId: leaseId, runId: leaseId, status: "running" });

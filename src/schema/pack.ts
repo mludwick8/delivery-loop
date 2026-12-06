@@ -50,7 +50,7 @@ export type InvariantHeading = {
 export type TrackerKind = "linear" | "github" | "jira";
 
 /** Who edits the code. The runner starts this and waits. */
-export type WorkerKind = "cursor" | "claude" | "codex" | "copilot" | "http";
+export type WorkerKind = "cursor" | "claude" | "codex" | "copilot" | "http" | "devin";
 
 /** Env var names for the cursor worker. The values are not stored in the pack. */
 export type WorkerKeys = {
@@ -148,8 +148,11 @@ export type CheckKind = "workflow" | "command";
  */
 export type RunnerKind = "gha" | "local";
 
+/** Runtime connector id. Adapter wiring resolves this; the engine never names a cloud. */
+export type RuntimeKind = string;
+
 const TRACKERS: readonly TrackerKind[] = ["linear", "github", "jira"];
-const WORKERS: readonly WorkerKind[] = ["cursor", "claude", "codex", "copilot", "http"];
+const WORKERS: readonly WorkerKind[] = ["cursor", "claude", "codex", "copilot", "http", "devin"];
 const FORGES: readonly ForgeKind[] = ["github", "git"];
 const CHECKS: readonly CheckKind[] = ["workflow", "command"];
 const RUNNERS: readonly RunnerKind[] = ["gha", "local"];
@@ -247,6 +250,11 @@ export type ProjectPack = {
   check?: CheckKind;
   /** What executes the loop. `gha` dispatches GitHub Actions. `local` runs here. */
   runner?: RunnerKind;
+  /**
+   * Cloud/runtime connector id, resolved by adapter wiring. The generic engine
+   * receives only the resulting RuntimeConnector capabilities.
+   */
+  runtime?: RuntimeKind;
   /**
    * `mint` uses `DELIVERY_LOOP_GITHUB_MINT` for every forge call and worker request.
    * Without it, ordinary forge calls keep the forge token; check-run, worker
@@ -464,7 +472,7 @@ export function loadPack(path: string): ProjectPack {
     throw new Error(`${path} tracker must be linear, github, or jira`);
   }
   if (!WORKERS.includes(raw.worker)) {
-    throw new Error(`${path} worker must be cursor, claude, codex, copilot, or http`);
+    throw new Error(`${path} worker must be cursor, claude, codex, copilot, http, or devin`);
   }
   if (raw.tracker === "jira") raw.jira = loadJira(raw.jira, path);
   if (!raw.eligibility) throw new Error(`${path} needs an explicit eligibility choice`);
@@ -501,6 +509,11 @@ export function loadPack(path: string): ProjectPack {
   const runner = loadRunner(legacy.runner, path);
   raw.runner = runner.runner;
   raw.identity = runner.identity;
+  if (raw.runtime !== undefined) {
+    if (typeof raw.runtime !== "string" || !/^[a-z][a-z0-9-]{0,39}$/.test(raw.runtime)) {
+      throw new Error(`${path} runtime must be a connector id`);
+    }
+  }
   if (!FORGES.includes(raw.forge)) throw new Error(`${path} forge must be github or git`);
   if (!CHECKS.includes(raw.check)) throw new Error(`${path} check must be workflow or command`);
   if (raw.check === "workflow" && raw.forge !== "github") {

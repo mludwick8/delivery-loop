@@ -24,6 +24,6 @@ describe("sweep result contract", () => {
     assert.equal(sweepStatus([{ outcome: "worker-uncertain" }]), "blocked");
     assert.equal(sweepStatus([{ outcome: "worker-failed" }]), "blocked");
     assert.equal(sweepStatus([{ outcome: "landed" }]), "completed");
-    assert.equal(sweepStatus([]), "failed");
+    assert.equal(sweepStatus([]), "completed");
   });
 });

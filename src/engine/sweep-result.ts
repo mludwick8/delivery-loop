@@ -50,7 +50,8 @@ export function sweepNeedsAnotherPass(results: readonly SweepTicketResult[] | nu
 }
 
 export function sweepStatus(results: readonly SweepTicketResult[] | null): SweepStatus {
-  if (!Array.isArray(results) || results.length === 0) return "failed";
+  if (!Array.isArray(results)) return "failed";
+  if (results.length === 0) return "completed";
   if (results.some((result) => result.outcome === "worker-uncertain")) return "blocked";
   if (
     results.some(

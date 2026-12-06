@@ -1,21 +1,17 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { hostname, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, it } from "node:test";
+import { describe, it } from "node:test";
 
-import type { DeliveryState, ForgeAdapter, Ticket, TrackerAdapter, WorkerAdapter } from "../adapters/types.ts";
-import { compileDeliveryProgramFromLinear } from "../adapters/linear-program.ts";
-import { httpWorker } from "../adapters/workers.ts";
-import { devinApi } from "../adapters/devin-api.ts";
-import { devinWorker } from "../adapters/devin-worker.ts";
-import { workerJournal } from "../adapters/worker-journal.ts";
+import type { DeliveryState, ForgeAdapter, LinearProgramTracker, Ticket, TrackerAdapter, WorkerAdapter } from "../adapters/types.ts";
 import type { ContractEdge, ProjectPack, PromotionStage, RepoSpec } from "../schema/pack.ts";
-import type { CompileProgramResult } from "./policy.ts";
+import type { CompileProgramResult } from "./linear-harness-policy.ts";
 import { proofLinesFor } from "../../scripts/journey-proof.mjs";
+import { handoffText, type HandoffDraft, type JourneyProof } from "./packet.ts";
 import { gitAskpassPath } from "./credentials.ts";
-import { auditEligibility, candidateFetchEnvironment, ciFixLimit, deleteLandedBranches, deliver, deliveryExitCode, formatTicketProgress, repoCheckoutDir, runTicket, ship, shipSweep, sortByPack, sweep, needsNextPage, stageCommandFailure, type LoopDeps, type StageVerifyInput } from "./loop.ts";
+import { auditEligibility, candidateFetchEnvironment, ciFixLimit, deliver, deliveryExitCode, formatTicketProgress, repoCheckoutDir, runTicket, ship, shipSweep, sortByPack, sweep, needsNextPage, stageCommandFailure, type LoopDeps, type StageVerifyInput } from "./loop.ts";
 import { classifyQualityCause } from "./quality-cause.ts";
 
 const pack: ProjectPack = {
@@ -88,24 +84,20 @@ function harness(text: string, opts?: { quality?: "success" | "failure" | "pendi
       },
     },
   };
-  let workerPrompt = "";
+  let lastPrompt = "";
   const worker: WorkerAdapter = {
     kind: "http",
-    contractFor: () => ({ lease: "none", publication: "worker", scope: "test" }),
     async start(input) {
-      workerPrompt = input.prompt;
+      lastPrompt = input.prompt ?? "";
       return { runId: "run-1" };
     },
     async join() {
-      if (workerPrompt.startsWith("A required step returned no.")) return { status: "finished", text: "**Heal:** wait" };
-      return { status: "finished", branch: opts?.branch ?? "delivery/api-1", head: "abc", text };
+      const reply = lastPrompt.includes("Fix that owner") ? '{"heal":"edit"}' : text;
+      return { status: "finished", branch: opts?.branch ?? "delivery/api-1", head: "abc", text: reply };
     },
   };
   let merged = false;
   const forge: ForgeAdapter = {
-    credentialEnvironment: {
-      deploymentNames: ["GH_TOKEN", "GITHUB_TOKEN"],
-    },
     async directLand({ expectedHeadSha }) { return expectedHeadSha; },
     async openPullRequest() {
       return {
@@ -142,19 +134,6 @@ function harness(text: string, opts?: { quality?: "success" | "failure" | "pendi
     },
     async dispatch() {},
   };
-  const deps: LoopDeps = {
-    pack,
-    tracker,
-    worker,
-    forge,
-    invariantsMarkdown: invariants,
-    maxQualityPolls: 1,
-    sleep: async () => {},
-    report() {},
-  };
-  // Tests simulate restarts inside one process. An ambient CI run id must
-  // not make the lease written by an earlier test look live.
-  deps.hostedRunActive = () => false;
   return {
     comments,
     labels,
@@ -162,50 +141,16 @@ function harness(text: string, opts?: { quality?: "success" | "failure" | "pendi
     state: () => state,
     deliveryState: () => deliveryState,
     statusRevisions,
-    deps,
+    deps: {
+      pack,
+      tracker,
+      worker,
+      forge,
+      invariantsMarkdown: invariants,
+      maxQualityPolls: 1,
+      report() {},
+    },
   };
-}
-
-const ownerTestDirectories: string[] = [];
-afterEach(() => {
-  for (const directory of ownerTestDirectories.splice(0)) rmSync(directory, { recursive: true, force: true });
-});
-
-function committedOwnerRepair(env: { deps: LoopDeps }) {
-  const directory = mkdtempSync(join(tmpdir(), "delivery-loop-owner-handoff-"));
-  ownerTestDirectories.push(directory);
-  const git = (...args: string[]) => {
-    const result = spawnSync("git", args, { cwd: directory, encoding: "utf8" });
-    assert.equal(result.status, 0, result.stderr);
-    return result.stdout.trim();
-  };
-  git("init", "-b", "main");
-  git("config", "user.name", "Owner contract test");
-  git("config", "user.email", "owner@example.test");
-  writeFileSync(join(directory, "owner-contract.txt"), "base\n");
-  git("add", "owner-contract.txt");
-  git("commit", "-m", "Owner base");
-  const base = git("rev-parse", "HEAD");
-  const branch = "engine-heal/API-1";
-  git("checkout", "-b", branch);
-  writeFileSync(join(directory, "owner-contract.txt"), "repair\n");
-  git("commit", "-am", "Owner repair");
-  const head = git("rev-parse", "HEAD");
-  const repo = env.deps.pack.repos[0];
-  env.deps.cwd = directory;
-  env.deps.pack = { ...env.deps.pack, agent: { url: repo.url, trunk: repo.trunk }, qualityCommand: "test -f owner-contract.txt && git diff --exit-code" };
-  const previousLookup = env.deps.lookupHead;
-  env.deps.lookupHead = (url, ref) => url === repo.url && (ref === repo.trunk || ref === branch)
-    ? git("rev-parse", ref)
-    : previousLookup?.(url, ref) ?? "abc";
-  env.deps.ownerHeal = async () => ({ verdict: "edit", candidate: { repoUrl: repo.url, branch, head } });
-  env.deps.forge.directLand = async (input) => {
-    assert.equal(input.expectedBaseSha, base);
-    assert.equal(input.expectedHeadSha, head);
-    git("update-ref", `refs/heads/${repo.trunk}`, head, base);
-    return head;
-  };
-  return { base, head };
 }
 
 async function seedLandResume(
@@ -245,11 +190,12 @@ async function seedWorkOrder(
 const MERGED_SHA = "m".repeat(40);
 const OPEN_SHA = "o".repeat(40);
 
-function audit(repos: string, journey = "**Journey evidence:** not-applicable"): string {
-  return BUILDABLE.replace("**Repos:** `api`", `**Repos:** \`${repos}\``).replace(
-    "**Journey evidence:** not-applicable",
-    journey,
-  );
+function audit(repos: string, journey: HandoffDraft["journeyEvidence"] = "not-applicable", proofs: JourneyProof[] = []): string {
+  return handoffText((draft) => {
+    draft.workOrder!.repos = repos.split(/[,\s]+/).map((name) => name.trim()).filter(Boolean);
+    draft.journeyEvidence = journey;
+    draft.journeyProofs = proofs;
+  });
 }
 
 function listedPull(input: {
@@ -293,25 +239,14 @@ function surfaceBoard(env: { deps: LoopDeps }) {
   };
 }
 
-const BUILDABLE = `
-**Verdict:** BUILDABLE
-**Prior request:** none
-**Outside grant:** none
-**Journey evidence:** not-applicable
-<!-- BUILD_PACKET
-**Repos:** \`api\`
-**Allowlist:** \`api/src/pay.ts\`
-**Invariant:** \`charges-are-idempotent\`
-**Decision:** Extend the charge handler.
-**Symbols:** \`api/src/pay.ts#charge\`
-**Validation:** \`npm test\`
-**Stop:** One charge path remains.
-## Acceptance criteria
-| ID | Text | Source |
-| --- | --- | --- |
-| single-charge | Preserve one charge path. | Issue description |
-BUILD_PACKET -->
-`;
+const BUILDABLE = handoffText();
+
+function revise(base: string, patch: (draft: HandoffDraft) => void): string {
+  const draft = JSON.parse(base) as HandoffDraft;
+  patch(draft);
+  if (draft.workOrder) draft.repos = [...draft.workOrder.repos];
+  return JSON.stringify(draft);
+}
 
 function shipPlan(stdin: string, carries = ["API-1"], untracked: string[] = []): { status: 0; stdout: string } | null {
   try {
@@ -364,67 +299,15 @@ function commitCheckout(dir: string): string {
 }
 
 function routeGround(): string {
-  return BUILDABLE.replace(
-    "**Journey evidence:** not-applicable",
-    "**Journey evidence:** recorded\n**Journey proof:** `api/e2e/signup.spec.ts`",
-  );
+  return revise(BUILDABLE, (draft) => {
+    draft.journeyEvidence = "recorded";
+    draft.journeyProofs = [{ kind: "route-test", repo: "api", path: "e2e/signup.spec.ts" }];
+  });
 }
 
 describe("loop", () => {
-  it("records a malformed owner reply as an attempt and keeps the ticket in the loop", async () => {
-    const env = harness(BUILDABLE);
-    env.deps.pack = { ...pack, check: "command", runner: "local", heal: { maxAttempts: 2 } };
-    env.deps.ciFixMax = 1;
-    env.deps.lookupHead = () => null;
-    env.deps.runCommand = () => ({ status: 1 });
-    let dispatches = 0;
-    env.deps.ownerHeal = async () => { dispatches += 1; return undefined; };
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const invalid = await runTicket(env.deps, ticket());
-      assert.match(invalid.detail, /no outcome/, JSON.stringify({ invalid, dispatches }));
-      const reservations = env.deliveryState().markers.filter((marker) => marker.kind === "owner-heal");
-      assert.equal(reservations.length, attempt + 1, "each attempt is recorded before dispatch");
-      assert(reservations.every((marker) => JSON.parse(marker.body).status === "started"));
-      assert.equal(env.merged(), false);
-      assert.equal(env.state(), "Todo");
-    }
-    assert.equal(dispatches, 3, "the count is a record and never takes the ticket out of the loop");
-    assert.equal(env.deliveryState().markers.some((marker) => marker.kind === "heal-exhausted"), false);
-  });
-
-  it("reuses a durable owner candidate without another model and updates the native cached release", async () => {
-    const env = harness(BUILDABLE);
-    env.deps.pack = { ...pack, landingStrategy: "fast-forward", promotionStages: [{ id: "first", target: "alpha", authorization: "deliver", promoteCommand: "promote-first", repos: ["api"], verifyCommand: "verify-first" }] };
-    const repair = committedOwnerRepair(env);
-    await seedLandResume(env, false, [{ repo: "api", sha: repair.base }]);
-    const response = env.deps.ownerHeal!;
-    let dispatches = 0;
-    env.deps.ownerHeal = async (input) => { dispatches += 1; return response(input); };
-    let qualityFails = true;
-    env.deps.runCommand = () => ({ status: qualityFails ? 1 : 0 });
-    env.deps.runPackCommand = (command, _cwd, stdin) => {
-      if (command !== "verify-first") return { status: 0, stdout: "" };
-      const input = JSON.parse(stdin);
-      return { status: 0, stdout: receiptFor({ stageId: input.stageId, target: input.target, criteriaRevision: input.criteriaRevision, deployed: input.landedShas, outcome: "blocked", reason: "live evidence is unavailable" }) };
-    };
-    await assert.rejects(runTicket(env.deps, ticket()), /owner candidate quality returned no/);
-    assert.equal(dispatches, 1);
-    assert(env.deliveryState().markers.some((marker) => marker.kind === "owner-repair-pending"));
-    qualityFails = false;
-    const resumed = await runTicket(env.deps, ticket());
-    assert.equal(resumed.outcome, "land-blocked");
-    assert.match(resumed.detail, /owner was edited/);
-    assert.equal(dispatches, 1);
-    assert(!env.deliveryState().markers.some((marker) => marker.kind === "owner-repair-pending"));
-    const landed = JSON.parse(env.deliveryState().markers.find((marker) => marker.kind === "landed-commits")!.body);
-    assert.deepEqual(landed, [{ repo: "api", sha: repair.head }]);
-    const resume = JSON.parse(env.deliveryState().markers.find((marker) => marker.kind === "land-resume")!.body);
-    assert.deepEqual(resume.rows, landed);
-    assert.equal(env.state(), "Todo");
-  });
-
   it("runs policy with normalized input but no mutation credentials before the lease and worker", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     env.deps.pack = {
       ...pack,
       eligibility: { mode: "command", command: "node policy.mjs" },
@@ -473,7 +356,7 @@ describe("loop", () => {
       { outcome: "blocked", reasonCode: "off-lane", reason: "ticket is off lane" },
       { outcome: "already-complete", reasonCode: "done", reason: "ticket is complete" },
     ]) {
-      const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+      const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
       env.deps.pack = { ...pack, eligibility: { mode: "command", command: "policy" } };
       env.deps.runPackCommand = () => ({ status: 0, stdout: JSON.stringify(decision) });
       let starts = 0;
@@ -498,7 +381,7 @@ describe("loop", () => {
       { status: 0, stdout: JSON.stringify({ outcome: "eligible", reasonCode: "ok", reason: "ok", extra: true }) },
     ];
     for (const failure of failures) {
-      const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+      const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
       env.deps.pack = { ...pack, eligibility: { mode: "command", command: "policy" } };
       env.deps.runPackCommand = () => failure;
       let starts = 0;
@@ -516,7 +399,7 @@ describe("loop", () => {
   });
 
   it("audits intake without calling tracker writes, state, or workers", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     env.deps.pack = { ...pack, eligibility: { mode: "command", command: "policy" } };
     const tickets = [ticket(), ticket({ id: "2", identifier: "API-2" })];
     let intakeReads = 0;
@@ -573,7 +456,7 @@ describe("loop", () => {
   });
 
   it("treats explicit mode none as eligible without running a command", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     env.deps.pack = { ...pack, eligibility: { mode: "none" } };
     env.deps.tracker.listIntake = async () => [ticket()];
     let commands = 0;
@@ -603,7 +486,7 @@ describe("loop", () => {
     const root = mkdtempSync(join(tmpdir(), "delivery-loop-"));
     writeFileSync(join(root, "ground.md"), "INSTALL GROUND DOC");
     writeFileSync(join(root, "build.md"), "INSTALL BUILD DOC");
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     env.deps.cwd = root;
     env.deps.pack = {
       ...pack,
@@ -621,10 +504,10 @@ describe("loop", () => {
     assert.doesNotMatch(prompt, /INSTALL BUILD DOC/);
     assert.match(prompt, /prefix\/slug/);
     assert.match(prompt, /every caller uses that owner/);
-    assert.match(prompt, /Prior request/);
-    assert.match(prompt, /Normalize every acceptance criterion into one table/);
-    assert.match(prompt, /Build and stage verification reuse the same IDs and text/);
-    assert.match(prompt, /Journey evidence/);
+    assert.match(prompt, /priorRequest/);
+    assert.match(prompt, /criteria is the acceptance matrix/);
+    assert.match(prompt, /reuse those ids and that text/);
+    assert.match(prompt, /journeyEvidence/);
     assert.match(prompt, /A criterion is an outcome a person finishes on that journey/);
     assert.match(prompt, /Showing that the reported symptom is gone is not that proof/);
     assert.match(prompt, /Land repos: api/);
@@ -664,7 +547,7 @@ describe("loop", () => {
     env.deps.runCommand = () => ({ status: 1 });
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "land-blocked");
-    assert.match(result.detail, /still returning no.*next page heals again/i);
+    assert.match(result.detail, /next page resumes/);
     assert.equal(needsNextPage([result]), true);
     assert.equal(env.merged(), false);
   });
@@ -718,11 +601,7 @@ describe("loop", () => {
     const start = env.deps.worker.start.bind(env.deps.worker);
     env.deps.worker.start = async (input) => {
       prompts.push(input.prompt);
-      if (input.prompt.includes("Resolve the merge conflict")) {
-        assert.equal(input.phase, "repair");
-        assert.equal(input.targetBranch, "delivery/api-1");
-        moved = true;
-      }
+      if (input.prompt.includes("Resolve the merge conflict")) moved = true;
       return start(input);
     };
     env.deps.forge.quality = async (input) =>
@@ -755,7 +634,7 @@ describe("loop", () => {
     env.deps.forge.mergeability = async () => ({ state: "conflict", headSha: "abc" });
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "land-blocked");
-    assert.match(result.detail, /returned wait; no owner edit was landed/i);
+    assert.match(result.detail, /next page resumes/);
     assert.equal(needsNextPage([result]), true);
     assert.equal(env.merged(), false);
     assert.equal(env.state(), "Todo");
@@ -802,7 +681,7 @@ describe("loop", () => {
     assert.equal(env.state(), "Todo");
   });
 
-  it("does not bypass a pull-request-only owner route after a refused merge", async () => {
+  it("stops the page after a refused merge edits the runner", async () => {
     const env = harness(BUILDABLE);
     env.deps.ciFixMax = 1;
     env.deps.tracker.listIntake = async () => [ticket(), ticket({ identifier: "API-2", id: "2" })];
@@ -825,140 +704,14 @@ describe("loop", () => {
       merged += 1;
       return "trunk";
     };
-    committedOwnerRepair(env);
     const results = await sweep(env.deps);
     assert.deepEqual(
       results.map((row) => row.outcome),
-      ["worker-failed", "landed"],
+      ["land-blocked"],
     );
-    assert.match(results[0].detail, /cannot bypass the configured pull-request landing route/);
-    assert.notEqual(env.deps.pageControl?.stop, true);
-    assert.equal(merged, 1);
-    assert.equal(needsNextPage(results), false);
-  });
-
-  describe("artifacts the ticket names", () => {
-    const attachment = { id: "1", filename: "mockup.png", mimeType: "image/png", sourceUrl: "https://example.test/mockup.png" };
-    const withArtifacts = (line: string) => BUILDABLE.replace("**Journey evidence:** not-applicable", `**Journey evidence:** not-applicable\n${line}`);
-
-    function grounding(text: string, tickets = [ticket({ attachments: [attachment] })]) {
-      const env = harness(text);
-      let starts = 0;
-      const start = env.deps.worker.start.bind(env.deps.worker);
-      env.deps.worker.start = async (input) => {
-        starts += 1;
-        return start(input);
-      };
-      env.deps.tracker.get = async () => tickets[0]!;
-      return { env, starts: () => starts, tickets };
-    }
-
-    it("keeps a BUILDABLE handoff in intake when the ticket has attachments it does not account for", async () => {
-      const { env } = grounding(BUILDABLE);
-      const result = await runTicket(env.deps, ticket({ attachments: [attachment] }));
-      assert.equal(result.outcome, "invalid-packet");
-      assert.equal(result.detail, "artifacts-missing");
-      assert.ok(env.comments.some((body) => body.includes("because the ticket has attachments")));
-    });
-
-    it("keeps it in intake when it says there are none and the tracker says there are some", async () => {
-      const { env } = grounding(withArtifacts("**Artifacts:** none"));
-      const result = await runTicket(env.deps, ticket({ attachments: [attachment] }));
-      assert.equal(result.detail, "artifacts-contradicted");
-    });
-
-    it("builds when the artifacts were inspected, and does not ask a ticket with none to say so", async () => {
-      const inspected = grounding(withArtifacts("**Artifacts:** inspected"));
-      const built = await runTicket(inspected.env.deps, ticket({ attachments: [attachment] }));
-      assert.notEqual(built.outcome, "invalid-packet");
-      const plain = grounding(BUILDABLE);
-      const none = await runTicket(plain.env.deps, ticket());
-      assert.notEqual(none.outcome, "invalid-packet", "a ticket with no attachments needs no line");
-    });
-
-    it("parks a ticket whose artifact could not be opened, names it, and spends nothing on a second page", async () => {
-      const { env, starts } = grounding(
-        "**Verdict:** NEEDS RESCOPE\n**Artifacts:** blocked https://claude.ai/artifact/abc cannot be opened; no export stands for it",
-      );
-      const first = await runTicket(env.deps, ticket({ attachments: [attachment] }));
-      assert.equal(first.outcome, "blocked");
-      assert.match(first.detail, /artifacts: https:\/\/claude\.ai\/artifact\/abc cannot be opened/);
-      assert.ok(env.comments.some((body) => body.includes("Grounding could not inspect: https://claude.ai/artifact/abc")));
-      assert.equal(starts(), 1);
-      const again = await runTicket(env.deps, ticket({ attachments: [attachment] }));
-      assert.equal(again.outcome, "blocked");
-      assert.equal(starts(), 1, "the recorded blocker stops a second grounding run for the same requirements");
-      const changed = await runTicket(env.deps, ticket({ attachments: [attachment], criteriaRevision: "b".repeat(64) }));
-      assert.equal(starts(), 2, "changed requirements ground again");
-      assert.equal(changed.outcome, "blocked");
-    });
-  });
-
-  describe("services", () => {
-    function withDatabase() {
-      const env = harness(BUILDABLE);
-      const events: string[] = [];
-      let up = false;
-      env.deps.pack = { ...env.deps.pack, services: [{ name: "db", check: { host: "127.0.0.1", port: 5432 }, start: "start-db" }] };
-      env.deps.serviceRuntime = {
-        open: async () => up,
-        logDirectory: () => "/tmp",
-        wait: async () => undefined,
-        spawn: (command) => {
-          events.push(`start:${command}`);
-          up = true;
-          return { pid: 7, once: () => undefined };
-        },
-        stop: () => {
-          events.push("stop");
-        },
-      };
-      return { env, events };
-    }
-
-    it("brings services up before the first ticket of a sweep and stops them when it ends", async () => {
-      const { env, events } = withDatabase();
-      env.deps.tracker.listIntake = async () => {
-        events.push("intake");
-        return [];
-      };
-      await sweep(env.deps);
-      assert.deepEqual(events, ["start:start-db", "intake", "stop"]);
-    });
-
-    it("does the same around a delivered ticket, and stops them even when the run fails", async () => {
-      const { env, events } = withDatabase();
-      env.deps.tracker.get = async () => {
-        events.push("get");
-        throw new Error("tracker unavailable");
-      };
-      await assert.rejects(deliver(env.deps, "API-1"), /tracker unavailable/);
-      assert.deepEqual(events, ["start:start-db", "get", "stop"]);
-    });
-
-    it("fails the run before any ticket when a service cannot start, and runs nothing", async () => {
-      const { env, events } = withDatabase();
-      env.deps.serviceRuntime = { ...env.deps.serviceRuntime, spawn: () => ({ pid: 8, once: (_event, listener) => void listener() }) , open: async () => false };
-      env.deps.tracker.listIntake = async () => {
-        events.push("intake");
-        return [];
-      };
-      await assert.rejects(sweep(env.deps), /service db exited before it came up/);
-      assert.equal(events.includes("intake"), false, "no ticket work happened");
-    });
-
-    it("leaves a run without services, and a grounding-only run, alone", async () => {
-      const plain = harness(BUILDABLE);
-      plain.deps.serviceRuntime = { spawn: () => { throw new Error("must not start anything"); } };
-      plain.deps.tracker.listIntake = async () => [];
-      await sweep(plain.deps);
-      const { env, events } = withDatabase();
-      env.deps.tracker.get = async () => {
-        throw new Error("stop here");
-      };
-      await assert.rejects(deliver(env.deps, "API-1", { until: "ground" }), /stop here/);
-      assert.deepEqual(events, [], "grounding verifies nothing, so it starts no service");
-    });
+    assert.equal(env.deps.pageControl?.stop, true);
+    assert.equal(merged, 0);
+    assert.equal(needsNextPage(results), true);
   });
 
   it("probes configured credentials once at the start of a sweep", async () => {
@@ -1010,35 +763,12 @@ describe("loop", () => {
     assert.ok(build);
     assert.match(build, /Acceptance matrix for implementation/);
     assert.match(build, /\| single-charge \| Preserve one charge path\. \| Issue description \|/);
-    assert.match(build, /Push a branch and report the branch name and commit/);
     assert.match(build, /The install owns the concrete proof/);
     assert.ok(build.indexOf("The install owns the concrete proof") < build.indexOf("INSTALL BUILD DOC"));
   });
 
-  it("gives runner-published workers the same conduct without telling them to push", async () => {
-    for (const branchTemplate of [undefined, "worker/{identifier}"]) {
-      const env = harness(BUILDABLE);
-      env.deps.pack = { ...env.deps.pack, branchTemplate };
-      env.deps.worker.contractFor = () => ({ lease: "none", publication: "runner", scope: "test" });
-      const requests: Array<{ phase?: string; prompt: string }> = [];
-      env.deps.worker.start = async (input) => {
-        requests.push(input);
-        return { runId: "run-1" };
-      };
-      assert.equal((await runTicket(env.deps, ticket())).outcome, "landed");
-      const ground = requests.find((request) => request.phase === "ground")?.prompt;
-      const build = requests.find((request) => request.phase === "build")?.prompt;
-      assert.ok(ground);
-      assert.ok(build);
-      for (const prompt of [ground, build]) assert.match(prompt, /The install owns the concrete proof/);
-      assert.match(build, /Acceptance matrix for implementation/);
-      assert.match(build, /runner.*publish/i);
-      assert.doesNotMatch(build, /push (a branch|these branches)/i);
-    }
-  });
-
   it("marks comments before the latest handoff as historical and includes the program", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     const program: CompileProgramResult = {
       warnings: [],
       states: { "API-1": "Todo", "API-2": "Dev Complete" },
@@ -1134,9 +864,12 @@ describe("loop", () => {
       healing = input.prompt.includes("Fix that owner");
       return start(input);
     };
-    env.deps.worker.join = async () => healing
-      ? { status: "finished", text: "**Heal:** wait" }
-      : { status: "finished", branch: "delivery/api-1", head: "abc", text: BUILDABLE };
+    env.deps.worker.join = async () => ({
+      status: "finished",
+      branch: "delivery/api-1",
+      head: "abc",
+      text: healing ? '{"heal":"wait"}' : BUILDABLE,
+    });
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "quality-pending");
     assert.equal(env.comments.some((body) => /still running/.test(body)), true);
@@ -1150,10 +883,9 @@ describe("loop", () => {
     env.deps.pack = { ...pack, branchTemplate: "cursor/{issue}-{repo}" };
     env.deps.lookupHead = (_url, branch) => (branch === "cursor/api-1-api" ? "abc1234" : null);
     const prompts: string[] = [];
-    const start = env.deps.worker.start.bind(env.deps.worker);
     env.deps.worker.start = async (input) => {
       prompts.push(input.prompt);
-      return start(input);
+      return { runId: "run-1" };
     };
     const result = await runTicket(env.deps, ticket());
     const fix = prompts.find((text) => text.includes("Fix that owner"));
@@ -1161,11 +893,11 @@ describe("loop", () => {
     assert.match(fix ?? "", /cursor\/api-1-api/);
     assert.equal(prompts.some((text) => text.includes("Push these branches")), false);
     assert.equal(result.outcome, "land-blocked");
-    assert.match(result.detail, /still returning no.*next page heals again/i);
+    assert.match(result.detail, /next page resumes/);
     assert.equal(env.merged(), false);
   });
 
-  it("does not claim an owner edit merely because an unverified branch head moved", async () => {
+  it("merges after a quality fix pushes a new head", async () => {
     const env = harness(BUILDABLE);
     env.deps.ciFixMax = 2;
     let head = "abc";
@@ -1175,14 +907,13 @@ describe("loop", () => {
       const state = input.headSha === "def" || input.headSha === "trunk" ? "success" : "failure";
       return { state, detail: `quality ${state}` };
     };
-    const start = env.deps.worker.start.bind(env.deps.worker);
     env.deps.worker.start = async (input) => {
       if (input.prompt.includes("Fix that owner")) head = "def";
-      return start(input);
+      return { runId: "run-1" };
     };
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "land-blocked");
-    assert.notEqual(env.deps.pageControl?.stop, true);
+    assert.equal(env.deps.pageControl?.stop, true);
     assert.equal(env.merged(), false);
   });
 
@@ -1198,9 +929,12 @@ describe("loop", () => {
       if (input.prompt.includes("Push these branches")) builds += 1;
       return start(input);
     };
-    env.deps.worker.join = async () => healing
-      ? { status: "finished", text: "**Heal:** wait" }
-      : { status: "finished", branch: "delivery/api-1", head: "abc", text: BUILDABLE };
+    env.deps.worker.join = async () => ({
+      status: "finished",
+      branch: "delivery/api-1",
+      head: "abc",
+      text: healing ? '{"heal":"wait"}' : BUILDABLE,
+    });
     const result = await runTicket(env.deps, ticket());
     assert.equal(builds, 0);
     assert.equal(result.outcome, "quality-pending");
@@ -1260,14 +994,14 @@ describe("loop", () => {
       committedAt: "2020-01-01T00:00:00.000Z",
     });
     const result = await runTicket(env.deps, ticket());
-    assert.equal(result.outcome, "quality-unscheduled");
-    assert.notEqual(env.deps.pageControl?.stop, true);
+    assert.equal(result.outcome, "land-blocked");
+    assert.equal(env.deps.pageControl?.stop, true);
     assert.equal(needsNextPage([result]), true);
     assert.equal(env.merged(), false);
   });
 
   it("lands owned code and holds the ticket when the grant is still outside the repo", async () => {
-    const env = harness(BUILDABLE.replace("**Outside grant:** none", "**Outside grant:** open"));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.outsideGrant = "open"; }));
     env.deps.pack = { ...pack, status: { ...pack.status, hold: "Waiting" } };
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "landed");
@@ -1276,7 +1010,7 @@ describe("loop", () => {
   });
 
   it("stays in intake and names the land repos when the handoff names the checkout", async () => {
-    const env = harness(BUILDABLE.replace("**Repos:** `api`", "**Repos:** `workspace`"));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.workOrder!.repos = ["workspace"]; }));
     env.deps.pack = {
       ...pack,
       agent: { url: "https://github.com/acme/workspace", trunk: "main" },
@@ -1291,7 +1025,7 @@ describe("loop", () => {
   });
 
   it("tells ground that the checkout is not a land repo", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     env.deps.pack = {
       ...pack,
       agent: { url: "https://github.com/acme/workspace", trunk: "main" },
@@ -1307,7 +1041,7 @@ describe("loop", () => {
   });
 
   it("lands when ask names symbols and records the request as kept", async () => {
-    const env = harness(BUILDABLE.replace("**Prior request:** none", "**Prior request:** ask"));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.priorRequest = { kind: "ask" }; }));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "landed");
     assert.equal(env.merged(), true);
@@ -1316,10 +1050,10 @@ describe("loop", () => {
 
   it("closes an ask with no symbols as already done", async () => {
     const env = harness(
-      BUILDABLE.replace("**Prior request:** none", "**Prior request:** ask").replace(
-        "**Symbols:** `api/src/pay.ts#charge`",
-        "**Symbols:**",
-      ),
+      revise(BUILDABLE, (draft) => {
+        draft.priorRequest = { kind: "ask" };
+        draft.workOrder!.symbols = [];
+      }),
     );
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "verdict");
@@ -1329,7 +1063,7 @@ describe("loop", () => {
   });
 
   it("stays in intake when replaced names no ticket", async () => {
-    const env = harness(BUILDABLE.replace("**Prior request:** none", "**Prior request:** replaced"));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.priorRequest = { kind: "replaced", identifier: "" }; }));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "invalid-packet");
     assert.equal(result.detail, "prior-request-replaced");
@@ -1338,14 +1072,14 @@ describe("loop", () => {
   });
 
   it("lands when replaced names a ticket", async () => {
-    const env = harness(BUILDABLE.replace("**Prior request:** none", "**Prior request:** replaced ACME-100"));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.priorRequest = { kind: "replaced", identifier: "ACME-100" }; }));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "landed");
     assert.equal(env.state(), "Dev Complete");
   });
 
   it("stays in intake when a buildable handoff omits the prior request line", async () => {
-    const env = harness(BUILDABLE.replace("**Prior request:** none\n", ""));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.priorRequest = null; }));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "invalid-packet");
     assert.equal(result.detail, "prior-request-missing");
@@ -1354,7 +1088,7 @@ describe("loop", () => {
   });
 
   it("stays in intake when a buildable handoff omits the journey line", async () => {
-    const env = harness(BUILDABLE.replace("**Journey evidence:** not-applicable\n", ""));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.journeyEvidence = null; }));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "invalid-packet");
     assert.equal(result.detail, "journey-missing");
@@ -1363,11 +1097,11 @@ describe("loop", () => {
   });
 
   it("builds a blocked journey and stays off complete until the walk is real", async () => {
-    const env = harness(BUILDABLE.replace("**Journey evidence:** not-applicable", "**Journey evidence:** blocked"));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.journeyEvidence = "blocked"; }));
     let heals = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "journey-missing");
@@ -1378,15 +1112,15 @@ describe("loop", () => {
 
   it("marks completion when the recording URL is in the build receipt", async () => {
     const url = "https://example.test/artifacts/signup.mp4";
-    const ground = BUILDABLE.replace(
-      "**Journey evidence:** not-applicable",
-      `**Journey evidence:** recorded\n**Journey proof:** \`${url}\``,
-    );
+    const ground = revise(BUILDABLE, (draft) => {
+      draft.journeyEvidence = "recorded";
+      draft.journeyProofs = [{ kind: "recording", url }];
+    });
     const env = harness(ground);
     let joins = 0;
     env.deps.worker.join = async () => {
       joins += 1;
-      const text = joins === 1 ? ground : `**Journey evidence:** recorded\n**Journey proof:** \`${url}\``;
+      const text = joins === 1 ? ground : url;
       return { status: "finished", branch: "delivery/api-1", head: "abc", text };
     };
     const result = await runTicket(env.deps, ticket());
@@ -1397,15 +1131,14 @@ describe("loop", () => {
 
   it("leaves a recorded journey in intake when the build receipt omits the recording URL", async () => {
     const url = "https://example.test/artifacts/signup.mp4";
-    const ground = BUILDABLE.replace(
-      "**Journey evidence:** not-applicable",
-      `**Journey evidence:** recorded\n**Journey proof:** \`${url}\``,
-    );
+    const ground = revise(BUILDABLE, (draft) => {
+      draft.journeyEvidence = "recorded";
+      draft.journeyProofs = [{ kind: "recording", url }];
+    });
     const env = harness(ground);
     let joins = 0;
     env.deps.worker.join = async () => {
       joins += 1;
-      if (joins > 2) return { status: "finished", text: "**Heal:** wait" };
       const text = joins === 1 ? ground : "**Journey evidence:** recorded\nThe journey was walked.";
       return { status: "finished", branch: "delivery/api-1", head: "abc", text };
     };
@@ -1418,10 +1151,10 @@ describe("loop", () => {
   });
 
   it("marks completion when a blocked ground's route test is on the merge commit", async () => {
-    const ground = BUILDABLE.replace(
-      "**Journey evidence:** not-applicable",
-      "**Journey evidence:** blocked\n**Journey proof:** `api/integration_test/signup_route_test.dart`",
-    );
+    const ground = revise(BUILDABLE, (draft) => {
+      draft.journeyEvidence = "blocked";
+      draft.journeyProofs = [{ kind: "route-test", repo: "api", path: "integration_test/signup_route_test.dart" }];
+    });
     const env = harness(ground);
     env.deps.journeyFileAt = ({ repo, ref, path }) =>
       repo === "api" && ref === "trunk" && path === "integration_test/signup_route_test.dart";
@@ -1431,10 +1164,10 @@ describe("loop", () => {
   });
 
   it("marks completion when the route test is on the merge commit", async () => {
-    const ground = BUILDABLE.replace(
-      "**Journey evidence:** not-applicable",
-      "**Journey evidence:** recorded\n**Journey proof:** `api/integration_test/signup_route_test.dart`",
-    );
+    const ground = revise(BUILDABLE, (draft) => {
+      draft.journeyEvidence = "recorded";
+      draft.journeyProofs = [{ kind: "route-test", repo: "api", path: "integration_test/signup_route_test.dart" }];
+    });
     const env = harness(ground);
     env.deps.journeyFileAt = ({ repo, ref, path }) =>
       repo === "api" && ref === "trunk" && path === "integration_test/signup_route_test.dart";
@@ -1444,10 +1177,10 @@ describe("loop", () => {
   });
 
   it("leaves the ticket in intake when the route test is not on the merge commit", async () => {
-    const ground = BUILDABLE.replace(
-      "**Journey evidence:** not-applicable",
-      "**Journey evidence:** recorded\n**Journey proof:** `api/integration_test/signup_route_test.dart`",
-    );
+    const ground = revise(BUILDABLE, (draft) => {
+      draft.journeyEvidence = "recorded";
+      draft.journeyProofs = [{ kind: "route-test", repo: "api", path: "integration_test/signup_route_test.dart" }];
+    });
     const env = harness(ground);
     env.deps.journeyFileAt = () => false;
     const result = await runTicket(env.deps, ticket());
@@ -1457,42 +1190,38 @@ describe("loop", () => {
   });
 
   it("tells the build worker to publish the journey URL and omit only the proof prefix", async () => {
-    const ground = BUILDABLE.replace(
-      "**Journey evidence:** not-applicable",
-      "**Journey evidence:** recorded",
-    );
+    const ground = revise(BUILDABLE, (draft) => { draft.journeyEvidence = "recorded"; });
     const env = harness(ground);
     const prompts: string[] = [];
     env.deps.worker.start = async (input) => {
       prompts.push(input.prompt);
       return { runId: "run-1" };
     };
-    env.deps.worker.join = async () => prompts.at(-1)?.startsWith("A required step returned no.")
-      ? { status: "finished", text: "**Heal:** wait" }
-      : { status: "finished", branch: "delivery/api-1", head: "abc", text: prompts.length < 2 ? ground : "Walked `https://example.test/artifacts/signup.png`" };
+    env.deps.worker.join = async () => ({
+      status: "finished" as const,
+      branch: "delivery/api-1",
+      head: "abc",
+      text: prompts.length < 2 ? ground : "Walked `https://example.test/artifacts/signup.png`",
+    });
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "journey-missing");
     const build = prompts[1] ?? "";
     assert.match(build, /screenshot or a short video of the done state/);
     assert.match(build, /\/artifacts\//);
-    assert.match(build, /Put that raw URL in backticks in BUILD_HANDOFF/);
-    assert.match(build, /omit only the \*\*Journey proof:\*\* prefix/i);
+    assert.match(build, /journeyProofs/);
+    assert.match(build, /kind: recording/);
     assert.match(build, /non-mutating view or test data/);
     assert.doesNotMatch(build, /real booking/);
   });
 
   it("heals missing post-land journey proof once and does not start a second build", async () => {
-    const ground = audit("api", "**Journey evidence:** recorded");
+    const ground = audit("api", "recorded");
     const env = harness(ground);
     const prompts: string[] = [];
-    const phases: string[] = [];
     let starts = 0;
-    const start = env.deps.worker.start.bind(env.deps.worker);
     env.deps.worker.start = async (input) => {
       starts += 1;
       prompts.push(input.prompt);
-      phases.push(input.phase ?? "missing");
-      await start(input);
       return { runId: `run-${starts}` };
     };
 
@@ -1502,7 +1231,6 @@ describe("loop", () => {
     assert.equal(env.merged(), true);
     assert.equal(env.state(), "Todo");
     assert.equal(starts, 3);
-    assert.deepEqual(phases, ["ground", "build", "owner-heal"]);
     assert.equal(prompts.filter((prompt) => prompt.includes("Fix that owner")).length, 1);
     assert.equal(env.deliveryState().markers.some((marker) => marker.kind === "proof-receipt"), false);
   });
@@ -1512,7 +1240,7 @@ describe("loop", () => {
     env.deps.lookupHead = () => "trunk";
     env.deps.pack = { ...pack, journeyCommand: "node scripts/journey-proof.mjs" };
     env.deps.runPackCommand = () => ({ status: 0, stdout: "The saved-days journey is not visible." });
-    await seedLandResume(env, false, [{ repo: "api", sha: "trunk" }], audit("api", "**Journey evidence:** recorded"));
+    await seedLandResume(env, false, [{ repo: "api", sha: "trunk" }], audit("api", "recorded"));
     const prompts: string[] = [];
     let starts = 0;
     env.deps.worker.start = async (input) => {
@@ -1520,12 +1248,11 @@ describe("loop", () => {
       prompts.push(input.prompt);
       return { runId: `run-${starts}` };
     };
-    env.deps.worker.join = async () => ({ status: "finished", text: "**Heal:** wait" });
+    env.deps.worker.join = async () => ({ status: "finished", text: "edited the owner" });
 
     const waiting = await runTicket(env.deps, ticket());
 
     assert.equal(waiting.outcome, "land-blocked");
-    assert.doesNotMatch(waiting.detail, /owner was edited/i);
     assert.equal(needsNextPage([waiting]), true);
     assert.equal(env.state(), "Todo");
     assert.equal(starts, 1);
@@ -1535,9 +1262,14 @@ describe("loop", () => {
   it("lands when the build receipt already cites a durable recording", async () => {
     const url = "https://us.posthog.com/embedded/Bi48yMpp9pFCZJMmGe_h3-gMDwlBrQ";
     const env = harness(BUILDABLE);
-    const ground = audit("api", "**Journey evidence:** recorded");
+    const ground = audit("api", "recorded");
     env.deps.pack = { ...pack, journeyCommand: "node scripts/journey-proof.mjs" };
-    env.deps.runPackCommand = (_command, _cwd, stdin) => ({ status: 0, stdout: proofLinesFor(stdin).join("\n") });
+    env.deps.runPackCommand = (_command, _cwd, stdin) => ({
+      status: 0,
+      stdout: JSON.stringify(
+        [...stdin.matchAll(/`(https?:\/\/[^`\s]+)`/g)].map((match) => ({ kind: "recording", url: match[1] })),
+      ),
+    });
     await seedLandResume(env, false, [{ repo: "api", sha: MERGED_SHA }], ground, `\`${url}\``);
     let starts = 0;
     env.deps.worker.start = async () => {
@@ -1562,7 +1294,7 @@ describe("loop", () => {
   it("rejects an expiring artifact link and heals without a second worker", async () => {
     const url = "https://cloud-agent-artifacts.s3.us-east-1.amazonaws.com/screenshot.png?X-Amz-Expires=900";
     const env = harness(BUILDABLE);
-    const ground = audit("api", "**Journey evidence:** recorded");
+    const ground = audit("api", "recorded");
     env.deps.pack = { ...pack, journeyCommand: "node scripts/journey-proof.mjs" };
     env.deps.runPackCommand = (_command, _cwd, stdin) => ({ status: 0, stdout: proofLinesFor(stdin).join("\n") });
     await seedLandResume(env, false, [{ repo: "api", sha: MERGED_SHA }], ground, `\`${url}\``);
@@ -1571,11 +1303,10 @@ describe("loop", () => {
       starts += 1;
       return { runId: `run-${starts}` };
     };
-    env.deps.worker.join = async () => ({ status: "finished", text: "**Heal:** wait" });
+    env.deps.worker.join = async () => ({ status: "finished", text: "edited the owner" });
 
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "land-blocked");
-    assert.doesNotMatch(result.detail, /owner was edited/i);
     assert.equal(needsNextPage([result]), true);
     assert.equal(starts, 1);
     assert.equal(JSON.parse(env.deliveryState().markers.find((marker) => marker.kind === "proof-receipt")?.body ?? "{}").validated, undefined);
@@ -1647,7 +1378,10 @@ describe("loop", () => {
   });
 
   it("stays in intake when a buildable handoff cites a query and kills no alternative", async () => {
-    const env = harness(`${BUILDABLE}\n**Evidence:** queried\n**Killed alternatives:** not-applicable\n`);
+    const env = harness(revise(BUILDABLE, (draft) => {
+      draft.evidence = "queried";
+      draft.killedAlternatives = ["not-applicable"];
+    }));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "invalid-packet");
     assert.equal(result.detail, "investigation-unkilled");
@@ -1656,7 +1390,7 @@ describe("loop", () => {
   });
 
   it("stays in intake when a buildable handoff omits the outside grant line", async () => {
-    const env = harness(BUILDABLE.replace("**Outside grant:** none\n", ""));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.outsideGrant = null; }));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "invalid-packet");
     assert.equal(result.detail, "outside-grant");
@@ -1665,9 +1399,12 @@ describe("loop", () => {
   });
 
   it("holds an already-shipped ticket when the grant is still open", async () => {
-    const env = harness(
-      "**Verdict:** ALREADY SHIPPED\n**Repos:** `api`\n**Outside grant:** open\n",
-    );
+    const env = harness(handoffText((draft) => {
+      draft.verdict = "ALREADY SHIPPED";
+      draft.workOrder = null;
+      draft.repos = ["api"];
+      draft.outsideGrant = "open";
+    }));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "verdict");
     assert.equal(env.state(), "Shaping");
@@ -1675,21 +1412,14 @@ describe("loop", () => {
 
   it("lands a buildable ticket after quality is green", async () => {
     const env = harness(BUILDABLE);
-    const phases: string[] = [];
-    const start = env.deps.worker.start.bind(env.deps.worker);
-    env.deps.worker.start = async (input) => {
-      phases.push(input.phase ?? "missing");
-      return start(input);
-    };
     const result = await runTicket(env.deps, ticket());
-    assert.deepEqual(phases, ["ground", "build"]);
     assert.equal(result.outcome, "landed");
     assert.equal(env.merged(), true);
     assert.equal(env.state(), "Dev Complete");
   });
 
   it("does not build when the verdict is not BUILDABLE", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "verdict");
     assert.equal(env.merged(), false);
@@ -1697,7 +1427,10 @@ describe("loop", () => {
   });
 
   it("cancels a wrong diagnosis and starts the agent on the workspace", async () => {
-    const env = harness("**Verdict:** WRONG DIAGNOSIS\n\nThe code already does this.");
+    const env = harness(handoffText((draft) => {
+      draft.verdict = "WRONG DIAGNOSIS";
+      draft.comment = "The code already does this.";
+    }));
     const starts: string[] = [];
     const start = env.deps.worker.start.bind(env.deps.worker);
     env.deps.worker.start = async (input) => {
@@ -1716,36 +1449,39 @@ describe("loop", () => {
   });
 
   it("moves a packet-cited needs-rescope to the hold status", async () => {
-    const env = harness("**Verdict:** NEEDS RESCOPE\n\n**Harness packet:** no safe default remains.");
+    const env = harness(handoffText((draft) => {
+      draft.verdict = "NEEDS RESCOPE";
+      draft.harnessPacket = true;
+      draft.comment = "no safe default remains.";
+    }));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "verdict");
     assert.equal(env.state(), "Shaping");
   });
 
   it("loads each ticket's project into the ground prompt", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     env.deps.tracker.listIntake = async () => [ticket({ projectName: "Billing" })];
     let saw = "";
-    env.deps.tracker.program = {
-      projectSnapshot: async (name) => {
-        saw = name;
-        return {
-          projectId: "p1",
-          projectName: "Billing",
-          projectUrl: "https://example.test/p",
-          milestones: [{ id: "m1", name: "Stage 1", description: null, sortOrder: 1 }],
-          issues: [
-            {
-              identifier: "API-1",
-              stateName: "Todo",
-              labels: [],
-              milestoneId: "m1",
-              blockedBy: [],
-            },
-          ],
-        };
-      },
-      compileProgram: (snapshot, rules) => compileDeliveryProgramFromLinear(snapshot, rules),
+    const linearTracker = env.deps.tracker as TrackerAdapter & LinearProgramTracker;
+    linearTracker.kind = "linear";
+    linearTracker.projectSnapshot = async (name) => {
+      saw = name;
+      return {
+        projectId: "p1",
+        projectName: "Billing",
+        projectUrl: "https://example.test/p",
+        milestones: [{ id: "m1", name: "Stage 1", description: null, sortOrder: 1 }],
+        issues: [
+          {
+            identifier: "API-1",
+            stateName: "Todo",
+            labels: [],
+            milestoneId: "m1",
+            blockedBy: [],
+          },
+        ],
+      };
     };
     let prompt = "";
     env.deps.worker.start = async (input) => {
@@ -1762,10 +1498,7 @@ describe("loop", () => {
   });
 
   it("stops one ticket when a connector is missing and continues the sweep", async () => {
-    const text = BUILDABLE.replace(
-      "**Stop:**",
-      "**Connector:** `database`\n**Stop:**",
-    );
+    const text = revise(BUILDABLE, (draft) => { draft.workOrder!.connector = "database"; });
     const env = harness(text);
     const results = await sweep(env.deps);
     assert.equal(results[0]?.outcome, "missing-connector");
@@ -1783,13 +1516,13 @@ describe("loop", () => {
   });
 
   it("steals a pending v2 lease from a finished parent and releases it", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
     await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
       ...env.deliveryState(),
       markers: [{
         kind: "delivery-lease",
-        body: JSON.stringify({ schemaVersion: 3, expiresAt: future, hostRunId: null, workerRunId: "pending", workerPhase: "ground" }),
+        body: JSON.stringify({ schemaVersion: 2, expiresAt: future, ghaRunId: null, cursorAgentId: null, cursorRunId: "pending", cursorPhase: "ground" }),
         createdAt: new Date(0).toISOString(),
       }],
     });
@@ -1800,480 +1533,15 @@ describe("loop", () => {
     assert.equal(env.comments.some((body) => body.includes("DELIVERY_LEASE")), false);
   });
 
-  it("rejects a legacy provider-shaped lease without starting a replacement", async () => {
-    const env = harness(BUILDABLE);
-    let starts = 0;
-    env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
-    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
-      ...env.deliveryState(),
-      markers: [{
-        kind: "delivery-lease",
-        body: JSON.stringify({
-          schemaVersion: 2,
-          expiresAt: new Date(Date.now() + 60_000).toISOString(),
-          hostRunId: null,
-          cursorAgentId: "bc-old",
-          cursorRunId: "run-old",
-          cursorPhase: "build",
-        }),
-        createdAt: new Date(0).toISOString(),
-      }],
-    });
-    const result = await runTicket(env.deps, ticket());
-    assert.equal(result.outcome, "worker-uncertain");
-    assert.match(result.detail, /Legacy provider-shaped lease/);
-    assert.equal(starts, 0);
-  });
-
-  it("uses publication and scope from two arbitrary adapter contracts", async () => {
-    for (const adapter of [
-      { kind: "alpha", contract: { lease: "none", publication: "worker", scope: "alpha-scope" } },
-      { kind: "beta", contract: { lease: "atomic", publication: "runner", scope: "beta-scope" } },
-    ] as const) {
-      const env = harness(BUILDABLE);
-      const prompts: string[] = [];
-      let identity = "";
-      const stateStore = env.deps.tracker.stateStore;
-      const writeState = stateStore.writeDeliveryState.bind(stateStore);
-      stateStore.writeDeliveryState = async (identifier, state) => {
-        const lease = state.markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
-        if (lease) identity = JSON.parse(lease.body).workerIdentity ?? identity;
-        await writeState(identifier, state);
-      };
-      env.deps.worker.kind = adapter.kind;
-      env.deps.worker.contractFor = () => adapter.contract;
-      env.deps.withTicketLock = async (_identifier, run) => run();
-      env.deps.worker.start = async (input) => {
-        prompts.push(input.prompt);
-        return { runId: `run-${adapter.kind}` };
-      };
-      const result = await runTicket(env.deps, ticket());
-      assert.equal(result.outcome, "landed");
-      const build = prompts.find((prompt) => prompt.includes("Acceptance matrix for implementation"));
-      assert.ok(build);
-      if (adapter.contract.publication === "runner") {
-        assert.match(build, /runner validates and publishes it/);
-      } else {
-        assert.doesNotMatch(build, /runner validates and publishes it/);
-      }
-      assert.match(identity, /^[a-f0-9]{64}$/);
-      assert.equal(identity.includes(adapter.kind), false);
-    }
-  });
-
-  it("releases a lease whose local owner process is gone and keeps one that is alive", async () => {
-    const run = async (alive: boolean, host: string) => {
-      const env = harness("**Verdict:** NEEDS DIAGNOSIS");
-      env.deps.processAlive = () => alive;
-      const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
-      await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
-        ...env.deliveryState(),
-        markers: [{
-          kind: "delivery-lease",
-          body: JSON.stringify({ schemaVersion: 3, expiresAt: future, hostRunId: null, workerRunId: "run-9", workerPhase: "build", owner: { host, pid: 4242 } }),
-          createdAt: new Date(0).toISOString(),
-        }],
-      });
-      return (await runTicket(env.deps, ticket())).outcome;
-    };
-    const here = hostname();
-    assert.equal(await run(false, here), "verdict");
-    assert.equal(await run(true, here), "skipped-lease");
-    assert.equal(await run(false, "another-host"), "skipped-lease");
-  });
-
-  it("resumes expired worker leases using each adapter's native run identifier", async () => {
-    for (const kind of ["http", "copilot", "codex", "claude", "cursor"]) {
-      const env = harness("**Verdict:** NEEDS DIAGNOSIS");
-      env.deps.worker.kind = kind;
-      if (kind === "cursor") {
-        env.deps.worker.resumeRun = (id) => JSON.stringify({ agentId: id, runId: id, status: "running" });
-      }
-      let joined = "";
-      let starts = 0;
-      env.deps.worker.join = async (id) => {
-        joined = id;
-        return { status: "running", text: "" };
-      };
-      env.deps.worker.start = async () => {
-        starts++;
-        return { runId: "new" };
-      };
-      await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
-        ...env.deliveryState(),
-        markers: [{
-          kind: "delivery-lease",
-          body: JSON.stringify({ schemaVersion: 3, expiresAt: new Date(0).toISOString(), hostRunId: null, workerRunId: "run-9", workerPhase: "build" }),
-          createdAt: new Date(0).toISOString(),
-        }],
-      });
-      const result = await runTicket(env.deps, ticket());
-      assert.equal(result.outcome, "worker-running", kind);
-      assert.equal(starts, 0, kind);
-      assert.equal(joined, kind === "cursor" ? JSON.stringify({ agentId: "run-9", runId: "run-9", status: "running" }) : "run-9", kind);
-    }
-  });
-
-  it("never joins a leased run through a different worker scope or backend", async () => {
-    for (const change of ["scope", "kind"]) {
-      const env = harness("**Verdict:** NEEDS DIAGNOSIS");
-      let joins = 0;
-      let starts = 0;
-      env.deps.worker.contractFor = () => ({ lease: "none", publication: "worker", scope: "account-a" });
-      env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
-      env.deps.worker.join = async () => { joins++; return { status: "running", text: "" }; };
-      assert.equal((await runTicket(env.deps, ticket())).outcome, "worker-running");
-      env.deps.processAlive = () => false;
-      if (change === "scope") env.deps.worker.contractFor = () => ({ lease: "none", publication: "worker", scope: "account-b" });
-      else env.deps.worker.kind = "other";
-      env.deps.worker.join = async () => { joins++; return { status: "finished", text: "**Verdict:** WRONG DIAGNOSIS" }; };
-      const result = await runTicket(env.deps, ticket());
-      assert.equal(result.outcome, "worker-uncertain", change);
-      assert.equal(joins, 1, change);
-      assert.equal(starts, 1, change);
-    }
-  });
-
-  it("does not dispatch a worker that requires an atomic ticket lock without one", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
-    let starts = 0;
-    env.deps.worker.contractFor = () => ({ lease: "atomic", publication: "worker", scope: "test" });
-    env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
-    const result = await runTicket(env.deps, ticket());
-    assert.equal(result.outcome, "policy-error");
-    assert.match(result.detail, /atomic.*lock/i);
-    assert.equal(starts, 0);
-    assert.equal(env.deliveryState().markers.length, 0);
-  });
-
-  it("serializes concurrent runners before they inspect or dispatch the same ticket", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
-    env.deps.hostedRunActive = () => true;
-    let starts = 0;
-    env.deps.worker.contractFor = () => ({ lease: "atomic", publication: "worker", scope: "test" });
-    env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
-    env.deps.worker.join = async () => ({ status: "running", text: "" });
-    let previous = Promise.resolve();
-    env.deps.withTicketLock = async (_identifier, callback) => {
-      const prior = previous;
-      let release = () => {};
-      previous = new Promise<void>((resolve) => { release = resolve; });
-      await prior;
-      try { return await callback(); } finally { release(); }
-    };
-    const results = await Promise.all([runTicket(env.deps, ticket()), runTicket(env.deps, ticket())]);
-    assert.deepEqual(results.map((result) => result.outcome), ["worker-running", "skipped-lease"]);
-    assert.equal(starts, 1);
-  });
-
-  it("does not let a lock provider replay its protected callback", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
-    let starts = 0;
-    env.deps.worker.contractFor = () => ({ lease: "atomic", publication: "worker", scope: "test" });
-    env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
-    env.deps.worker.join = async () => ({ status: "running", text: "" });
-    env.deps.withTicketLock = async (_identifier, run) => { await run(); return run(); };
-    await assert.rejects(runTicket(env.deps, ticket()), /callback was invoked more than once/);
-    assert.equal(starts, 1);
-    const lease = env.deliveryState().markers.find((marker) => marker.kind === "delivery-lease");
-    assert.equal(JSON.parse(lease?.body ?? "{}").workerRunId, "run-1");
-  });
-
-  it("rechecks ticket requirements under the lock before dispatching", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
-    let starts = 0;
-    env.deps.worker.contractFor = () => ({ lease: "atomic", publication: "worker", scope: "test" });
-    env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
-    env.deps.tracker.get = async () => ticket({ criteriaRevision: "b".repeat(64) });
-    env.deps.withTicketLock = async (_identifier, callback) => callback();
-    const result = await runTicket(env.deps, ticket());
-    assert.equal(result.outcome, "blocked");
-    assert.match(result.detail, /requirements changed/i);
-    assert.equal(starts, 0);
-  });
-
-  it("rechecks worker eligibility under the lock when approval is revoked", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
-    let starts = 0;
-    env.deps.pack = { ...pack, eligibility: { mode: "command", command: "policy" } };
-    env.deps.runPackCommand = (_command, _cwd, stdin) => {
-      const approved = JSON.parse(stdin).labels.includes("approved");
-      return { status: 0, stdout: JSON.stringify(approved
-        ? { outcome: "eligible", reasonCode: "approved", reason: "approved" }
-        : { outcome: "blocked", reasonCode: "approval-missing", reason: "approval missing" }) };
-    };
-    env.deps.worker.contractFor = () => ({ lease: "atomic", publication: "worker", scope: "test" });
-    env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
-    env.deps.tracker.get = async () => ticket({ labels: [] });
-    env.deps.withTicketLock = async (_identifier, callback) => callback();
-    const result = await runTicket(env.deps, ticket({ labels: ["approved"] }));
-    assert.equal(result.outcome, "blocked");
-    assert.equal(result.reasonCode, "approval-missing");
-    assert.equal(starts, 0);
-  });
-
-  it("does not start a replacement when a previous worker's status is uncertain", async () => {
-    for (const mode of ["failed", "throw"]) {
-      const env = harness("**Verdict:** NEEDS DIAGNOSIS");
-      let starts = 0;
-      env.deps.worker.join = async () => {
-        if (mode === "throw") throw new Error("secret from transport");
-        return { status: "failed", text: "http worker join exceeded maxWaitMs" };
-      };
-      env.deps.worker.start = async () => {
-        starts++;
-        return { runId: "new" };
-      };
-      await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
-        ...env.deliveryState(),
-        markers: [{
-          kind: "delivery-lease",
-          body: JSON.stringify({ schemaVersion: 3, expiresAt: new Date(0).toISOString(), hostRunId: null, workerRunId: "run-9", workerPhase: "build" }),
-          createdAt: new Date(0).toISOString(),
-        }],
-      });
-      const result = await runTicket(env.deps, ticket());
-      assert.equal(result.outcome, "worker-uncertain", mode);
-      assert.equal(starts, 0, mode);
-      assert.match(result.detail, /previous worker.*status/i);
-      assert.doesNotMatch(result.detail, /secret/);
-    }
-  });
-
-  it("rejoins an expired HTTP worker at its real status URL without dispatching a replacement", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
-    const calls: string[] = [];
-    let now = 0;
-    env.deps.worker = httpWorker({
-      startUrl: "https://worker.example/start", statusUrl: "https://worker.example/status/{id}",
-      pollMs: 1, maxWaitMs: 1, nowMs: () => now, sleep: async (ms) => { now += ms; },
-      fetch: async (url, init) => {
-        calls.push(`${init?.method ?? "GET"} ${String(url)}`);
-        return Response.json({ status: "running" });
-      },
-    });
-    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
-      ...env.deliveryState(),
-      markers: [{
-        kind: "delivery-lease",
-        body: JSON.stringify({ schemaVersion: 3, expiresAt: new Date(0).toISOString(), hostRunId: null, workerRunId: "run-9", workerPhase: "build" }),
-        createdAt: new Date(0).toISOString(),
-      }],
-    });
-    const result = await runTicket(env.deps, ticket());
-    assert.equal(result.outcome, "worker-uncertain", result.detail);
-    assert(calls.length > 0);
-    assert(calls.every((call) => call === "GET https://worker.example/status/run-9"));
-  });
-
-  it("can continue after an adapter confirms the previous worker is terminal", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
-    let starts = 0;
-    env.deps.worker.join = async () => starts === 0
-      ? { status: "failed", failure: "terminal", text: "cancelled" }
-      : { status: "finished", text: "**Verdict:** NEEDS DIAGNOSIS" };
-    env.deps.worker.start = async () => {
-      starts++;
-      return { runId: "new" };
-    };
-    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
-      ...env.deliveryState(),
-      markers: [{
-        kind: "delivery-lease",
-        body: JSON.stringify({ schemaVersion: 3, expiresAt: new Date(0).toISOString(), hostRunId: null, workerRunId: "run-9", workerPhase: "ground" }),
-        createdAt: new Date(0).toISOString(),
-      }],
-    });
-    const result = await runTicket(env.deps, ticket());
-    assert.equal(result.outcome, "verdict");
-    assert.equal(starts, 1);
-  });
-
-  it("uses a finished grounding result after restart instead of dispatching it again", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
-    let starts = 0;
-    let joins = 0;
-    env.deps.worker.start = async () => { starts++; return { runId: "ground-1" }; };
-    env.deps.worker.join = async () => ++joins === 1
-      ? { status: "running", text: "" }
-      : { status: "finished", text: "**Verdict:** NEEDS DIAGNOSIS" };
-    assert.equal((await runTicket(env.deps, ticket())).outcome, "worker-running");
-    env.deps.processAlive = () => false;
-    assert.equal((await runTicket(env.deps, ticket())).outcome, "verdict");
-    assert.equal(starts, 1);
-  });
-
-  it("uses a finished build after restart with its original revision-bound work order", async () => {
-    const env = harness(BUILDABLE);
-    const starts: string[] = [];
-    let buildJoins = 0;
-    env.deps.worker.start = async (input) => {
-      starts.push(input.phase ?? "missing");
-      return { runId: `${input.phase}-1` };
-    };
-    env.deps.worker.join = async (id) => id === "build-1" && ++buildJoins === 1
-      ? { status: "running", text: "" }
-      : { status: "finished", branch: "delivery/api-1", head: "abc", text: BUILDABLE };
-    assert.equal((await runTicket(env.deps, ticket())).outcome, "worker-running");
-    env.deps.processAlive = () => false;
-    assert.equal((await runTicket(env.deps, ticket())).outcome, "landed");
-    assert.deepEqual(starts, ["ground", "build"]);
-    assert.equal(env.merged(), true);
-  });
-
-  it("does not reuse a worker handoff after the criteria revision changes", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
-    let starts = 0;
-    let joins = 0;
-    env.deps.worker.start = async () => ({ runId: `ground-${++starts}` });
-    env.deps.worker.join = async () => ++joins === 1
-      ? { status: "running", text: "" }
-      : { status: "finished", text: joins === 2 ? "**Verdict:** WRONG DIAGNOSIS\nold revision" : "**Verdict:** NEEDS DIAGNOSIS\nnew revision" };
-    assert.equal((await runTicket(env.deps, ticket())).outcome, "worker-running");
-    env.deps.processAlive = () => false;
-    assert.equal((await runTicket(env.deps, ticket({ criteriaRevision: "b".repeat(64) }))).outcome, "verdict");
-    assert.equal(starts, 2);
-    assert(env.comments.some((comment) => comment.includes("new revision")));
-    assert(!env.comments.some((comment) => comment.includes("old revision")));
-  });
-
-  it("does not rebuild when a finished build's original work order is missing", async () => {
-    const env = harness(BUILDABLE);
-    const starts: string[] = [];
-    let buildJoins = 0;
-    env.deps.worker.start = async (input) => { starts.push(input.phase ?? "missing"); return { runId: `${input.phase}-1` }; };
-    env.deps.worker.join = async (id) => id === "build-1" && ++buildJoins === 1
-      ? { status: "running", text: "" }
-      : { status: "finished", branch: "delivery/api-1", head: "abc", text: BUILDABLE };
-    assert.equal((await runTicket(env.deps, ticket())).outcome, "worker-running");
-    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
-      ...env.deliveryState(), markers: env.deliveryState().markers.filter((marker) => marker.kind !== "work-order"),
-    });
-    env.deps.processAlive = () => false;
-    const result = await runTicket(env.deps, ticket());
-    assert.equal(result.outcome, "worker-uncertain");
-    assert.match(result.detail, /no matching work order/);
-    assert.deepEqual(starts, ["ground", "build"]);
-    assert.equal(env.merged(), false);
-  });
-
-  it("continues a Devin worker across ground and build restarts through the real loop", async () => {
-    const directory = realpathSync(mkdtempSync(join(tmpdir(), "loop-devin-")));
-    const env = harness(BUILDABLE);
-    let creates = 0;
-    let ids = 0;
-    const reads = new Map<string, number>();
-    const phases: string[] = [];
-    const sentPrompts: string[] = [];
-    const tags: string[] = [];
-    const api = devinApi({ baseUrl: "https://devin.example", organization: "org-1", token: "test", timeoutMs: 1000,
-      fetch: async (url, init) => {
-        if (init?.method === "POST") {
-          const request = JSON.parse(String(init.body));
-          sentPrompts.push(request.prompt);
-          tags.push(request.tags[0]);
-        }
-        const id = init?.method === "POST" ? `session-${++creates}` : String(url).split("/").at(-1)!;
-        const count = (reads.get(id) ?? 0) + (init?.method === "POST" ? 0 : 1);
-        reads.set(id, count);
-        return Response.json({ session_id: id, status: "running", status_detail: count > 1 ? "finished" : "working",
-          acus_consumed: 0.1, child_session_ids: [], security_profile: { selection: "profile", profile_id: "test" }, structured_output: { text: "test handoff" } });
-      } });
-    const make = () => devinWorker({ api, journal: workerJournal(directory), newId: () => `op-${++ids}`, maxRuntimeMs: 120_000,
-      turns: { run: async () => ({ stopReason: "end_turn", output: { text: "test handoff" } }) },
-      finalize: "Finalize the existing handoff",
-      prepare: async (input) => {
-        assert(input.phase && input.criteriaRevision && input.identifier);
-        phases.push(input.phase);
-        return { request: { prompt: input.prompt, repo: "acme/api", profileId: "test", maxAcu: 1, schema: { type: "object" } },
-          binding: { repoUrl: input.repoUrl, baseRef: input.baseRef, baseSha: "a".repeat(40), revision: input.criteriaRevision, identifier: input.identifier, phase: input.phase, actor: "test-runner", deadline: Date.now() + 60_000,
-            profileId: "test", providerRepo: "acme/api", maxAcu: 1, maxRuntimeMs: 120_000 } };
-      },
-      accept: async ({ binding }) => binding.phase === "ground"
-        ? { status: "finished", text: BUILDABLE }
-        : { status: "finished", branch: "delivery/api-1", head: "abc", text: BUILDABLE },
-    });
-    try {
-      env.deps.worker = make();
-      env.deps.withTicketLock = async (_identifier, run) => run(); // This test is serial; not proof of a distributed lock.
-      assert.equal((await runTicket(env.deps, ticket())).outcome, "worker-running");
-      env.deps.processAlive = () => false;
-      env.deps.worker = make();
-      assert.equal((await runTicket(env.deps, ticket())).outcome, "worker-running");
-      env.deps.worker = make();
-      assert.equal((await runTicket(env.deps, ticket())).outcome, "landed");
-      assert.deepEqual(phases, ["ground", "build"]);
-      assert.equal(creates, 2);
-      assert.equal(sentPrompts.length, 2);
-      for (const prompt of sentPrompts) assert.match(prompt, /The install owns the concrete proof/);
-      assert.match(sentPrompts[1], /runner.*publish/i);
-      assert.doesNotMatch(sentPrompts[1], /push (a branch|these branches)/i);
-      assert.deepEqual(tags, [api.operationTag("op-1"), api.operationTag("op-2")]);
-      assert.equal(env.merged(), true);
-    } finally { rmSync(directory, { recursive: true, force: true }); }
-  });
-
-  it("keeps the Devin lease and stops before build when a client policy rejects it", async () => {
-    const directory = realpathSync(mkdtempSync(join(tmpdir(), "loop-devin-model-")));
-    const env = harness(BUILDABLE);
-    let creates = 0;
-    const api = devinApi({ baseUrl: "https://devin.example", organization: "org-1", token: "test", timeoutMs: 1000,
-      fetch: async (_url, init) => {
-        if (init?.method === "POST") creates++;
-        return Response.json({ session_id: "session-1", status: "running", status_detail: "finished", devin_mode: "normal",
-          acus_consumed: 0.1, child_session_ids: [], security_profile: { selection: "profile", profile_id: "test" }, structured_output: { text: BUILDABLE } });
-      } });
-    env.deps.worker = devinWorker({ api, journal: workerJournal(directory), newId: () => "op-1", maxRuntimeMs: 120_000,
-      turns: { run: async () => ({ stopReason: "end_turn", output: { text: BUILDABLE } }) },
-      finalize: "Finalize the existing handoff",
-      prepare: async (input) => {
-        assert(input.phase && input.criteriaRevision && input.identifier);
-        return { request: { prompt: input.prompt, repo: "acme/api", profileId: "test", maxAcu: 1, schema: {} },
-          binding: { repoUrl: input.repoUrl, baseRef: input.baseRef, baseSha: "a".repeat(40), revision: input.criteriaRevision, identifier: input.identifier, phase: input.phase, actor: "test-runner", deadline: Date.now() + 60_000,
-            profileId: "test", providerRepo: "acme/api", maxAcu: 1, maxRuntimeMs: 120_000 } };
-      },
-      accept: async () => { throw new Error("client policy rejected the handoff"); },
-    });
-    env.deps.withTicketLock = async (_identifier, run) => run(); // This test is serial; not proof of a distributed lock.
-    try {
-      const result = await runTicket(env.deps, ticket());
-      assert.equal(result.outcome, "worker-uncertain");
-      assert.equal(creates, 1);
-      assert.equal(env.merged(), false);
-      const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
-      assert.equal(JSON.parse(lease?.body ?? "{}").workerRunId, "op-1");
-    } finally { rmSync(directory, { recursive: true, force: true }); }
-  });
-
-  it("stamps the local owner on a lease while the run holds it", async () => {
-    const previousGithub = process.env.GITHUB_RUN_ID;
-    delete process.env.GITHUB_RUN_ID;
-    try {
-      const env = harness("**Verdict:** NEEDS DIAGNOSIS");
-      const start = env.deps.worker.start.bind(env.deps.worker);
-      let held: { owner?: { host: string; pid: number } } = {};
-      env.deps.worker.start = async (input) => {
-        const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
-        held = JSON.parse(lease?.body ?? "{}");
-        return start(input);
-      };
-      await runTicket(env.deps, ticket());
-      assert.deepEqual(held.owner, { host: hostname(), pid: process.pid });
-    } finally {
-      if (previousGithub === undefined) delete process.env.GITHUB_RUN_ID;
-      else process.env.GITHUB_RUN_ID = previousGithub;
-    }
-  });
-
   it("keeps a v2 lease whose Actions run is still live", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
-    env.deps.hostedRunActive = () => true;
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
+    env.deps.githubRunActive = () => true;
     const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
     await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
       ...env.deliveryState(),
       markers: [{
         kind: "delivery-lease",
-        body: JSON.stringify({ schemaVersion: 3, expiresAt: future, hostRunId: "42", workerRunId: "run-9", workerPhase: "ground" }),
+        body: JSON.stringify({ schemaVersion: 2, expiresAt: future, ghaRunId: "42", cursorAgentId: null, cursorRunId: "run-9", cursorPhase: "ground" }),
         createdAt: new Date(0).toISOString(),
       }],
     });
@@ -2304,7 +1572,7 @@ describe("loop", () => {
 
   it("merges api before a client that the work order listed first", async () => {
     const env = harness(
-      BUILDABLE.replace("**Repos:** `api`", "**Repos:** `customer-app, api`"),
+      revise(BUILDABLE, (draft) => { draft.workOrder!.repos = ["customer-app", "api"]; }),
     );
     const api = { name: "api", url: "https://github.com/acme/api", trunk: "development" };
     const client = { name: "customer-app", url: "https://github.com/acme/customer-app", trunk: "main" };
@@ -2328,7 +1596,7 @@ describe("loop", () => {
 
   it("waits until every surface is ready before merging the first", async () => {
     const env = harness(
-      BUILDABLE.replace("**Repos:** `api`", "**Repos:** `api, admin-web`"),
+      revise(BUILDABLE, (draft) => { draft.workOrder!.repos = ["api", "admin-web"]; }),
     );
     const api = { name: "api", url: "https://github.com/acme/api", trunk: "development" };
     const web = { name: "admin-web", url: "https://github.com/acme/admin-web", trunk: "development" };
@@ -2454,66 +1722,6 @@ describe("loop", () => {
     assert.equal(env.deliveryState().markers.some((marker) => marker.kind === "land-resume"), false);
   });
 
-  it("settles landed commits from the saved work order without grounding again", async () => {
-    const env = harness(BUILDABLE);
-    let starts = 0;
-    env.deps.worker.start = async () => {
-      starts += 1;
-      return { runId: "run-1" };
-    };
-    await seedLandResume(env, false, [{ repo: "api", sha: "trunk" }]);
-    const state = await env.deps.tracker.stateStore.readDeliveryState("API-1");
-    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
-      ...state,
-      markers: [
-        ...state.markers.filter((marker) => marker.kind !== "land-resume"),
-        { kind: "landed-commits", body: JSON.stringify([{ repo: "api", sha: "oldtrunk" }]), createdAt: new Date(0).toISOString() },
-      ],
-    });
-    env.deps.pack = { ...pack, promotionStages: [{ id: "delivery", target: "opaque-target", authorization: "deliver", promoteCommand: "promote", repos: ["api"], verifyCommand: "verify" }] };
-    env.deps.lookupHead = () => "trunk";
-    const compared: string[] = [];
-    env.deps.forge.compare = async (input) => {
-      compared.push(`${input.base}..${input.head}`);
-      return input.head === "oldtrunk" ? "behind" : "ahead";
-    };
-    const promoted: string[] = [];
-    env.deps.runPackCommand = (command, _cwd, stdin) => {
-      if (command === "promote") return { status: 0, stdout: "" };
-      const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
-      promoted.push(...(input.landedShas ?? []).map((row) => row.sha));
-      return { status: 0, stdout: receiptFor({ stageId: input.stageId, target: input.target, criteriaRevision: input.criteriaRevision ?? "", deployed: input.landedShas ?? [] }) };
-    };
-    const result = await runTicket(env.deps, ticket());
-    assert.equal(starts, 0);
-    assert.equal(result.outcome, "landed");
-    assert.equal(env.state(), pack.status.complete);
-    assert.ok(compared.includes("main..oldtrunk"));
-    assert.deepEqual(promoted, ["trunk"], "verification runs at the trunk tip, which descends from the landed commit");
-  });
-
-  it("grounds again when the landed commits are not on trunk", async () => {
-    const env = harness(BUILDABLE);
-    await seedLandResume(env, false, [{ repo: "api", sha: "trunk" }]);
-    const state = await env.deps.tracker.stateStore.readDeliveryState("API-1");
-    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
-      ...state,
-      markers: [
-        ...state.markers.filter((marker) => marker.kind !== "land-resume"),
-        { kind: "landed-commits", body: JSON.stringify([{ repo: "api", sha: "elsewhere" }]), createdAt: new Date(0).toISOString() },
-      ],
-    });
-    env.deps.forge.compare = async () => "diverged";
-    let starts = 0;
-    const start = env.deps.worker.start.bind(env.deps.worker);
-    env.deps.worker.start = async (input) => {
-      starts += 1;
-      return start(input);
-    };
-    await runTicket(env.deps, ticket());
-    assert.ok(starts > 0);
-  });
-
   it("keeps the v2 resume marker while quality is still pending", async () => {
     const env = harness(BUILDABLE);
     let starts = 0;
@@ -2603,7 +1811,7 @@ describe("loop", () => {
         'test -z "$AWS_ACCESS_KEY_ID"',
         'test -z "$AWS_SECRET_ACCESS_KEY"',
         'test -z "$DELIVERY_LOOP_GITHUB_MINT"',
-        'test "$CI" = "true"',
+        'test "$CI" = "1"',
         'test -n "$PATH"',
         'test "$(cat candidate.txt)" = "candidate"',
         'printf "quality\\n" >> "$QUALITY_EVENT_FILE"',
@@ -2637,7 +1845,6 @@ describe("loop", () => {
       };
       env.deps.forge.quality = async ({ headSha }) => {
         events.push(`workflow:${headSha}`);
-        if (headSha === "newer-trunk-tip") return { state: "success", detail: "tip workflow green" };
         if (headSha !== candidateSha) return { state: "failure", detail: `unexpected SHA ${headSha}` };
         workflowReads += 1;
         return workflowReads === 1
@@ -2662,9 +1869,9 @@ describe("loop", () => {
       const second = await runTicket(env.deps, ticket());
       assert.equal(second.outcome, "landed");
       assert.equal(env.state(), pack.status.complete);
-      assert.ok(events.includes("workflow:newer-trunk-tip"), "a resumed page promotes the trunk tip that now holds the landed commit");
-      assert.ok(events.indexOf("promote") > events.lastIndexOf("workflow:newer-trunk-tip"));
-      assert.equal(env.deliveryState().stageReceipts[0]?.deployed[0]?.sha, "newer-trunk-tip");
+      assert.equal(events.includes("workflow:newer-trunk-tip"), false);
+      assert.ok(events.indexOf("promote") > events.lastIndexOf(`workflow:${candidateSha}`));
+      assert.equal(env.deliveryState().stageReceipts[0]?.deployed[0]?.sha, candidateSha);
     } finally {
       rmSync(root, { recursive: true, force: true });
       for (const [name, value] of previous) {
@@ -2686,13 +1893,6 @@ describe("loop", () => {
       workerKeys: { primary: "CURSOR_API_KEY", fallback: "CURSOR_API_KEY_FALLBACK" },
       commitActorTokenEnv: "COMMIT_ACTOR_TOKEN",
       jira: { apiBaseUrl: "https://jira.example", authHeaderEnv: "JIRA_AUTH_HEADER", intakeJql: "project = APP", approvalFieldId: "customfield_1" },
-    };
-    env.deps.runtime = {
-      kind: "test-runtime",
-      credentialEnvironment: {
-        deploymentPrefixes: ["AWS_"],
-        deploymentConfigNames: ["AWS_REGION", "AWS_DEFAULT_REGION"],
-      },
     };
     const credentialNames = ["GH_TOKEN", "GITHUB_TOKEN", "AWS_ACCESS_KEY_ID", "LINEAR_API_KEY", "JIRA_AUTH_HEADER", "CURSOR_API_KEY", "CURSOR_API_KEY_FALLBACK", "WORKER_HTTP_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "COMMIT_ACTOR_TOKEN"];
     const previous = new Map(credentialNames.map((name) => [name, process.env[name]]));
@@ -2785,17 +1985,14 @@ describe("loop", () => {
   });
 
   it("covers exactly the criteria scoped to each stage", async () => {
-    const ground = BUILDABLE.replace(
-      `| ID | Text | Source |
-| --- | --- | --- |
-| single-charge | Preserve one charge path. | Issue description`,
-      `| ID | Text | Source | Stages | Repos |
-| --- | --- | --- | --- | --- |
-| api-path | Preserve one charge path. | Issue description | shared | api |
-| handset-path | Keep the handset path. | Issue description | handset | mobile`,
-    );
+    const ground = revise(BUILDABLE, (draft) => {
+      draft.workOrder!.criteria = [
+        { id: "api-path", text: "Preserve one charge path.", source: "Issue description", stages: ["shared"], repos: ["api"] },
+        { id: "handset-path", text: "Keep the handset path.", source: "Issue description", stages: ["handset"], repos: ["mobile"] },
+      ];
+    });
     const env = harness(ground);
-    env.deps.ownerHeal = async () => "**Heal:** wait";
+    env.deps.ownerHeal = async () => '{"heal":"wait"}';
     const mobile = { name: "mobile", url: "https://github.com/acme/mobile", trunk: "main" };
     env.deps.pack = {
       ...pack,
@@ -2828,17 +2025,14 @@ describe("loop", () => {
     assert.equal(env.deliveryState().stageReceipts.find((item) => item.stageId === "handset")?.outcome, "not-applicable");
     assert.equal(env.state(), "Todo");
 
-    const both = BUILDABLE.replace(
-      `| ID | Text | Source |
-| --- | --- | --- |
-| single-charge | Preserve one charge path. | Issue description`,
-      `| ID | Text | Source | Stages |
-| --- | --- | --- | --- |
-| first-path | Preserve one charge path. | Issue description | stage-one |
-| second-path | Keep the second path. | Issue description | stage-two`,
-    );
+    const both = revise(BUILDABLE, (draft) => {
+      draft.workOrder!.criteria = [
+        { id: "first-path", text: "Preserve one charge path.", source: "Issue description", stages: ["stage-one"] },
+        { id: "second-path", text: "Keep the second path.", source: "Issue description", stages: ["stage-two"] },
+      ];
+    });
     const split = harness(both);
-    split.deps.ownerHeal = async () => "**Heal:** wait";
+    split.deps.ownerHeal = async () => '{"heal":"wait"}';
     split.deps.pack = {
       ...pack,
       promotionStages: [
@@ -2906,7 +2100,7 @@ describe("loop", () => {
 
   it("records a stage with no landed repos as not applicable", async () => {
     const env = harness(BUILDABLE);
-    env.deps.ownerHeal = async () => "**Heal:** wait";
+    env.deps.ownerHeal = async () => '{"heal":"wait"}';
     env.deps.pack = {
       ...pack,
       promotionStages: [
@@ -2928,7 +2122,7 @@ describe("loop", () => {
 
   it("blocks the stage that exceeds its own command timeout", async () => {
     const env = harness(BUILDABLE);
-    env.deps.ownerHeal = async () => "**Heal:** wait";
+    env.deps.ownerHeal = async () => '{"heal":"wait"}';
     env.deps.pack = {
       ...pack,
       promotionStages: [{
@@ -2956,7 +2150,7 @@ describe("loop", () => {
     assert.equal(env.state(), "Todo");
 
     const verifyEnv = harness(BUILDABLE);
-    verifyEnv.deps.ownerHeal = async () => "**Heal:** wait";
+    verifyEnv.deps.ownerHeal = async () => '{"heal":"wait"}';
     verifyEnv.deps.pack = {
       ...pack,
       promotionStages: [{
@@ -2999,7 +2193,7 @@ describe("loop", () => {
     const env = harness(BUILDABLE);
     const root = mkdtempSync(join(tmpdir(), "stage-timeout-"));
     env.deps.cwd = root;
-    env.deps.ownerHeal = async () => "**Heal:** wait";
+    env.deps.ownerHeal = async () => '{"heal":"wait"}';
     env.deps.pack = {
       ...pack,
       agent: { url: pack.repos[0]!.url, trunk: "main" },
@@ -3053,512 +2247,9 @@ describe("loop", () => {
     assert.equal(env.state(), pack.status.complete);
   });
 
-  it("blocks a stage on a failed preflight without promoting or spending a heal attempt", async () => {
-    const env = harness(BUILDABLE);
-    let heals = 0;
-    env.deps.ownerHeal = async () => { heals += 1; return "**Heal:** wait"; };
-    env.deps.pack = {
-      ...pack,
-      promotionStages: [{
-        id: "deliver-stage",
-        target: "opaque-target",
-        authorization: "deliver",
-        preflightCommand: "preflight",
-        promoteCommand: "promote",
-        repos: ["api"],
-        verifyCommand: "verify",
-      }],
-    };
-    const events: string[] = [];
-    env.deps.runPackCommand = (command, _cwd, stdin) => {
-      events.push(command);
-      const input = JSON.parse(stdin) as { phase?: string };
-      return command === "preflight"
-        ? { status: 1, stdout: "", stderr: "browser login expired" }
-        : { status: 0, stdout: input.phase ?? "" };
-    };
-    const result = await runTicket(env.deps, ticket());
-    assert.equal(result.outcome, "blocked");
-    assert.equal(result.reasonCode, "prerequisite");
-    assert.match(result.detail, /preflight failed: .*browser login expired/);
-    assert.deepEqual(events, ["preflight"]);
-    assert.equal(heals, 0);
-    assert.equal(env.deliveryState().markers.filter((marker) => marker.kind === "owner-heal").length, 0);
-    assert.equal(env.state(), "Todo");
-  });
-
-  it("runs a passing preflight before promotion", async () => {
-    const env = harness(BUILDABLE);
-    env.deps.pack = {
-      ...pack,
-      promotionStages: [{
-        id: "deliver-stage",
-        target: "opaque-target",
-        authorization: "deliver",
-        preflightCommand: "preflight",
-        promoteCommand: "promote",
-        repos: ["api"],
-        verifyCommand: "verify",
-      }],
-    };
-    const events: string[] = [];
-    env.deps.runPackCommand = (command, _cwd, stdin) => {
-      events.push(command);
-      const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
-      if (command === "verify") {
-        return { status: 0, stdout: receiptFor({ stageId: input.stageId, target: input.target, criteriaRevision: input.criteriaRevision ?? "", deployed: input.landedShas ?? [] }) };
-      }
-      return { status: 0, stdout: "" };
-    };
-    const result = await runTicket(env.deps, ticket());
-    assert.equal(result.outcome, "landed");
-    assert.deepEqual(events, ["preflight", "promote", "verify"]);
-  });
-
-  describe("candidate check before landing", () => {
-    const BASELINE = BUILDABLE.replace(
-      "| ID | Text | Source |\n| --- | --- | --- |\n| single-charge | Preserve one charge path. | Issue description |",
-      "| ID | Text | Source | Baseline |\n| --- | --- | --- | --- |\n| single-charge | Preserve one charge path. | Issue description | pass |\n| new-refund | Refund once. | Issue description | fail |",
-    );
-    assert.notEqual(BASELINE, BUILDABLE);
-
-    function fixture(command: string | undefined, candidateCheck: (input: Record<string, unknown>) => { status: number; stdout: string; stderr?: string }, ground = BASELINE) {
-      const root = mkdtempSync(join(tmpdir(), "dl-candidate-check-"));
-      const seed = join(root, "seed");
-      mkdirSync(seed);
-      const run = (args: string[], cwd = seed) => {
-        const result = spawnSync("git", args, { cwd, encoding: "utf8" });
-        assert.equal(result.status, 0, result.stderr);
-        return result.stdout.trim();
-      };
-      run(["init", "-b", "main"]);
-      run(["config", "user.name", "Delivery Loop Test"]);
-      run(["config", "user.email", "delivery-loop-test@example.test"]);
-      writeFileSync(join(seed, "candidate.txt"), "base\n");
-      run(["add", "candidate.txt"]);
-      run(["commit", "-m", "base"]);
-      const baseSha = run(["rev-parse", "HEAD"]);
-      run(["checkout", "-b", "delivery/api-1"]);
-      writeFileSync(join(seed, "candidate.txt"), "candidate\n");
-      run(["commit", "-am", "candidate"]);
-      const candidateSha = run(["rev-parse", "HEAD"]);
-      const remote = join(root, "remote.git");
-      run(["clone", "--bare", seed, remote], root);
-      const checkout = join(root, "checkout");
-      run(["clone", "--branch", "main", "--single-branch", remote, checkout], root);
-      run(["config", `url.file://${remote}.insteadOf`, "https://github.com/acme/api"], checkout);
-      mkdirSync(join(checkout, "node_modules"));
-      writeFileSync(join(checkout, ".git", "info", "exclude"), "node_modules\n");
-      const env = harness(ground);
-      env.deps.cwd = checkout;
-      env.deps.pack = {
-        ...pack,
-        agent: { url: pack.repos[0]!.url, trunk: "main" },
-        landingStrategy: "fast-forward",
-        ...(command ? { candidateCheckCommand: command } : {}),
-        promotionStages: [{ id: "delivery", target: "opaque-target", authorization: "deliver", promoteCommand: "promote", repos: ["api"], verifyCommand: "verify" }],
-      };
-      env.deps.lookupHead = (_url, ref) => ref === "delivery/api-1" ? candidateSha : baseSha;
-      env.deps.forge.compare = async () => "ahead";
-      const events: string[] = [];
-      const inputs: Record<string, unknown>[] = [];
-      const logs: string[] = [];
-      env.deps.engineLog = (line) => logs.push(line);
-      env.deps.forge.directLand = async () => { events.push("land"); return candidateSha; };
-      env.deps.forge.quality = async () => ({ state: "pending", detail: "workflow running" });
-      env.deps.runCommand = (cmd, cwd, childEnv) => {
-        if (cmd === command) {
-          events.push("candidate-check");
-          assert.equal(cwd, checkout, "the gate runs from the client's own checkout");
-          assert.equal(readFileSync(join(cwd, "candidate.txt"), "utf8"), "base\n");
-          const file = childEnv?.DELIVERY_LOOP_CANDIDATE_INPUT;
-          assert.ok(file && !file.startsWith(cwd), "the input file is outside the checkout");
-          const input = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
-          const candidateDir = String(input.candidateDir);
-          assert.notEqual(candidateDir, checkout);
-          assert.equal(readFileSync(join(candidateDir, "candidate.txt"), "utf8"), "candidate\n");
-          assert.equal(existsSync(join(candidateDir, "node_modules")), false, "the candidate checkout is cold");
-          inputs.push({ ...input, candidateDir: "<dir>" });
-          return candidateCheck(input);
-        }
-        events.push("quality");
-        return { status: 0, stdout: "" };
-      };
-      return { env, events, inputs, logs, baseSha, candidateSha, cleanup: () => rmSync(root, { recursive: true, force: true }) };
-    }
-
-    const report = (results: { id: string; passed: boolean }[]) => ({ status: 0, stdout: `installing\n${JSON.stringify({ outcome: "checked", results })}\n` });
-
-    const WRITES = BUILDABLE.replace(
-      "| ID | Text | Source |\n| --- | --- | --- |\n| single-charge | Preserve one charge path. | Issue description |",
-      "| ID | Text | Source | Effects |\n| --- | --- | --- | --- |\n| single-charge | Preserve one charge path. | Issue description | |\n| upload-file | Upload a file. | Issue description | write |",
-    );
-    assert.notEqual(WRITES, BUILDABLE);
-
-    it("never accepts a write criterion without a fixture lifecycle to clean up after it", async () => {
-      const f = fixture(undefined, () => report([]), WRITES);
-      try {
-        const result = await runTicket(f.env.deps, ticket());
-        assert.equal(result.outcome, "quality-failed");
-        assert.match(result.detail, /^effects: criteria upload-file declare writes but a stage they apply to has no fixtureCommand/);
-        assert.equal(f.events.includes("land"), false, "nothing lands");
-      } finally {
-        f.cleanup();
-      }
-    });
-
-    it("lands a write criterion once its stage owns a fixture lifecycle, and tells the build worker what a write means", async () => {
-      const f = fixture(undefined, () => report([]), WRITES);
-      try {
-        const [stage] = f.env.deps.pack.promotionStages;
-        f.env.deps.pack = { ...f.env.deps.pack, promotionStages: [{ ...stage!, fixtureCommand: "fixture" }] };
-        const prompts: string[] = [];
-        const start = f.env.deps.worker.start.bind(f.env.deps.worker);
-        f.env.deps.worker.start = async (input) => {
-          prompts.push(input.prompt);
-          return start(input);
-        };
-        await runTicket(f.env.deps, ticket());
-        assert.ok(f.events.includes("land"));
-        const build = prompts.find((prompt) => prompt.includes("Acceptance matrix for implementation"));
-        assert.ok(build?.includes("| ID | Text | Source | Effects |"), "the matrix carries the Effects column");
-        assert.match(build ?? "", /Effects is write is checked by a verifier that lets it change data, but only data it created itself/);
-      } finally {
-        f.cleanup();
-      }
-    });
-
-    describe("landed branch cleanup", () => {
-      async function land(options: { enabled?: boolean; fail?: boolean }) {
-        const f = fixture(undefined, () => report([]), BUILDABLE);
-        const deleted: { repoUrl: string; branch: string; expectedSha: string }[] = [];
-        f.env.deps.pack = { ...f.env.deps.pack, ...(options.enabled === undefined ? {} : { deleteLandedBranches: options.enabled }) };
-        f.env.deps.forge.deleteBranch = async (input) => {
-          deleted.push(input);
-          if (options.fail) throw new Error("branch protection forbids deleting it");
-          return "deleted";
-        };
-        const result = await runTicket(f.env.deps, ticket());
-        return { f, deleted, result };
-      }
-
-      it("deletes the branch it landed, conditional on the landed commit", async () => {
-        const { f, deleted, result } = await land({ enabled: true });
-        try {
-          assert.ok(f.events.includes("land"));
-          assert.equal(result.outcome, "quality-pending");
-          assert.deepEqual(deleted, [{ repoUrl: f.env.deps.pack.repos[0]!.url, branch: "delivery/api-1", expectedSha: f.candidateSha }]);
-          assert.ok(f.logs.some((line) => line.includes("deleted landed branch delivery/api-1")));
-        } finally {
-          f.cleanup();
-        }
-      });
-
-      it("keeps the branch unless the pack asks for deletion", async () => {
-        for (const enabled of [undefined, false]) {
-          const { f, deleted } = await land({ enabled });
-          try {
-            assert.ok(f.events.includes("land"));
-            assert.deepEqual(deleted, []);
-          } finally {
-            f.cleanup();
-          }
-        }
-      });
-
-      it("treats a failed delete as housekeeping: noted, never a failed ticket", async () => {
-        const { f, deleted, result } = await land({ enabled: true, fail: true });
-        try {
-          assert.equal(deleted.length, 1);
-          assert.equal(result.outcome, "quality-pending", "the landing goes on as if nothing had failed");
-          assert.ok(f.logs.some((line) => line.includes("kept landed branch delivery/api-1: branch protection forbids deleting it")));
-        } finally {
-          f.cleanup();
-        }
-      });
-
-      it("never deletes a repo's trunk", async () => {
-        const deleted: string[] = [];
-        const repo = { name: "api", url: "https://git.example/acme/api.git", trunk: "main" };
-        await deleteLandedBranches(
-          {
-            pack: { ...pack, deleteLandedBranches: true },
-            forge: { deleteBranch: async (input: { branch: string }) => { deleted.push(input.branch); return "deleted" as const; } },
-            engineLog: () => {},
-          } as never,
-          [
-            { repo, branch: "main", sha: "a".repeat(40) },
-            { repo, branch: "", sha: "a".repeat(40) },
-            { repo, branch: "feature/x", sha: "a".repeat(40) },
-          ],
-        );
-        assert.deepEqual(deleted, ["feature/x"]);
-      });
-    });
-
-    it("restricts a write criterion to the stages it names", async () => {
-      const ground = WRITES.replace(
-        "| ID | Text | Source | Effects |\n| --- | --- | --- | --- |\n| single-charge | Preserve one charge path. | Issue description | |\n| upload-file | Upload a file. | Issue description | write |",
-        "| ID | Text | Source | Stages | Effects |\n| --- | --- | --- | --- | --- |\n| single-charge | Preserve one charge path. | Issue description | delivery, other | |\n| upload-file | Upload a file. | Issue description | delivery | write |",
-      );
-      assert.notEqual(ground, WRITES);
-      const f = fixture(undefined, () => report([]), ground);
-      try {
-        const [first] = f.env.deps.pack.promotionStages;
-        f.env.deps.pack = {
-          ...f.env.deps.pack,
-          promotionStages: [
-            { ...first!, fixtureCommand: "fixture" },
-            { ...first!, id: "other", target: "other-target", promoteCommand: "promote-other", verifyCommand: "verify-other" },
-          ],
-        };
-        await runTicket(f.env.deps, ticket());
-        assert.ok(f.events.includes("land"), "the write criterion applies only to the stage that has a fixture command");
-      } finally {
-        f.cleanup();
-      }
-    });
-
-    it("lands only after every declared baseline behaves as declared", async () => {
-      const f = fixture("candidate-check", () => report([{ id: "single-charge", passed: true }, { id: "new-refund", passed: false }]));
-      try {
-        const result = await runTicket(f.env.deps, ticket());
-        assert.equal(result.outcome, "quality-pending");
-        assert.deepEqual(f.events.slice(0, 3), ["candidate-check", "quality", "land"]);
-        assert.deepEqual(f.inputs[0], {
-          ticketId: "API-1",
-          criteriaRevision: ticket().criteriaRevision,
-          repo: "api",
-          branch: "delivery/api-1",
-          headSha: f.candidateSha,
-          trunkSha: f.baseSha,
-          criteria: [{ id: "single-charge", baseline: "pass" }, { id: "new-refund", baseline: "fail" }],
-          candidateDir: "<dir>",
-        });
-        assert.ok(f.logs.some((line) => line.includes("candidate check ok on api")));
-      } finally {
-        f.cleanup();
-      }
-    });
-
-    it("stops before landing when a check does not behave as declared", async () => {
-      const f = fixture("candidate-check", () => report([{ id: "single-charge", passed: false }, { id: "new-refund", passed: true }]));
-      try {
-        const result = await runTicket(f.env.deps, ticket());
-        assert.equal(result.outcome, "quality-failed");
-        assert.match(result.detail, /^candidate check: Criterion single-charge failed on the app as it is now/);
-        assert.match(result.detail, /Criterion new-refund passed on the app as it is now/);
-        assert.equal(f.events.includes("land"), false);
-        assert.equal(f.env.state(), "Todo");
-      } finally {
-        f.cleanup();
-      }
-    });
-
-    it("proceeds and says why when the command skips", async () => {
-      const f = fixture("candidate-check", () => ({ status: 0, stdout: '{"outcome":"skipped","reason":"target is not the baseline"}\n' }));
-      try {
-        assert.equal((await runTicket(f.env.deps, ticket())).outcome, "quality-pending");
-        assert.ok(f.events.includes("land"));
-        assert.ok(f.logs.some((line) => line.includes("candidate check skipped on api: target is not the baseline")));
-      } finally {
-        f.cleanup();
-      }
-    });
-
-    it("fails closed on a crash, bad output, an incomplete report or a missing command", async () => {
-      const cases: [string | undefined, () => { status: number; stdout: string; stderr?: string }, RegExp][] = [
-        ["candidate-check", () => ({ status: 1, stdout: "", stderr: "boom" }), /command exited 1: boom/],
-        ["candidate-check", () => ({ status: 1, stdout: "", stderr: "\nError: Unknown command\n    at file:///x.mjs:3:1\n\nNode.js v24.1.0\n" }), /command exited 1: Error: Unknown command$/],
-        ["candidate-check", () => ({ status: 0, stdout: "all good" }), /one JSON object/],
-        ["candidate-check", () => report([{ id: "single-charge", passed: true }]), /did not report criterion new-refund/],
-        [undefined, () => report([]), /declare a baseline but the pack has no candidateCheckCommand/],
-      ];
-      for (const [command, behave, expected] of cases) {
-        const f = fixture(command, behave);
-        try {
-          const result = await runTicket(f.env.deps, ticket());
-          assert.equal(result.outcome, "quality-failed");
-          assert.match(result.detail, expected);
-          assert.equal(f.events.includes("land"), false);
-        } finally {
-          f.cleanup();
-        }
-      }
-    });
-
-    it("does nothing when no criterion declares a baseline", async () => {
-      const f = fixture("candidate-check", () => report([]), BUILDABLE);
-      try {
-        assert.equal((await runTicket(f.env.deps, ticket())).outcome, "quality-pending");
-        assert.equal(f.events.includes("candidate-check"), false);
-      } finally {
-        f.cleanup();
-      }
-    });
-
-    it("tells the build worker what a baseline means", async () => {
-      const f = fixture("candidate-check", () => report([{ id: "single-charge", passed: true }, { id: "new-refund", passed: false }]));
-      try {
-        const prompts: string[] = [];
-        const start = f.env.deps.worker.start.bind(f.env.deps.worker);
-        f.env.deps.worker.start = async (input) => { prompts.push(input.prompt); return start(input); };
-        await runTicket(f.env.deps, ticket());
-        const build = prompts.find((prompt) => prompt.startsWith("A required step") === false && prompt.includes("Implement only this work order")) ?? "";
-        assert.match(build, /A criterion with a Baseline is checked before this change lands/);
-        assert.match(build, /\| single-charge \| Preserve one charge path\. \| Issue description \| pass \|/);
-      } finally {
-        f.cleanup();
-      }
-    });
-  });
-
-  it("prepares a stage fixture before verification and cleans it up after", async () => {
-    const env = harness(BUILDABLE);
-    const stage: PromotionStage = {
-      id: "deliver-stage",
-      target: "opaque-target",
-      authorization: "deliver",
-      promoteCommand: "promote",
-      repos: ["api"],
-      verifyCommand: "verify",
-      fixtureCommand: "fixture",
-    };
-    env.deps.pack = { ...pack, promotionStages: [stage] };
-    const events: string[] = [];
-    env.deps.runPackCommand = (command, _cwd, stdin) => {
-      const input = JSON.parse(stdin) as { phase?: string; fixture?: unknown; stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
-      if (command === "fixture") {
-        events.push(`fixture:${input.phase}:${JSON.stringify(input.fixture ?? null)}`);
-        return { status: 0, stdout: input.phase === "prepare" ? '{"rows":2}' : "" };
-      }
-      if (command === "verify") {
-        events.push(`verify:${JSON.stringify(input.fixture ?? null)}`);
-        return { status: 0, stdout: receiptFor({ stageId: input.stageId, target: input.target, criteriaRevision: input.criteriaRevision ?? "", deployed: input.landedShas ?? [] }) };
-      }
-      return { status: 0, stdout: "" };
-    };
-    const result = await runTicket(env.deps, ticket());
-    assert.equal(result.outcome, "landed");
-    assert.deepEqual(events, ['fixture:prepare:null', 'verify:{"rows":2}', 'fixture:cleanup:{"rows":2}']);
-  });
-
-  it("runs stage hooks as real processes: preflight, fixture prepare, verify, fixture cleanup", async () => {
-    const root = mkdtempSync(join(tmpdir(), "dl-stage-process-"));
-    try {
-      writeFileSync(join(root, "stage.mjs"), [
-        'import { appendFileSync, existsSync } from "node:fs";',
-        'let text = "";',
-        'for await (const chunk of process.stdin) text += chunk;',
-        'const input = JSON.parse(text);',
-        'const role = process.argv[2];',
-        'const phase = input.phase ?? role;',
-        'appendFileSync("trail.log", `${phase}:${JSON.stringify(input.fixture ?? null)}\\n`);',
-        'if (role === "fixture" && phase === "prepare") process.stdout.write(JSON.stringify({ rows: 3 }));',
-        'if (role === "verify") {',
-        '  if (!existsSync("fail-verify")) process.stdout.write(JSON.stringify({ stageId: input.stageId, target: input.target, outcome: "passed", reason: "", criteriaRevision: input.criteriaRevision, deployed: input.landedShas, criteria: input.criteria.map((row) => ({ id: row.id, outcome: "verified", evidence: ["ok"] })) }));',
-        '  else process.exit(1);',
-        '}',
-      ].join("\n"));
-      const stage: PromotionStage = {
-        id: "deliver-stage",
-        target: "opaque-target",
-        authorization: "deliver",
-        preflightCommand: "node stage.mjs preflight",
-        promoteCommand: "node stage.mjs promote",
-        fixtureCommand: "node stage.mjs fixture",
-        verifyCommand: "node stage.mjs verify",
-        repos: ["api"],
-      };
-      const run = async (failVerify: boolean) => {
-        rmSync(join(root, "trail.log"), { force: true });
-        if (failVerify) writeFileSync(join(root, "fail-verify"), "");
-        else rmSync(join(root, "fail-verify"), { force: true });
-        const env = harness(BUILDABLE);
-        env.deps.cwd = root;
-        env.deps.ownerHeal = async () => "**Heal:** wait";
-        env.deps.pack = { ...pack, agent: { url: pack.repos[0]!.url, trunk: "main" }, promotionStages: [stage] };
-        const result = await runTicket(env.deps, ticket());
-        const trail = existsSync(join(root, "trail.log")) ? readFileSync(join(root, "trail.log"), "utf8").trim().split("\n") : [];
-        return { result, trail };
-      };
-      const passed = await run(false);
-      assert.equal(passed.result.outcome, "landed");
-      assert.deepEqual(passed.trail, ["preflight:null", "promote:null", "prepare:null", 'verify:{"rows":3}', 'cleanup:{"rows":3}']);
-      const failed = await run(true);
-      assert.notEqual(failed.result.outcome, "landed");
-      assert.deepEqual(failed.trail.slice(0, 5), ["preflight:null", "promote:null", "prepare:null", 'verify:{"rows":3}', 'cleanup:{"rows":3}']);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
-
-  it("cleans up a stage fixture when verification fails and skips verification when prepare fails", async () => {
-    const stage: PromotionStage = {
-      id: "deliver-stage",
-      target: "opaque-target",
-      authorization: "deliver",
-      promoteCommand: "promote",
-      repos: ["api"],
-      verifyCommand: "verify",
-      fixtureCommand: "fixture",
-    };
-    const failed = harness(BUILDABLE);
-    failed.deps.ownerHeal = async () => "**Heal:** wait";
-    failed.deps.pack = { ...pack, promotionStages: [stage] };
-    const failedEvents: string[] = [];
-    failed.deps.runPackCommand = (command, _cwd, stdin) => {
-      const input = JSON.parse(stdin) as { phase?: string };
-      failedEvents.push(command === "fixture" ? `fixture:${input.phase}` : command);
-      return { status: command === "verify" ? 1 : 0, stdout: "" };
-    };
-    assert.notEqual((await runTicket(failed.deps, ticket())).outcome, "landed");
-    assert.ok(failedEvents.includes("verify"));
-    assert.deepEqual(failedEvents.filter((event) => event.startsWith("fixture")).slice(0, 2), ["fixture:prepare", "fixture:cleanup"]);
-
-    const unprepared = harness(BUILDABLE);
-    unprepared.deps.ownerHeal = async () => "**Heal:** wait";
-    unprepared.deps.pack = { ...pack, promotionStages: [stage] };
-    const unpreparedEvents: string[] = [];
-    unprepared.deps.runPackCommand = (command) => {
-      unpreparedEvents.push(command);
-      return { status: command === "fixture" ? 1 : 0, stdout: "" };
-    };
-    assert.notEqual((await runTicket(unprepared.deps, ticket())).outcome, "landed");
-    assert.ok(!unpreparedEvents.includes("verify"));
-  });
-
-  it("fails a stage whose fixture cleanup fails even when verification passed", async () => {
-    const env = harness(BUILDABLE);
-    env.deps.ownerHeal = async () => "**Heal:** wait";
-    env.deps.pack = {
-      ...pack,
-      promotionStages: [{
-        id: "deliver-stage",
-        target: "opaque-target",
-        authorization: "deliver",
-        promoteCommand: "promote",
-        repos: ["api"],
-        verifyCommand: "verify",
-        fixtureCommand: "fixture",
-      }],
-    };
-    env.deps.runPackCommand = (command, _cwd, stdin) => {
-      const input = JSON.parse(stdin) as { phase?: string; stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
-      if (command === "fixture") return { status: input.phase === "cleanup" ? 1 : 0, stdout: "" };
-      if (command === "verify") {
-        return { status: 0, stdout: receiptFor({ stageId: input.stageId, target: input.target, criteriaRevision: input.criteriaRevision ?? "", deployed: input.landedShas ?? [] }) };
-      }
-      return { status: 0, stdout: "" };
-    };
-    const result = await runTicket(env.deps, ticket());
-    assert.notEqual(result.outcome, "landed");
-    assert.match(result.detail, /fixture cleanup failed/);
-  });
-
   it("does not run a later delivery stage after a blocked receipt", async () => {
     const env = harness(BUILDABLE);
-    env.deps.ownerHeal = async () => "**Heal:** wait";
+    env.deps.ownerHeal = async () => '{"heal":"wait"}';
     env.deps.pack = {
       ...pack,
       promotionStages: [
@@ -3590,17 +2281,15 @@ describe("loop", () => {
     assert.deepEqual(env.deliveryState().stageReceipts.map((receipt) => receipt.stageId), ["first"]);
   });
 
-  it("resumes the next page when a blocked promotion edits its owner", async () => {
+  it("keeps a blocked promotion blocked when its owner edit has no candidate", async () => {
     const env = harness(BUILDABLE);
     env.deps.pack = {
       ...pack,
-      landingStrategy: "fast-forward",
       promotionStages: [
         { id: "first", target: "alpha", authorization: "deliver", promoteCommand: "promote-first", repos: ["api"], verifyCommand: "verify-first" },
       ],
     };
-    const repair = committedOwnerRepair(env);
-    await seedLandResume(env, false, [{ repo: "api", sha: repair.base }]);
+    env.deps.ownerHeal = async () => '{"heal":"edit"}';
     env.deps.runPackCommand = (command, _cwd, stdin) => {
       if (command !== "verify-first") return { status: 0, stdout: "" };
       const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
@@ -3617,9 +2306,9 @@ describe("loop", () => {
       };
     };
     const result = await runTicket(env.deps, ticket());
-    assert.equal(result.outcome, "land-blocked");
-    assert.match(result.detail, /next page resumes/);
-    assert.equal(needsNextPage([result]), true);
+    assert.equal(result.outcome, "blocked");
+    assert.match(result.detail, /live evidence is unavailable/);
+    assert.equal(needsNextPage([result]), false);
     assert.equal(env.state(), "Todo");
   });
 
@@ -3635,7 +2324,7 @@ describe("loop", () => {
     let verifies = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
-      return "**Heal:** edit";
+      return '{"heal":"edit"}';
     };
     env.deps.runPackCommand = (command, _cwd, stdin) => {
       if (command !== "verify-first") return { status: 0, stdout: "" };
@@ -3673,7 +2362,7 @@ describe("loop", () => {
     const prompts: string[] = [];
     env.deps.ownerHeal = async ({ prompt }) => {
       prompts.push(prompt);
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     let releaseFirst: () => void = () => {};
     const gate = new Promise<void>((resolve) => { releaseFirst = resolve; });
@@ -3729,7 +2418,7 @@ describe("loop", () => {
     const prompts: string[] = [];
     env.deps.ownerHeal = async ({ prompt }) => {
       prompts.push(prompt);
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     env.deps.pack = {
       ...pack,
@@ -3781,7 +2470,7 @@ describe("loop", () => {
         verifyCommand: "verify",
       };
       env.deps.pack = { ...pack, promotionStages: [stage] };
-      env.deps.ownerHeal = async () => "**Heal:** wait";
+      env.deps.ownerHeal = async () => '{"heal":"wait"}';
       env.deps.runPackCommand = (command, _cwd, stdin) => {
         if (command !== "verify") return { status: 0, stdout: "" };
         const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
@@ -3880,119 +2569,12 @@ describe("loop", () => {
     assert.equal(starts, 1);
   });
 
-  it("retains the worker lease when join cannot confirm the prior worker stopped", async () => {
+  it("reports worker-failed when the worker join exceeds its wait", async () => {
     const env = harness(BUILDABLE);
-    let starts = 0;
-    env.deps.worker.start = async () => { starts++; return { runId: "run-1" }; };
-    env.deps.worker.join = async () => ({ status: "failed", failure: "uncertain", text: "http worker join exceeded maxWaitMs" });
-    const result = await runTicket(env.deps, ticket());
-    assert.equal(result.outcome, "worker-uncertain");
-    assert.equal(deliveryExitCode(result), 1);
-    assert.equal(needsNextPage([result]), false);
-    const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
-    assert.equal(JSON.parse(lease?.body ?? "{}").workerRunId, "run-1");
-    env.deps.processAlive = () => false;
-    assert.equal((await runTicket(env.deps, ticket())).outcome, "worker-uncertain");
-    assert.equal(starts, 1);
-  });
-
-  it("records the HTTP run before dispatch and does not repeat a lost start response", async () => {
-    const env = harness(BUILDABLE);
-    let posts = 0;
-    const urls: string[] = [];
-    env.deps.worker = httpWorker({
-      startUrl: "https://worker.example/start", statusUrl: "https://worker.example/status/{id}",
-      newId: () => "request-1", pollMs: 1, maxWaitMs: 1,
-      nowMs: () => 0, sleep: async () => {},
-      fetch: async (url, init) => {
-        urls.push(String(url));
-        if (init?.method === "POST") {
-          posts++;
-          const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
-          assert.equal(JSON.parse(lease?.body ?? "{}").workerRunId, "request-1");
-          throw new Error("lost response with secret");
-        }
-        return Response.json({ status: "failed", failure: "uncertain" });
-      },
-    });
-    const result = await runTicket(env.deps, ticket());
-    assert.equal(result.outcome, "worker-uncertain");
-    assert.doesNotMatch(result.detail, /secret/);
-    env.deps.processAlive = () => false;
-    assert.equal((await runTicket(env.deps, ticket())).outcome, "worker-uncertain");
-    assert.equal(posts, 1);
-    assert.deepEqual(urls, ["https://worker.example/start", "https://worker.example/status/request-1"]);
-  });
-
-  it("retains a build lease when join throws, but releases a confirmed terminal failure", async () => {
-    for (const failure of ["throw", "terminal"]) {
-      const env = harness(BUILDABLE);
-      const start = env.deps.worker.start.bind(env.deps.worker);
-      const join = env.deps.worker.join.bind(env.deps.worker);
-      let phase = "";
-      env.deps.worker.start = async (input) => {
-        phase = input.phase ?? "";
-        if (phase === "build") return { runId: "build-1" };
-        return start(input);
-      };
-      env.deps.worker.join = async (id) => {
-        if (id !== "build-1") return join(id);
-        if (failure === "throw") throw new Error("secret from status");
-        return { status: "failed", failure: "terminal", text: "cancelled" };
-      };
-      const result = await runTicket(env.deps, ticket());
-      const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
-      const state = JSON.parse(lease?.body ?? "{}");
-      if (failure === "throw") {
-        assert.equal(result.outcome, "worker-uncertain");
-        assert.doesNotMatch(result.detail, /secret/);
-        assert.equal(state.workerRunId, "build-1");
-      } else {
-        assert.equal(result.outcome, "worker-failed");
-        assert.equal(state.released, true);
-      }
-    }
-  });
-
-  it("retains the repair worker lease instead of scheduling another repair on an unknown status", async () => {
-    const env = harness(BUILDABLE);
-    env.deps.sleep = async () => {};
-    env.deps.qualityNoRunMs = 0;
-    env.deps.pack = { ...pack, design: { repos: [{ name: "api", check: "npm test", checkName: "ui-primitives", tokenFile: "tokens.css" }] } };
-    env.deps.lookupHead = () => "abc";
-    env.deps.forge.quality = async () => ({ state: "pending", detail: "no Actions runs yet" });
-    env.deps.forge.designCheck = async () => ({ state: "missing", detail: "design check missing", headSha: null });
-    env.deps.forge.mergeability = async () => ({ state: "conflict", headSha: "abc" });
-    const start = env.deps.worker.start.bind(env.deps.worker);
-    const join = env.deps.worker.join.bind(env.deps.worker);
-    env.deps.worker.start = async (input) => input.phase === "repair" ? { runId: "repair-1" } : start(input);
-    env.deps.worker.join = async (id) => id === "repair-1" ? { status: "running", text: "" } : join(id);
-    const result = await runTicket(env.deps, ticket());
-    assert.equal(result.outcome, "worker-uncertain", result.detail);
-    assert.equal(needsNextPage([result]), false);
-    const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
-    assert.equal(JSON.parse(lease?.body ?? "{}").workerRunId, "repair-1");
-    assert.equal(env.merged(), false);
-  });
-
-  it("does not dispatch an HTTP worker if its run ID cannot be saved", async () => {
-    const env = harness(BUILDABLE);
-    const store = env.deps.tracker.stateStore;
-    const write = store.writeDeliveryState.bind(store);
-    store.writeDeliveryState = async (identifier, state) => {
-      const lease = state.markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
-      if (JSON.parse(lease?.body ?? "{}").workerRunId === "request-1") throw new Error("state unavailable");
-      await write(identifier, state);
-    };
-    let posts = 0;
-    env.deps.worker = httpWorker({
-      startUrl: "https://worker.example/start", statusUrl: "https://worker.example/status/{id}",
-      newId: () => "request-1",
-      fetch: async () => { posts++; return Response.json({}); },
-    });
+    env.deps.worker.join = async () => ({ status: "failed", text: "http worker join exceeded maxWaitMs" });
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "worker-failed");
-    assert.equal(posts, 0);
+    assert.match(result.detail ?? "", /exceeded maxWaitMs/);
   });
 
   it("keeps a progress line on one line", () => {
@@ -4059,7 +2641,7 @@ describe("loop", () => {
     env.deps.forge.quality = async () => ({ state: "failure", detail: "quality failure" });
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "land-blocked");
-    assert.doesNotMatch(result.detail, /procedure owner was edited/i);
+    assert.match(result.detail, /next page resumes/);
     assert.equal(env.deliveryState().markers.some((marker) => marker.kind === "owner-heal"), true);
     assert.equal(starts, 3);
     assert.equal(env.merged(), false);
@@ -4067,33 +2649,28 @@ describe("loop", () => {
 
   it("does not adopt a commit that repeats the previous hypothesis", async () => {
     const env = harness(BUILDABLE);
-    env.deps.ciFixMax = 2;
+    env.deps.ciFixMax = 3;
     env.deps.sleep = async () => {};
-    env.deps.forge.quality = async () => ({ state: "success", detail: "quality is green" });
+    let reads = 0;
+    env.deps.forge.quality = async (input) => {
+      reads += 1;
+      if (reads > 3) return { state: "success", detail: "quality success" };
+      return { state: "failure", detail: `quality failure ${input.headSha}` };
+    };
     let lookups = 0;
-    let publishedHead = "abc";
-    env.deps.forge.mergeability = async () => ({ state: "conflict", headSha: publishedHead });
     env.deps.lookupHead = (_url, branch) => {
       if (branch === "main") return "trunk";
       lookups += 1;
-      publishedHead = `sha-${lookups}`;
-      return publishedHead;
+      return `sha-${lookups}`;
     };
     let joins = 0;
-    let lastPrompt = "";
-    const start = env.deps.worker.start.bind(env.deps.worker);
-    env.deps.worker.start = async (input) => {
-      lastPrompt = input.prompt;
-      return start(input);
-    };
     env.deps.worker.join = async () => {
       joins += 1;
-      if (lastPrompt.startsWith("A required step returned no.")) return { status: "finished", text: "**Heal:** wait" };
       return {
         status: "finished",
         branch: "delivery/api-1",
         head: "abc",
-        text: joins <= 2 ? BUILDABLE : "**Hypothesis:** retry the suite",
+        text: joins <= 2 ? BUILDABLE : "{\"hypothesis\":\"retry the suite\"}",
       };
     };
     const heads: string[] = [];
@@ -4104,9 +2681,8 @@ describe("loop", () => {
     };
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "land-blocked");
-    assert.notEqual(env.deps.pageControl?.stop, true);
-    assert(env.comments.some((body) => /Repeated hypothesis is not a fix/.test(body)), JSON.stringify({ result, joins, lookups, comments: env.comments }));
-    assert.equal(lookups, 1, "The repeated hypothesis must not look up or adopt another commit");
+    assert.equal(env.deps.pageControl?.stop, true);
+    assert.equal(joins, 3);
     assert.equal(env.merged(), false);
   });
 
@@ -4123,16 +2699,16 @@ describe("loop", () => {
 
   it("appends the journey command token and does not require the author to write it", async () => {
     const url = "https://example.test/artifacts/signup.mp4";
-    const env = harness(BUILDABLE.replace("**Journey evidence:** not-applicable", "**Journey evidence:** recorded"));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.journeyEvidence = "recorded"; }));
     env.deps.pack = { ...pack, journeyCommand: "node scripts/journey-proof.mjs" };
-    env.deps.runPackCommand = () => ({ status: 0, stdout: `**Journey proof:** \`${url}\`` });
+    env.deps.runPackCommand = () => ({ status: 0, stdout: JSON.stringify([{ kind: "recording", url }]) });
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "landed");
     assert.equal(env.state(), "Dev Complete");
   });
 
   it("rejects journey proof whose repo is not in the pack", async () => {
-    const env = harness(BUILDABLE.replace("**Journey evidence:** not-applicable", "**Journey evidence:** recorded"));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.journeyEvidence = "recorded"; }));
     env.deps.pack = { ...pack, journeyCommand: "node scripts/journey-proof.mjs" };
     env.deps.runPackCommand = () => ({
       status: 0,
@@ -4141,7 +2717,7 @@ describe("loop", () => {
     let heals = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "journey-missing");
@@ -4152,13 +2728,13 @@ describe("loop", () => {
   });
 
   it("opens one heal and exits non-zero when proof is missing after land", async () => {
-    const env = harness(BUILDABLE.replace("**Journey evidence:** not-applicable", "**Journey evidence:** recorded"));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.journeyEvidence = "recorded"; }));
     env.deps.pack = { ...pack, journeyCommand: "node scripts/journey-proof.mjs" };
     env.deps.runPackCommand = () => ({ status: 0, stdout: "[]" });
     let heals = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "journey-missing");
@@ -4172,11 +2748,7 @@ describe("loop", () => {
   });
 
   it("does not treat a test/e2e path from task text as a missing proof", async () => {
-    const ground = [
-      BUILDABLE.replace("**Journey evidence:** not-applicable", "**Journey evidence:** recorded"),
-      "See api/test/e2e/absent.spec.ts in the notes.",
-      "**Journey proof:** `api/test/e2e/absent.spec.ts`",
-    ].join("\n");
+    const ground = revise(BUILDABLE, (draft) => { draft.journeyEvidence = "recorded"; });
     const env = harness(ground);
     env.deps.pack = { ...pack, journeyCommand: "node scripts/journey-proof.mjs", journeySpec: "test/e2e" };
     const checked: string[] = [];
@@ -4191,7 +2763,7 @@ describe("loop", () => {
     let heals = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "landed");
@@ -4214,11 +2786,7 @@ describe("loop", () => {
     assert.equal(committed.status, 0, committed.stderr);
     git("branch", "-M", "main");
     const sha = git("rev-parse", "HEAD").stdout.trim();
-    const missing = "**Journey proof:** `api/integration_test/onboarding_network_package_copy_test.dart`";
-    const ground = [
-      BUILDABLE.replace("**Journey evidence:** not-applicable", "**Journey evidence:** recorded"),
-      missing,
-    ].join("\n");
+    const ground = revise(BUILDABLE, (draft) => { draft.journeyEvidence = "recorded"; });
     const env = harness(ground);
     env.deps.cwd = root;
     env.deps.pack = {
@@ -4227,14 +2795,19 @@ describe("loop", () => {
       journeySpec: "{e2e,integration_test,journey,test/e2e}/**",
     };
     env.deps.forge.squashMerge = async () => sha;
-    env.deps.runPackCommand = () => ({ status: 0, stdout: `${missing}\n` });
+    env.deps.runPackCommand = () => ({
+      status: 0,
+      stdout: JSON.stringify([{ kind: "route-test", repo: "api", path: "test/e2e/onboarding_package_summaries_test.dart" }]),
+    });
     let heals = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     try {
-      const result = await runTicket(env.deps, ticket());
+      const result = await runTicket(env.deps, ticket({
+        body: "The task names integration_test/onboarding_network_package_copy_test.dart, which is not the landed route test.",
+      }));
       assert.equal(result.outcome, "landed");
       assert.equal(heals, 0);
       assert.equal(env.state(), pack.status.complete);
@@ -4245,9 +2818,9 @@ describe("loop", () => {
 
   it("persists the validated proof receipt before the completion status", async () => {
     const url = "https://example.test/artifacts/signup.mp4";
-    const env = harness(BUILDABLE.replace("**Journey evidence:** not-applicable", "**Journey evidence:** recorded"));
+    const env = harness(revise(BUILDABLE, (draft) => { draft.journeyEvidence = "recorded"; }));
     env.deps.pack = { ...pack, journeyCommand: "node scripts/journey-proof.mjs" };
-    env.deps.runPackCommand = () => ({ status: 0, stdout: `**Journey proof:** \`${url}\`` });
+    env.deps.runPackCommand = () => ({ status: 0, stdout: JSON.stringify([{ kind: "recording", url }]) });
     env.deps.lookupHead = () => "trunk";
     const order: string[] = [];
     const writeState = env.deps.tracker.stateStore.writeDeliveryState.bind(env.deps.tracker.stateStore);
@@ -4274,14 +2847,14 @@ describe("loop", () => {
   });
 
   it("heals when a recorded proof attempt gets no proof from the journey command", async () => {
-    const ground = BUILDABLE.replace("**Journey evidence:** not-applicable", "**Journey evidence:** recorded");
+    const ground = revise(BUILDABLE, (draft) => { draft.journeyEvidence = "recorded"; });
     const env = harness(ground);
     env.deps.pack = { ...pack, journeyCommand: "node scripts/journey-proof.mjs" };
     env.deps.runPackCommand = () => ({ status: 0, stdout: "no token\n" });
     const prompts: string[] = [];
     env.deps.ownerHeal = async ({ prompt }) => {
       prompts.push(prompt);
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     const state = await env.deps.tracker.stateStore.readDeliveryState("API-1");
     await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
@@ -4314,7 +2887,7 @@ describe("loop", () => {
     let heals = 0;
     quiet.deps.ownerHeal = async () => {
       heals += 1;
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     const skipped = await runTicket(quiet.deps, ticket());
     assert.equal(skipped.outcome, "land-blocked");
@@ -4323,10 +2896,10 @@ describe("loop", () => {
   });
 
   it("does not accept an api unit spec as journey proof", async () => {
-    const ground = BUILDABLE.replace(
-      "**Journey evidence:** not-applicable",
-      "**Journey evidence:** recorded\n**Journey proof:** `api/test/pay.spec.ts`",
-    );
+    const ground = revise(BUILDABLE, (draft) => {
+      draft.journeyEvidence = "recorded";
+      draft.journeyProofs = [{ kind: "route-test", repo: "api", path: "test/pay.spec.ts" }];
+    });
     const env = harness(ground);
     env.deps.journeyFileAt = () => true;
     const result = await runTicket(env.deps, ticket());
@@ -4337,10 +2910,10 @@ describe("loop", () => {
   });
 
   it("keeps healing a missing proof after earlier attempts", async () => {
-    const ground = BUILDABLE.replace(
-      "**Journey evidence:** not-applicable",
-      "**Journey evidence:** recorded\n**Journey proof:** `api/test/pay.spec.ts`",
-    );
+    const ground = revise(BUILDABLE, (draft) => {
+      draft.journeyEvidence = "recorded";
+      draft.journeyProofs = [{ kind: "route-test", repo: "api", path: "test/pay.spec.ts" }];
+    });
     const env = harness(ground);
     env.deps.journeyFileAt = () => true;
     const marker = {
@@ -4356,7 +2929,7 @@ describe("loop", () => {
     let heals = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "journey-missing");
@@ -4377,20 +2950,22 @@ describe("loop", () => {
     git(["add", "note.txt"]);
     git(["commit", "-m", "Treat a blank optional request field as absent"]);
     const sha = git(["rev-parse", "HEAD"]).stdout.trim();
-    const ground = [
-      "**Verdict:** ALREADY SHIPPED",
-      "**Repos:** `api`",
-      "**Outside grant:** none",
-      "**Journey evidence:** blocked",
-      `The landed commit is \`${sha.slice(0, 7)}\`.`,
-    ].join("\n");
+    const ground = handoffText((draft) => {
+      draft.verdict = "ALREADY SHIPPED";
+      draft.workOrder = null;
+      draft.repos = ["api"];
+      draft.outsideGrant = "none";
+      draft.journeyEvidence = "blocked";
+      draft.citedCommits = [sha.slice(0, 7)];
+      draft.comment = `The landed commit is ${sha.slice(0, 7)}.`;
+    });
     const env = harness(ground);
     env.deps.cwd = dir;
     env.deps.lookupHead = () => sha;
     let heals = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     const result = await runTicket(env.deps, ticket());
     rmSync(dir, { recursive: true, force: true });
@@ -4400,13 +2975,13 @@ describe("loop", () => {
   });
 
   it("heals an already-shipped blocked ticket and does not start a second walk", async () => {
-    const ground = [
-      "**Verdict:** ALREADY SHIPPED",
-      "**Repos:** `api`",
-      "**Outside grant:** none",
-      "**Journey evidence:** blocked",
-      "**Prior request:** none",
-    ].join("\n");
+    const ground = handoffText((draft) => {
+      draft.verdict = "ALREADY SHIPPED";
+      draft.workOrder = null;
+      draft.repos = ["api"];
+      draft.outsideGrant = "none";
+      draft.journeyEvidence = "blocked";
+    });
     const env = harness(ground);
     env.deps.ticketOnTrunk = () => "shipped";
     env.deps.lookupHead = () => "shipped";
@@ -4418,7 +2993,7 @@ describe("loop", () => {
     let heals = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "journey-missing");
@@ -4429,13 +3004,13 @@ describe("loop", () => {
   });
 
   it("completes an already-shipped ticket that has no build acceptance matrix", async () => {
-    const env = harness([
-      "**Verdict:** ALREADY SHIPPED",
-      "**Repos:** `api`",
-      "**Outside grant:** none",
-      "**Journey evidence:** not-applicable",
-      "**Prior request:** none",
-    ].join("\n"));
+    const env = harness(handoffText((draft) => {
+      draft.verdict = "ALREADY SHIPPED";
+      draft.workOrder = null;
+      draft.repos = ["api"];
+      draft.outsideGrant = "none";
+      draft.journeyEvidence = "not-applicable";
+    }));
     env.deps.ticketOnTrunk = () => "shipped";
     env.deps.lookupHead = () => "shipped";
     const result = await runTicket(env.deps, ticket());
@@ -4444,35 +3019,6 @@ describe("loop", () => {
     assert.equal(env.state(), "Dev Complete");
   });
 
-  it("recognizes shipped work that only the remote trunk has", async () => {
-    const root = mkdtempSync(join(tmpdir(), "dl-stale-trunk-"));
-    const git = (dir: string, ...args: string[]) => {
-      const run = spawnSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", ...args], { encoding: "utf8" });
-      assert.equal(run.status, 0, run.stderr);
-    };
-    const remote = join(root, "remote.git");
-    const seed = join(root, "seed");
-    git(root, "init", "--bare", "-b", "main", remote);
-    git(root, "clone", remote, seed);
-    git(seed, "commit", "--allow-empty", "-m", "base");
-    git(seed, "push", "origin", "HEAD:main");
-    git(root, "clone", remote, join(root, "api"));
-    git(seed, "commit", "--allow-empty", "-m", "API-1 shipped");
-    git(seed, "push", "origin", "HEAD:main");
-    const env = harness([
-      "**Verdict:** ALREADY SHIPPED",
-      "**Repos:** `api`",
-      "**Outside grant:** none",
-      "**Journey evidence:** not-applicable",
-      "**Prior request:** none",
-    ].join("\n"));
-    env.deps.cwd = root;
-    env.deps.lookupHead = () => "shipped";
-    const result = await runTicket(env.deps, ticket());
-    rmSync(root, { recursive: true, force: true });
-    assert.equal(result.outcome, "landed");
-    assert.equal(result.detail, "already on trunk");
-  });
 
   it("records route proof on an exact-SHA-verified delivery ref", async () => {
     const env = harness(BUILDABLE);
@@ -4497,7 +3043,7 @@ describe("loop", () => {
       return ref === "canary-ref" && path === "e2e/signup.spec.ts";
     };
     env.deps.runPackCommand = (command, _cwd, stdin) => {
-      if (command !== "verify") return { status: 0, stdout: "**Journey proof:** `api/e2e/signup.spec.ts`" };
+      if (command !== "verify") return { status: 0, stdout: JSON.stringify([{ kind: "route-test", repo: "api", path: "e2e/signup.spec.ts" }]) };
       sequence.push("verify");
       const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
       return {
@@ -4510,7 +3056,7 @@ describe("loop", () => {
         }),
       };
     };
-    await seedLandResume(env, false, [{ repo: "api", sha: "abc" }], audit("api", "**Journey evidence:** recorded"));
+    await seedLandResume(env, false, [{ repo: "api", sha: "abc" }], audit("api", "recorded"));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "landed");
     assert.equal(env.state(), pack.status.complete);
@@ -4519,7 +3065,7 @@ describe("loop", () => {
     const proof = JSON.parse(env.deliveryState().markers.find((marker) => marker.kind === "proof-receipt")?.body ?? "{}") as { landed: { repo: string; sha: string }[]; validated: boolean; receipt: string };
     assert.deepEqual(proof.landed, [{ repo: "api", sha: "abc" }]);
     assert.equal(proof.validated, true);
-    assert.match(proof.receipt, /api\/e2e\/signup\.spec\.ts/);
+    assert.match(proof.receipt, /e2e\/signup\.spec\.ts/);
   });
 
   it("counts a route test on another repo trunk when that repo is not in the landed rows", async () => {
@@ -4536,17 +3082,17 @@ describe("loop", () => {
     };
     env.deps.runPackCommand = () => ({
       status: 0,
-      stdout: "**Journey proof:** `customer-web/test/e2e/storefront-calendar.spec.ts`\n",
+      stdout: JSON.stringify([{ kind: "route-test", repo: "customer-web", path: "test/e2e/storefront-calendar.spec.ts" }]),
     });
     env.deps.journeyFileAt = ({ repo, ref, path }) =>
       repo === "customer-web" && ref === "development" && path === "test/e2e/storefront-calendar.spec.ts";
-    await seedLandResume(env, false, [{ repo: "api", sha: "abc" }], audit("api", "**Journey evidence:** recorded"));
+    await seedLandResume(env, false, [{ repo: "api", sha: "abc" }], audit("api", "recorded"));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "landed");
     assert.equal(env.state(), pack.status.complete);
   });
 
-  it("accepts a bare journey path on the repo named in that line when the command prints nothing", async () => {
+  it("does not treat a bare path in prose as journey proof", async () => {
     const env = harness(BUILDABLE);
     env.deps.lookupHead = () => "development";
     env.deps.pack = {
@@ -4561,14 +3107,11 @@ describe("loop", () => {
     env.deps.runPackCommand = () => ({ status: 0, stdout: "" });
     env.deps.journeyFileAt = ({ repo, ref, path }) =>
       repo === "customer-web" && ref === "development" && path === "test/e2e/storefront-calendar.spec.ts";
-    const ground = audit(
-      "api",
-      "**Journey evidence:** recorded\nProof is a route test on the landed customer-web commit at `test/e2e/storefront-calendar.spec.ts`.",
-    );
+    const ground = audit("api", "recorded");
     await seedLandResume(env, false, [{ repo: "api", sha: "abc" }], ground);
     const result = await runTicket(env.deps, ticket());
-    assert.equal(result.outcome, "landed");
-    assert.equal(env.state(), pack.status.complete);
+    assert.equal(result.outcome, "land-blocked");
+    assert.notEqual(env.state(), pack.status.complete);
   });
 
   it("reuses recorded proof that already matches the completion target", async () => {
@@ -4581,7 +3124,7 @@ describe("loop", () => {
       return { status: 1, stdout: "" };
     };
     env.deps.journeyFileAt = ({ ref, path }) => ref === "main" && path === "e2e/signup.spec.ts";
-    const ground = audit("api", "**Journey evidence:** recorded\n**Journey proof:** `api/e2e/signup.spec.ts`");
+    const ground = audit("api", "recorded", [{ kind: "route-test", repo: "api", path: "e2e/signup.spec.ts" }]);
     await seedLandResume(env, false, [{ repo: "api", sha: "abc" }], ground);
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "landed");
@@ -4592,7 +3135,7 @@ describe("loop", () => {
   it("reuses a validated proof receipt for its exact landed SHA and criteria", async () => {
     const url = "https://example.test/artifacts/signup.png";
     const env = harness(BUILDABLE);
-    const ground = audit("api", `**Journey evidence:** recorded\n**Journey proof:** \`${url}\``);
+    const ground = audit("api", "recorded", [{ kind: "recording", url }]);
     await seedLandResume(env, false, [{ repo: "api", sha: "abc" }], ground);
     const state = await env.deps.tracker.stateStore.readDeliveryState("API-1");
     const receipt = ground;
@@ -4676,15 +3219,16 @@ describe("loop", () => {
       let heals = 0;
       env.deps.ownerHeal = async () => {
         heals += 1;
-        return "**Heal:** wait";
+        return '{"heal":"wait"}';
       };
-      await seedLandResume(env, false, [{ repo: "api", sha }], audit("api", "**Journey evidence:** recorded"));
+      await seedLandResume(env, false, [{ repo: "api", sha }], audit("api", "recorded"));
       const result = await runTicket(env.deps, ticket());
       assert.equal(result.outcome, "landed");
       assert.equal(env.state(), pack.status.complete);
       assert.equal(heals, 0);
       const proof = env.deliveryState().markers.find((marker) => marker.kind === "proof-receipt")?.body ?? "";
-      assert.match(proof, /api\/test\/e2e\/orders\.spec\.ts/);
+      assert.match(proof, /"repo":"api"/);
+      assert.match(proof, /test\/e2e\/orders\.spec\.ts/);
       assert.equal(proof.includes("test/pay.spec.ts"), false);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -4700,7 +3244,7 @@ describe("loop", () => {
       journeySpec: "{e2e,integration_test,journey}/**",
     };
     env.deps.runPackCommand = () => ({ status: 0, stdout: "no token\n" });
-    await seedLandResume(env, false, [{ repo: "api", sha: "abc" }], audit("api", "**Journey evidence:** recorded"));
+    await seedLandResume(env, false, [{ repo: "api", sha: "abc" }], audit("api", "recorded"));
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "land-blocked");
     assert.equal(needsNextPage([result]), true);
@@ -4717,7 +3261,7 @@ describe("loop", () => {
     env.deps.lookupHead = () => "abc";
     env.deps.pack = { ...pack, journeyCommand: "node scripts/journey-proof.mjs" };
     env.deps.runPackCommand = () => ({ status: 0, stdout: "" });
-    await seedLandResume(env, false, [{ repo: "api", sha: "abc" }], audit("api", "**Journey evidence:** recorded"));
+    await seedLandResume(env, false, [{ repo: "api", sha: "abc" }], audit("api", "recorded"));
     const state = await env.deps.tracker.stateStore.readDeliveryState("API-1");
     await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
       ...state,
@@ -4750,13 +3294,13 @@ describe("loop", () => {
     env.deps.lookupHead = () => "trunk";
     env.deps.journeyFileAt = ({ path }) => path === "e2e/signup.spec.ts";
     env.deps.pack = { ...pack, journeyCommand: "node scripts/journey-proof.mjs" };
-    env.deps.runPackCommand = () => ({ status: 0, stdout: "**Journey proof:** `api/e2e/signup.spec.ts`" });
-    await seedLandResume(env, false, [{ repo: "api", sha: "trunk" }], audit("api", "**Journey evidence:** recorded"));
+    env.deps.runPackCommand = () => ({ status: 0, stdout: JSON.stringify([{ kind: "route-test", repo: "api", path: "e2e/signup.spec.ts" }]) });
+    await seedLandResume(env, false, [{ repo: "api", sha: "trunk" }], audit("api", "recorded"));
     const first = await runTicket(env.deps, ticket());
     assert.equal(first.outcome, "landed");
     assert.equal(env.state(), pack.status.complete);
     const proof = env.deliveryState().markers.find((marker) => marker.kind === "proof-receipt")?.body ?? "";
-    assert.match(proof, /api\/e2e\/signup\.spec\.ts/);
+    assert.match(proof, /e2e\/signup\.spec\.ts/);
     env.deps.runPackCommand = () => ({ status: 1, stdout: "" });
     const again = await runTicket(env.deps, ticket({ stateName: pack.status.complete }));
     assert.equal(again.outcome, "landed");
@@ -4764,7 +3308,7 @@ describe("loop", () => {
   });
 
 
-  it("requests the install owner without claiming an edit when that owner waits", async () => {
+  it("fails closed when an owner edit has no committed repair candidate", async () => {
     const env = harness(BUILDABLE);
     const prompts: string[] = [];
     const start = env.deps.worker.start.bind(env.deps.worker);
@@ -4780,8 +3324,9 @@ describe("loop", () => {
     env.deps.forge.quality = async () => ({ state: "failure", detail: "quality failure" });
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "land-blocked");
-    assert.doesNotMatch(result.detail, /procedure owner was edited/);
-    assert.notEqual(env.deps.pageControl?.stop, true);
+    assert.match(result.detail, /Heal did not return/);
+    assert.match(result.detail, /Nothing was edited/);
+    assert.equal(env.deps.pageControl?.stop, true);
     const heals = prompts.filter((prompt) => prompt.includes("Fix that owner"));
     assert.equal(heals.length, 1);
     assert.match(heals[0], /owner of the behavior/);
@@ -4789,25 +3334,7 @@ describe("loop", () => {
     assert.equal(env.merged(), false);
   });
 
-  it("retains the lease when an owner-heal worker is still running", async () => {
-    const env = harness(BUILDABLE);
-    env.deps.qualityContext = async () => ({
-      rerun: { state: "failure", detail: "quality failure" },
-      trunk: { state: "success", detail: "quality success" },
-      commandMatchesWorkflow: false,
-    });
-    env.deps.forge.quality = async () => ({ state: "failure", detail: "quality failure" });
-    const start = env.deps.worker.start.bind(env.deps.worker);
-    const join = env.deps.worker.join.bind(env.deps.worker);
-    env.deps.worker.start = async (input) => input.phase === "owner-heal" ? { runId: "heal-1" } : start(input);
-    env.deps.worker.join = async (id) => id === "heal-1" ? { status: "running", text: "" } : join(id);
-    const result = await runTicket(env.deps, ticket());
-    assert.equal(result.outcome, "worker-uncertain", result.detail);
-    const lease = env.deliveryState().markers.filter((marker) => marker.kind === "delivery-lease").at(-1);
-    assert.equal(JSON.parse(lease?.body ?? "{}").workerRunId, "heal-1");
-  });
-
-  it("requests the runner owner without claiming an edit when that owner waits", async () => {
+  it("edits the runner once when a conflict is still stuck after the fix budget", async () => {
     const env = harness(BUILDABLE);
     env.deps.ciFixMax = 0;
     const prompts: string[] = [];
@@ -4819,7 +3346,7 @@ describe("loop", () => {
     env.deps.forge.mergeability = async () => ({ state: "conflict", headSha: "abc" });
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "land-blocked");
-    assert.notEqual(env.deps.pageControl?.stop, true);
+    assert.equal(env.deps.pageControl?.stop, true);
     const heals = prompts.filter((prompt) => prompt.includes("Fix that owner"));
     assert.equal(heals.length, 1);
     assert.match(heals[0], /package that executes this loop/);
@@ -4945,7 +3472,7 @@ describe("loop", () => {
   });
 
   it("leaves a named repo that still has its own commits on the ground path", async () => {
-    const env = harness("**Verdict:** NEEDS DIAGNOSIS");
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     surfaceBoard(env);
     env.deps.forge.compare = async () => "ahead";
     env.deps.forge.listPullRequests = async (input) =>
@@ -5005,13 +3532,78 @@ describe("loop", () => {
       ...state,
       stageReceipts: state.stageReceipts.map((receipt) => ({ ...receipt, criteriaRevision: "stale" })),
     });
-    let commands = 0;
-    env.deps.runPackCommand = () => {
-      commands += 1;
+    const commands: string[] = [];
+    env.deps.runPackCommand = (command) => {
+      commands.push(command);
       return { status: 0, stdout: "" };
     };
-    await assert.rejects(() => ship(env.deps, "API-1"), /current passed receipt/);
-    assert.equal(commands, 0);
+    const blocked = await ship(env.deps, "API-1");
+    assert.equal(blocked.exitCode, 0);
+    assert.equal(blocked.shipped, false);
+    assert.match(blocked.lines.join("\n"), /BLOCKED delivery-receipt/);
+    assert.deepEqual(commands, ["promote", "verify"]);
+    const again = await ship(env.deps, "API-1");
+    assert.equal(again.exitCode, 0);
+    assert.equal(env.comments.filter((body) => body.startsWith("Ship did not run. Delivery stage delivery-stage did not pass:")).length, 1);
+
+    commands.length = 0;
+    env.deps.runPackCommand = (command, _cwd, stdin) => {
+      commands.push(`${command}`);
+      const planned = shipPlan(stdin);
+      if (planned) return planned;
+      if (command !== "verify") return { status: 0, stdout: "" };
+      const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
+      return { status: 0, stdout: receiptFor({ stageId: input.stageId, target: input.target, criteriaRevision: input.criteriaRevision ?? "", deployed: input.landedShas ?? [] }) };
+    };
+    const recorded = await ship(env.deps, "API-1");
+    assert.equal(recorded.exitCode, 0);
+    assert.match(recorded.lines.join("\n"), /COMPLETE/);
+    assert.equal(env.state(), "Shipped");
+    assert.ok(commands.includes("verify"));
+  });
+
+  it("recovers landed commits from trunk when a finished ticket has no land marker", async () => {
+    const env = harness(BUILDABLE);
+    env.comments.push(BUILDABLE);
+    const deliverStage: PromotionStage = {
+      id: "delivery-stage",
+      target: "dev",
+      authorization: "deliver",
+      promoteCommand: "promote",
+      repos: ["api"],
+      verifyCommand: "verify",
+    };
+    const shipStage: PromotionStage = {
+      id: "publish",
+      target: "artifact-zone",
+      authorization: "ship",
+      promoteCommand: "promote",
+      repos: ["api"],
+      verifyCommand: "verify",
+      parkSuccess: false,
+      writeStatus: true,
+      approval: { source: "list", issues: ["API-1"] },
+    };
+    env.deps.pack = {
+      ...pack,
+      status: { ...pack.status, complete: "Delivery Complete", shipped: "Shipped" },
+      promotionStages: [deliverStage, shipStage],
+    };
+    env.deps.ticketOnTrunk = () => "landedsha";
+    await env.deps.tracker.setState("API-1", "Delivery Complete", "a".repeat(64));
+    env.deps.runPackCommand = (command, _cwd, stdin) => {
+      const planned = shipPlan(stdin);
+      if (planned) return planned;
+      if (command !== "verify") return { status: 0, stdout: "" };
+      const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
+      return { status: 0, stdout: receiptFor({ stageId: input.stageId, target: input.target, criteriaRevision: input.criteriaRevision ?? "", deployed: input.landedShas ?? [] }) };
+    };
+    const result = await ship(env.deps, "API-1");
+    assert.equal(result.exitCode, 0);
+    assert.match(result.lines.join("\n"), /COMPLETE/);
+    const landed = env.deliveryState().markers.find((marker) => marker.kind === "landed-commits")?.body ?? "";
+    assert.match(landed, /landedsha/);
+    assert.equal(env.state(), "Shipped");
   });
 
   it("uses continueCommand for the active ship stage and writes shipped after every receipt passes", async () => {
@@ -5083,7 +3675,7 @@ describe("loop", () => {
     let heals = 0;
     env.deps.ownerHeal = async () => {
       heals += 1;
-      return "**Heal:** wait";
+      return '{"heal":"wait"}';
     };
     env.deps.runPackCommand = (command, _cwd, stdin) => {
       const planned = shipPlan(stdin);
@@ -5114,6 +3706,55 @@ describe("loop", () => {
     assert.equal(notSuccessful.exitCode, 2);
     assert.equal(notSuccessful.parked, true);
     assert.equal(env.state(), "Delivery Complete");
+  });
+  it("observes a parked ship stage through continueCommand on the next ship", async () => {
+    const env = harness(BUILDABLE);
+    const stage: PromotionStage = {
+      id: "approval",
+      target: "approval-gate",
+      authorization: "ship",
+      promoteCommand: "promote",
+      continueCommand: "continue",
+      repos: ["api"],
+      verifyCommand: "verify",
+      parkSuccess: true,
+      writeStatus: true,
+      approval: { source: "list", issues: ["API-1"] },
+    };
+    env.deps.pack = {
+      ...pack,
+      status: { ...pack.status, complete: "Delivery Complete", shipped: "Shipped" },
+      promotionStages: [stage],
+    };
+    assert.equal((await runTicket(env.deps, ticket())).outcome, "landed");
+    const commands: string[] = [];
+    env.deps.runPackCommand = (command, _cwd, stdin) => {
+      commands.push(command);
+      const planned = shipPlan(stdin);
+      if (planned) return planned;
+      if (command === "promote") {
+        return { status: 0, stdout: `${JSON.stringify({ outcome: "parked", reason: "store release is still open" })}\n` };
+      }
+      if (command !== "verify") return { status: 0, stdout: "" };
+      const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
+      return {
+        status: 0,
+        stdout: receiptFor({
+          stageId: input.stageId,
+          target: input.target,
+          criteriaRevision: input.criteriaRevision ?? "",
+          deployed: input.landedShas ?? [],
+        }),
+      };
+    };
+    const parked = await ship(env.deps, "API-1");
+    assert.equal(parked.parked, true);
+    assert.equal(env.state(), "Delivery Complete");
+    const observed = await ship(env.deps, "API-1");
+    assert.match(observed.lines.join("\n"), /COMPLETE/);
+    assert.equal(observed.parked, false);
+    assert.equal(env.state(), "Shipped");
+    assert.equal(commands.includes("continue"), true);
   });
   it("does not promote or continue an unapproved ticket from ship, continue, or sweep", async () => {
     const env = harness(BUILDABLE);
@@ -5357,7 +3998,7 @@ describe("loop", () => {
       env.deps.sleep = async () => {};
       env.deps.ownerHeal = async () => {
         heals += 1;
-        return "**Heal:** wait";
+        return '{"heal":"wait"}';
       };
       env.deps.runPackCommand = (command, _cwd, stdin) => {
         const planned = shipPlan(stdin);
@@ -5390,14 +4031,6 @@ describe("loop", () => {
     assert.equal(brokenResult.exitCode, 0);
     const brokenMarker = JSON.parse(broken.env.deliveryState().markers.find((item) => item.kind === "ship-retry")?.body ?? "{}") as { outcome: string };
     assert.equal(brokenMarker.outcome, "broken");
-    const unlocked = await ready("broken");
-    let workerStarts = 0;
-    unlocked.env.deps.ownerHeal = undefined;
-    unlocked.env.deps.worker.contractFor = () => ({ lease: "atomic", publication: "worker", scope: "test" });
-    unlocked.env.deps.worker.start = async () => { workerStarts++; return { runId: "unsafe" }; };
-    unlocked.env.deps.withTicketLock = async (_identifier, callback) => callback();
-    await assert.rejects(ship(unlocked.env.deps, "API-1"), /active atomic ticket lock/);
-    assert.equal(workerStarts, 0);
     for (const outcome of ["parked", "waiting", "needs-step", "transient"]) {
       const run = await ready(outcome);
       await ship(run.env.deps, "API-1");
@@ -5432,8 +4065,11 @@ describe("loop", () => {
       assert.equal((await runTicket(env.deps, ticket())).outcome, "landed");
       let commands = 0;
       let sleeps = 0;
+      let heldBy = "";
       env.deps.sleep = async () => { sleeps += 1; };
       env.deps.runPackCommand = (command, _cwd, stdin) => {
+        const lockBody = env.deliveryState().markers.find((item) => item.kind === "ship-lock")?.body ?? "";
+        heldBy = lockBody ? (JSON.parse(lockBody) as { runId: string }).runId : "";
         const planned = shipPlan(stdin);
         if (planned) {
           commands += 1;
@@ -5452,7 +4088,7 @@ describe("loop", () => {
           }),
         };
       };
-      return { env, commands: () => commands, sleeps: () => sleeps };
+      return { env, commands: () => commands, sleeps: () => sleeps, heldBy: () => heldBy };
     }
     async function hold(env: ReturnType<typeof harness>, runId: string, expiresAt: string) {
       const state = await env.deps.tracker.stateStore.readDeliveryState("API-1");
@@ -5471,9 +4107,8 @@ describe("loop", () => {
       const retaken = await ship(same.env.deps, "API-1");
       assert.equal(retaken.exitCode, 0);
       assert.ok(same.commands() > 0);
-      const sameLock = JSON.parse(same.env.deliveryState().markers.find((item) => item.kind === "ship-lock")?.body ?? "{}") as { runId: string; expiresAt: string };
-      assert.equal(sameLock.runId, "run-a");
-      assert.ok(Date.parse(sameLock.expiresAt) > now + 60_000);
+      assert.equal(same.heldBy(), "run-a");
+      assert.equal(same.env.deliveryState().markers.some((item) => item.kind === "ship-lock"), false);
 
       process.env.DELIVERY_LOOP_RUN_ID = "run-b";
       const other = await ready();
@@ -5483,22 +4118,33 @@ describe("loop", () => {
       assert.match(held.lines.join("\n"), /waiting/);
       assert.equal(other.commands(), 0);
       assert.equal(other.sleeps(), 0);
+      const stillHeld = JSON.parse(other.env.deliveryState().markers.find((item) => item.kind === "ship-lock")?.body ?? "{}") as { runId: string };
+      assert.equal(stillHeld.runId, "run-a");
+
+      const finished = await ready();
+      finished.env.deps.githubRunActive = (runId) => (runId === "47550162133" ? false : null);
+      await hold(finished.env, "47550162133", new Date(now + 60 * 60 * 1000).toISOString());
+      const stole = await ship(finished.env.deps, "API-1");
+      assert.equal(stole.exitCode, 0);
+      assert.ok(finished.commands() > 0);
+      assert.equal(finished.heldBy(), "run-b");
+      assert.equal(finished.env.deliveryState().markers.some((item) => item.kind === "ship-lock"), false);
 
       const expired = await ready();
       await hold(expired.env, "run-a", new Date(now - 1).toISOString());
       const taken = await ship(expired.env.deps, "API-1");
       assert.equal(taken.exitCode, 0);
       assert.ok(expired.commands() > 0);
-      const takenLock = JSON.parse(expired.env.deliveryState().markers.find((item) => item.kind === "ship-lock")?.body ?? "{}") as { runId: string };
-      assert.equal(takenLock.runId, "run-b");
+      assert.equal(expired.heldBy(), "run-b");
+      assert.equal(expired.env.deliveryState().markers.some((item) => item.kind === "ship-lock"), false);
 
       delete process.env.DELIVERY_LOOP_RUN_ID;
-      process.env.DELIVERY_LOOP_RUN_ID = "4242";
+      process.env.GITHUB_RUN_ID = "4242";
       const gha = await ready();
       const fromGithub = await ship(gha.env.deps, "API-1");
       assert.equal(fromGithub.exitCode, 0);
-      const ghaLock = JSON.parse(gha.env.deliveryState().markers.find((item) => item.kind === "ship-lock")?.body ?? "{}") as { runId: string };
-      assert.equal(ghaLock.runId, "4242");
+      assert.equal(gha.heldBy(), "4242");
+      assert.equal(gha.env.deliveryState().markers.some((item) => item.kind === "ship-lock"), false);
     } finally {
       if (previousRun === undefined) delete process.env.DELIVERY_LOOP_RUN_ID;
       else process.env.DELIVERY_LOOP_RUN_ID = previousRun;
@@ -5545,6 +4191,65 @@ describe("loop", () => {
     assert.deepEqual(env.statusRevisions, [ticket().criteriaRevision]);
   });
 
+  it("ships from the stored work order when a later comment is not a work order", async () => {
+    const env = harness(BUILDABLE);
+    const stage: PromotionStage = {
+      id: "manual-record",
+      target: "completion-record",
+      authorization: "ship",
+      promoteCommand: "promote",
+      repos: ["api"],
+      verifyCommand: "verify",
+      parkSuccess: false,
+      writeStatus: false,
+      approval: { source: "list", issues: ["API-1"] },
+    };
+    env.deps.pack = {
+      ...pack,
+      status: { intake: "Todo", complete: "Delivery Complete" },
+      promotionStages: [stage],
+    };
+    assert.equal((await runTicket(env.deps, ticket())).outcome, "landed");
+    await env.deps.tracker.comment("API-1", "Trunk already has the fix.");
+    env.deps.runPackCommand = (command, _cwd, stdin) => {
+      const planned = shipPlan(stdin);
+      if (planned) return planned;
+      if (command !== "verify") return { status: 0, stdout: "" };
+      const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
+      return { status: 0, stdout: receiptFor({ stageId: input.stageId, target: input.target, criteriaRevision: input.criteriaRevision ?? "", deployed: input.landedShas ?? [] }) };
+    };
+    const result = await ship(env.deps, "API-1");
+    assert.equal(result.exitCode, 0);
+    assert.doesNotMatch(result.lines.join("\n"), /acceptance-matrix/);
+    const restored = JSON.parse(env.deliveryState().markers.find((marker) => marker.kind === "work-order")?.body ?? "{}") as { ground?: string };
+    assert.match(restored.ground ?? "", /single-charge/);
+  });
+
+  it("blocks a ship whose record has no acceptance matrix without throwing", async () => {
+    const env = harness("no packet");
+    env.deps.pack = {
+      ...pack,
+      promotionStages: [{
+        id: "manual-record",
+        target: "completion-record",
+        authorization: "ship",
+        promoteCommand: "promote",
+        repos: ["api"],
+        verifyCommand: "verify",
+        parkSuccess: false,
+        writeStatus: false,
+        approval: { source: "list", issues: ["API-1"] },
+      }],
+    };
+    const result = await ship(env.deps, "API-1");
+    assert.equal(result.exitCode, 0);
+    assert.match(result.lines.join("\n"), /BLOCKED acceptance-matrix/);
+    assert.equal(env.comments.filter((body) => body.startsWith("Ship did not run.")).length, 1);
+    const again = await ship(env.deps, "API-1");
+    assert.equal(again.exitCode, 0);
+    assert.equal(env.comments.filter((body) => body.startsWith("Ship did not run.")).length, 1);
+  });
+
   it("requires a plan call and blocks an unapproved carried ticket", async () => {
     const env = harness(BUILDABLE);
     const stage: PromotionStage = {
@@ -5588,7 +4293,7 @@ describe("loop", () => {
     assert.match(waiting.lines.join("\n"), /waiting prod deploy at abc is not green/);
     assert.doesNotMatch(waiting.lines.join("\n"), /ship plan is required/);
     assert.equal(promoted, 0);
-    env.deps.ownerHeal = async () => "**Heal:** wait";
+    env.deps.ownerHeal = async () => "edit";
     env.deps.runPackCommand = (_command, _cwd, stdin) => {
       const input = JSON.parse(stdin) as { phase?: string };
       if (input.phase === "plan") {
@@ -5743,8 +4448,11 @@ describe("loop", () => {
       commands += 1;
       return { status: 0, stdout: "" };
     };
-    await assert.rejects(() => ship(env.deps, "API-1"), /current passed receipt/);
-    assert.equal(commands, 0);
+    const blocked = await ship(env.deps, "API-1");
+    assert.equal(blocked.exitCode, 0);
+    assert.equal(blocked.shipped, false);
+    assert.match(blocked.lines.join("\n"), /BLOCKED delivery-receipt/);
+    assert.equal(commands, 2);
     assert.equal(env.state(), "Delivery Complete");
     const current = env.deliveryState();
     await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
@@ -5755,8 +4463,10 @@ describe("loop", () => {
         deployed: [{ repo: "api", sha: "trunk" }],
       })),
     });
-    await assert.rejects(() => ship(env.deps, "API-1"), /current passed receipt/);
-    assert.equal(commands, 0);
+    const staleRevision = await ship(env.deps, "API-1");
+    assert.equal(staleRevision.exitCode, 0);
+    assert.match(staleRevision.lines.join("\n"), /BLOCKED delivery-receipt/);
+    assert.equal(commands, 4);
     await env.deps.tracker.stateStore.writeDeliveryState("API-1", saved);
     const order: string[] = [];
     const setState = env.deps.tracker.setState.bind(env.deps.tracker);
@@ -5856,6 +4566,8 @@ describe("ci fix limit", () => {
       assert.equal(childEnv?.DELIVERY_LOOP_GIT_ASKPASS, askpass);
       assert.equal(childEnv?.GIT_TERMINAL_PROMPT, "0");
       assert.equal(childEnv?.DELIVERY_LOOP_GIT_PASSWORD, "stage-git-token");
+      assert.equal(childEnv?.GH_TOKEN, "stage-git-token");
+      assert.equal(childEnv?.GITHUB_TOKEN, "stage-git-token");
       if (command.startsWith("promote-")) return { status: 0, stdout: "" };
       const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
       return {
@@ -5873,6 +4585,45 @@ describe("ci fix limit", () => {
     } finally {
       if (previous === undefined) delete process.env.GH_TOKEN;
       else process.env.GH_TOKEN = previous;
+    }
+  });
+
+  it("sends the minted stage password as GH_TOKEN", async () => {
+    const env = harness(BUILDABLE);
+    env.deps.pack = {
+      ...pack,
+      identity: "mint",
+      promotionStages: [
+        { id: "stage-one", target: "green-ring", authorization: "deliver", promoteCommand: "promote-one", repos: ["api"], verifyCommand: "verify-one" },
+      ],
+    };
+    const previousToken = process.env.GH_TOKEN;
+    const previousMint = process.env.DELIVERY_LOOP_GITHUB_MINT;
+    process.env.GH_TOKEN = "stale-parent-token";
+    process.env.DELIVERY_LOOP_GITHUB_MINT = "node -e \"process.stdout.write(JSON.stringify({token:'fresh-installation-token',expires_at:'2099-01-01T00:00:00.000Z'}))\"";
+    env.deps.runPackCommand = (command, _cwd, stdin, childEnv) => {
+      assert.equal(childEnv?.GH_TOKEN, "fresh-installation-token");
+      assert.equal(childEnv?.GITHUB_TOKEN, "fresh-installation-token");
+      assert.equal(childEnv?.DELIVERY_LOOP_GIT_PASSWORD, "fresh-installation-token");
+      if (command.startsWith("promote-")) return { status: 0, stdout: "" };
+      const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
+      return {
+        status: 0,
+        stdout: receiptFor({
+          stageId: input.stageId,
+          target: input.target,
+          criteriaRevision: input.criteriaRevision ?? "",
+          deployed: input.landedShas ?? [],
+        }),
+      };
+    };
+    try {
+      await runTicket(env.deps, ticket());
+    } finally {
+      if (previousToken === undefined) delete process.env.GH_TOKEN;
+      else process.env.GH_TOKEN = previousToken;
+      if (previousMint === undefined) delete process.env.DELIVERY_LOOP_GITHUB_MINT;
+      else process.env.DELIVERY_LOOP_GITHUB_MINT = previousMint;
     }
   });
 
@@ -5955,7 +4706,6 @@ function parallelSweep(input: {
   });
   const worker: WorkerAdapter = {
     kind: "http",
-    contractFor: () => ({ lease: "none", publication: "worker", scope: "test" }),
     async start(request) {
       const id = /Ticket ([A-Za-z0-9-]+)/.exec(request.prompt)?.[1]
         ?? /work order for ([A-Za-z0-9-]+)/.exec(request.prompt)?.[1];
@@ -5976,9 +4726,6 @@ function parallelSweep(input: {
     },
   };
   const forge: ForgeAdapter = {
-    credentialEnvironment: {
-      deploymentNames: ["GH_TOKEN", "GITHUB_TOKEN"],
-    },
     async directLand({ expectedHeadSha }) { return expectedHeadSha; },
     async openPullRequest() {
       return { number: 4, url: "https://github.com/acme/api/pull/4", headSha: "abc", branch: "delivery/api-1", created: true };

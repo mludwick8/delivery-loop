@@ -6,7 +6,9 @@ import { describe, it } from "node:test";
 
 import {
   artifactsBlockBuild,
+  artifactsBlockHandoff,
   citedCommitShas,
+  handoffText,
   invariantExists,
   parseArtifacts,
   journeyEvidenceBlocksBuild,
@@ -16,6 +18,8 @@ import {
   parseJourneyProofs,
   parsePriorRequest,
   parseVerdict,
+  readHandoff,
+  acceptanceMatrixText,
   parseWorkOrder,
   publishedHandoff,
   citesQuery,
@@ -23,121 +27,132 @@ import {
   priorRequestBlocksBuild,
   parkStateForVerdict,
   foreignRingJoin,
+  readHandoff,
   verdictForGround,
+  type HandoffDraft,
 } from "./packet.ts";
 
-const PACKET = `
-**Verdict:** BUILDABLE
-<!-- BUILD_PACKET
-**Repos:** \`api\`
-**Allowlist:** \`api/src/pay.ts\`
-**Invariant:** \`charges-are-idempotent\`
-**Decision:** Keep the charge idempotent by extending the existing handler.
-**Symbols:** \`api/src/pay.ts#charge\`
-**Validation:** \`npm test\`
-**Stop:** The same handler is the only charge path.
-## Acceptance criteria
-| ID | Text | Source |
-| --- | --- | --- |
-| one-charge | Repeating a request creates only one charge. | Issue description |
-BUILD_PACKET -->
-`;
+function handoff(patch?: (draft: HandoffDraft) => void): string {
+  return handoffText(patch);
+}
+
+const PACKET = handoff((draft) => {
+  draft.workOrder!.decision = "Keep the charge idempotent by extending the existing handler.";
+  draft.workOrder!.stop = "The same handler is the only charge path.";
+  draft.workOrder!.criteria = [
+    { id: "one-charge", text: "Repeating a request creates only one charge.", source: "Issue description" },
+  ];
+});
 
 describe("prior request", () => {
   it("allows none, kept, and replaced with any ticket id", () => {
-    assert.deepEqual(parsePriorRequest("**Prior request:** none — cleanup"), { kind: "none" });
-    assert.deepEqual(parsePriorRequest("**Prior request:** kept"), { kind: "kept" });
-    assert.deepEqual(parsePriorRequest("**Prior request:** replaced ACME-100 — undo"), {
+    assert.deepEqual(parsePriorRequest(handoff((d) => { d.priorRequest = { kind: "none" }; })), { kind: "none" });
+    assert.deepEqual(parsePriorRequest(handoff((d) => { d.priorRequest = { kind: "kept" }; })), { kind: "kept" });
+    assert.deepEqual(parsePriorRequest(handoff((d) => { d.priorRequest = { kind: "replaced", identifier: "ACME-100" }; })), {
       kind: "replaced",
       identifier: "ACME-100",
     });
-    assert.equal(priorRequestBlocksBuild("**Prior request:** none"), null);
-    assert.equal(priorRequestBlocksBuild("**Prior request:** replaced API-9"), null);
+    assert.equal(priorRequestBlocksBuild(handoff((d) => { d.priorRequest = { kind: "none" }; })), null);
+    assert.equal(priorRequestBlocksBuild(handoff((d) => { d.priorRequest = { kind: "replaced", identifier: "API-9" }; })), null);
   });
 
-  it("records ask as allowed, and still blocks a missing line and replaced without an id", () => {
-    assert.equal(priorRequestBlocksBuild("**Prior request:** ask — keep the rule"), null);
-    assert.equal(priorRequestBlocksBuild("**Prior request:** kept"), null);
-    assert.equal(priorRequestBlocksBuild("**Prior request:** replaced — no id"), "replaced");
-    assert.equal(priorRequestBlocksBuild("**Verdict:** BUILDABLE"), "missing");
+  it("records ask as allowed, and still blocks a missing field and replaced without an id", () => {
+    assert.equal(priorRequestBlocksBuild(handoff((d) => { d.priorRequest = { kind: "ask" }; })), null);
+    assert.equal(priorRequestBlocksBuild(handoff((d) => { d.priorRequest = { kind: "kept" }; })), null);
+    assert.equal(priorRequestBlocksBuild(handoff((d) => { d.priorRequest = { kind: "replaced", identifier: "" }; })), "replaced");
+    assert.equal(priorRequestBlocksBuild(handoff((d) => { d.priorRequest = null; })), "missing");
+  });
+
+  it("rejects a prose line", () => {
+    assert.equal(parsePriorRequest("**Prior request:** none — cleanup"), null);
+    assert.equal(readHandoff("**Prior request:** kept"), null);
   });
 });
 
 describe("investigation", () => {
   it("lets a handoff build when it did not cite a query", () => {
-    assert.equal(citesQuery("**Evidence:** not-applicable"), false);
+    assert.equal(citesQuery(handoff((d) => { d.evidence = "not-applicable"; })), false);
     assert.equal(citesQuery("**Runtime evidence:** blocked"), false);
-    assert.equal(investigationBlocksBuild("**Verdict:** BUILDABLE"), null);
+    assert.equal(investigationBlocksBuild(handoff()), null);
   });
 
   it("blocks a cited query that names no killed alternative", () => {
-    assert.equal(citesQuery("**Evidence:** queried"), true);
-    assert.equal(citesQuery("**Runtime evidence:** queried — outbox"), true);
-    assert.equal(investigationBlocksBuild("**Evidence:** queried"), "unkilled");
-    assert.equal(investigationBlocksBuild("**Runtime evidence:** queried\n**Killed alternatives:** none"), "unkilled");
-    assert.equal(
-      investigationBlocksBuild("**Evidence:** queried\n**Killed alternatives:** not-applicable"),
-      "unkilled",
-    );
-    assert.equal(
-      investigationBlocksBuild("**Evidence:** queried\n**Killed alternatives:** the table said sent"),
-      "unkilled",
-    );
+    assert.equal(citesQuery(handoff((d) => { d.evidence = "queried"; })), true);
+    assert.equal(citesQuery("**Runtime evidence:** queried — outbox"), false);
+    assert.equal(investigationBlocksBuild(handoff((d) => { d.evidence = "queried"; })), "unkilled");
+    assert.equal(investigationBlocksBuild(handoff((d) => {
+      d.evidence = "queried";
+      d.killedAlternatives = ["none"];
+    })), "unkilled");
+    assert.equal(investigationBlocksBuild(handoff((d) => {
+      d.evidence = "queried";
+      d.killedAlternatives = ["not-applicable"];
+    })), "unkilled");
+    assert.equal(investigationBlocksBuild(handoff((d) => {
+      d.evidence = "queried";
+      d.killedAlternatives = ["the table said sent"];
+    })), "unkilled");
   });
 
   it("allows a cited query once a probe killed an alternative", () => {
-    const text = [
-      "**Evidence:** queried",
-      "**Killed alternatives:** the outside system already failed — probe: replayed the request and the outside system accepted it",
-    ].join("\n");
+    const text = handoff((d) => {
+      d.evidence = "queried";
+      d.killedAlternatives = ["the outside system already failed — probe: replayed the request and the outside system accepted it"];
+    });
     assert.equal(investigationBlocksBuild(text), null);
   });
 });
 
 describe("journey evidence", () => {
-  it("blocks a missing line and lets a blocked line build", () => {
-    assert.equal(parseJourneyEvidence("**Journey evidence:** recorded"), "recorded");
-    assert.equal(parseJourneyEvidence("**Journey evidence:** not-applicable"), "not-applicable");
-    assert.equal(parseJourneyEvidence("**Journey evidence:** blocked"), "blocked");
-    assert.equal(journeyEvidenceBlocksBuild("**Journey evidence:** not-applicable"), null);
-    assert.equal(journeyEvidenceBlocksBuild("**Journey evidence:** blocked"), null);
-    assert.equal(journeyRequiresProof("**Journey evidence:** blocked"), true);
-    assert.equal(journeyRequiresProof("**Journey evidence:** recorded"), true);
-    assert.equal(journeyRequiresProof("**Journey evidence:** not-applicable"), false);
-    assert.deepEqual(citedCommitShas("api `8e7ddff9` is on trunk. The word cafe is not."), ["8e7ddff9"]);
-    assert.deepEqual(citedCommitShas("no backtick sha"), []);
-    assert.equal(journeyEvidenceBlocksBuild("**Verdict:** BUILDABLE"), "missing");
+  it("blocks a missing field and lets a blocked field build", () => {
+    assert.equal(parseJourneyEvidence(handoff((d) => { d.journeyEvidence = "recorded"; })), "recorded");
+    assert.equal(parseJourneyEvidence(handoff((d) => { d.journeyEvidence = "not-applicable"; })), "not-applicable");
+    assert.equal(parseJourneyEvidence(handoff((d) => { d.journeyEvidence = "blocked"; })), "blocked");
+    assert.equal(journeyEvidenceBlocksBuild(handoff((d) => { d.journeyEvidence = "not-applicable"; })), null);
+    assert.equal(journeyEvidenceBlocksBuild(handoff((d) => { d.journeyEvidence = "blocked"; })), null);
+    assert.equal(journeyRequiresProof(handoff((d) => { d.journeyEvidence = "blocked"; })), true);
+    assert.equal(journeyRequiresProof(handoff((d) => { d.journeyEvidence = "recorded"; })), true);
+    assert.equal(journeyRequiresProof(handoff((d) => { d.journeyEvidence = "not-applicable"; })), false);
+    assert.deepEqual(citedCommitShas(handoff((d) => { d.citedCommits = ["8e7ddff9"]; })), ["8e7ddff9"]);
+    assert.deepEqual(citedCommitShas("api `8e7ddff9` is on trunk. The word cafe is not."), []);
+    assert.equal(journeyEvidenceBlocksBuild(handoff((d) => { d.journeyEvidence = null; })), "missing");
   });
 
   it("reads a recording URL and a route-test path, and ignores a sentence", () => {
-    const text = [
-      "**Journey proof:** `https://example.test/artifacts/signup.mp4`",
-      "**Journey proof:** `api/integration_test/signup_route_test.dart`",
-      "**Journey proof:** the journey was walked",
-    ].join("\n");
+    const text = JSON.stringify([
+      { kind: "recording", url: "https://example.test/artifacts/signup.mp4" },
+      { kind: "route-test", repo: "api", path: "integration_test/signup_route_test.dart" },
+    ]);
     assert.deepEqual(parseJourneyProofs(text), [
       { kind: "recording", url: "https://example.test/artifacts/signup.mp4" },
       { kind: "route-test", repo: "api", path: "integration_test/signup_route_test.dart" },
     ]);
-    assert.deepEqual(parseJourneyProofs("**Journey proof:** `https://us.posthog.com/project/456367/replay/0190abcd`"), [
+    assert.deepEqual(parseJourneyProofs(JSON.stringify([
+      { kind: "recording", url: "https://us.posthog.com/project/456367/replay/0190abcd" },
+    ])), [
       { kind: "recording", url: "https://us.posthog.com/project/456367/replay/0190abcd" },
     ]);
-    assert.deepEqual(
-      parseJourneyProofs("**Journey proof:** `https://cloud-agent-artifacts.s3.us-east-1.amazonaws.com/screenshot.png?X-Amz-Expires=900`"),
-      [],
-    );
+    assert.deepEqual(parseJourneyProofs(JSON.stringify([
+      { kind: "recording", url: "https://cloud-agent-artifacts.s3.us-east-1.amazonaws.com/screenshot.png?X-Amz-Expires=900" },
+    ])), []);
+    assert.deepEqual(parseJourneyProofs("the journey was walked"), []);
   });
 
   it("accepts not-applicable and a receipt that contains the recording", () => {
-    const declared = "**Journey evidence:** recorded\n**Journey proof:** `https://example.test/walk.png`";
-    assert.equal(journeyEvidenceProven("**Journey evidence:** not-applicable", "", () => false), true);
+    const declared = handoff((d) => {
+      d.journeyEvidence = "recorded";
+      d.journeyProofs = [{ kind: "recording", url: "https://example.test/walk.png" }];
+    });
+    assert.equal(journeyEvidenceProven(handoff((d) => { d.journeyEvidence = "not-applicable"; }), "", () => false), true);
     assert.equal(journeyEvidenceProven(declared, declared, () => false), true);
     assert.equal(journeyEvidenceProven(declared, "walked the journey", () => false), false);
   });
 
   it("accepts a route test only when the file is on the commit", () => {
-    const declared =
-      "**Journey evidence:** recorded\n**Journey proof:** `api/integration_test/signup_route_test.dart`";
+    const declared = handoff((d) => {
+      d.journeyEvidence = "recorded";
+      d.journeyProofs = [{ kind: "route-test", repo: "api", path: "integration_test/signup_route_test.dart" }];
+    });
     assert.equal(
       journeyEvidenceProven(
         declared,
@@ -150,32 +165,45 @@ describe("journey evidence", () => {
   });
 
   it("accepts a blocked line when the route test is on the commit", () => {
-    const declared =
-      "**Journey evidence:** blocked\n**Journey proof:** `operator-app/test/e2e/create_booking_client_name_lookup_journey_test.dart`";
+    const declared = handoff((d) => {
+      d.journeyEvidence = "blocked";
+      d.journeyProofs = [{
+        kind: "route-test",
+        repo: "operator-app",
+        path: "test/e2e/create_booking_client_name_lookup_journey_test.dart",
+      }];
+    });
+    const spec = "{e2e,integration_test,journey,test/e2e}/**";
     assert.equal(
       journeyEvidenceProven(
         declared,
         declared,
         (repo, path) =>
           repo === "operator-app" && path === "test/e2e/create_booking_client_name_lookup_journey_test.dart",
-        "{e2e,integration_test,journey,test/e2e}/**",
+        spec,
       ),
       true,
     );
-    assert.equal(journeyEvidenceProven(declared, declared, () => false, "{e2e,integration_test,journey,test/e2e}/**"), false);
+    assert.equal(journeyEvidenceProven(declared, declared, () => false, spec), false);
   });
 
   it("accepts a journey spec and leaves an api unit spec out", () => {
-    const text = [
-      "**Journey proof:** `api/test/pay.spec.ts`",
-      "**Journey proof:** `api/e2e/signup.spec.ts`",
-    ].join("\n");
+    const text = JSON.stringify([
+      { kind: "route-test", repo: "api", path: "test/pay.spec.ts" },
+      { kind: "route-test", repo: "api", path: "e2e/signup.spec.ts" },
+    ]);
     assert.deepEqual(parseJourneyProofs(text), [
       { kind: "route-test", repo: "api", path: "e2e/signup.spec.ts" },
     ]);
-    const unit = "**Journey evidence:** recorded\n**Journey proof:** `api/test/pay.spec.ts`";
+    const unit = handoff((d) => {
+      d.journeyEvidence = "recorded";
+      d.journeyProofs = [{ kind: "route-test", repo: "api", path: "test/pay.spec.ts" }];
+    });
     assert.equal(journeyEvidenceProven(unit, unit, () => true), false);
-    const journey = "**Journey evidence:** recorded\n**Journey proof:** `api/e2e/signup.spec.ts`";
+    const journey = handoff((d) => {
+      d.journeyEvidence = "recorded";
+      d.journeyProofs = [{ kind: "route-test", repo: "api", path: "e2e/signup.spec.ts" }];
+    });
     assert.equal(
       journeyEvidenceProven(journey, "", (repo, path) => repo === "api" && path === "e2e/signup.spec.ts"),
       true,
@@ -183,26 +211,36 @@ describe("journey evidence", () => {
   });
 
   it("keeps an already-shipped journey in intake until the proof is real", () => {
-    const text = "**Verdict:** ALREADY SHIPPED\n**Repos:** `api`\n**Journey evidence:** recorded\n";
+    const text = handoff((d) => {
+      d.verdict = "ALREADY SHIPPED";
+      d.workOrder = null;
+      d.repos = ["api"];
+      d.journeyEvidence = "recorded";
+    });
     const input = { verdict: "ALREADY SHIPPED" as const, text, priorComments: [], completeStatus: "Delivery Complete", trunkCommit: true };
     assert.equal(parkStateForVerdict(input), null);
     assert.equal(parkStateForVerdict({ ...input, journeyProven: true }), "Delivery Complete");
     assert.equal(
       parkStateForVerdict({
         ...input,
-        text: text.replace("recorded", "not-applicable"),
+        text: handoff((d) => {
+          d.verdict = "ALREADY SHIPPED";
+          d.workOrder = null;
+          d.repos = ["api"];
+          d.journeyEvidence = "not-applicable";
+        }),
       }),
       "Delivery Complete",
     );
   });
 
   it("cancels a card that names another ticket as the incident owner", () => {
-    const text = "**Verdict:** BUILDABLE\n**RING join:** QUI-1900\n";
+    const text = handoff((d) => { d.ringJoin = "QUI-1900"; });
     assert.equal(foreignRingJoin(text, "QUI-1901"), "QUI-1900");
     assert.equal(foreignRingJoin(text, "QUI-1900"), null);
-    assert.equal(foreignRingJoin("**RING join:** none", "QUI-1901"), null);
+    assert.equal(foreignRingJoin(handoff((d) => { d.ringJoin = "none"; }), "QUI-1901"), null);
     assert.equal(verdictForGround("QUI-1901", text), "DUPLICATE");
-    assert.equal(parseVerdict("**Verdict:** DUPLICATE\n"), "DUPLICATE");
+    assert.equal(parseVerdict(handoff((d) => { d.verdict = "DUPLICATE"; })), "DUPLICATE");
     assert.equal(
       parkStateForVerdict({
         verdict: "DUPLICATE",
@@ -215,7 +253,11 @@ describe("journey evidence", () => {
   });
 
   it("parks on the install hold name and stops when that name is missing", () => {
-    const text = "**Verdict:** NEEDS RESCOPE\n**Harness packet:** no safe default remains.";
+    const text = handoff((d) => {
+      d.verdict = "NEEDS RESCOPE";
+      d.harnessPacket = true;
+      d.comment = "no safe default remains.";
+    });
     const input = { verdict: "NEEDS RESCOPE" as const, text, priorComments: [], completeStatus: "Dev Complete" };
     assert.equal(parkStateForVerdict({ ...input, holdStatus: "Shaping" }), "Shaping");
     assert.throws(() => parkStateForVerdict(input), /status\.hold returned nothing/);
@@ -234,72 +276,69 @@ describe("work order", () => {
       { id: "one-charge", text: "Repeating a request creates only one charge.", source: "Issue description" },
     ]);
   });
+
   it("rejects missing or duplicate acceptance criteria", () => {
-    const criterion = "| one-charge | Repeating a request creates only one charge. | Issue description |\n";
-    assert.equal(parseWorkOrder(PACKET.replace(criterion, "")), null);
-    assert.equal(parseWorkOrder(PACKET.replace("BUILD_PACKET -->", `${criterion}BUILD_PACKET -->`)), null);
+    const missing = handoff((d) => { d.workOrder!.criteria = []; });
+    assert.equal(parseWorkOrder(missing), null);
+    const duplicate = handoff((d) => {
+      const row = d.workOrder!.criteria[0]!;
+      d.workOrder!.criteria = [row, { ...row }];
+    });
+    assert.equal(parseWorkOrder(duplicate), null);
   });
 
   it("rejects a packet that does not cite an invariant", () => {
+    assert.equal(parseWorkOrder(handoff((d) => { d.workOrder = null; d.repos = ["api"]; })), null);
     assert.equal(parseWorkOrder("**Verdict:** BUILDABLE\n**Repos:** `api`"), null);
   });
 
-  it("reads a GROUNDING_HANDOFF packet and ignores a bare mention of BUILDABLE", () => {
-    const handoff = `
-<!-- GROUNDING_HANDOFF
-VERDICT: BUILDABLE
-TIER: B
-COMMENT:
-**Codebase audit:** **BUILDABLE**
-BUILD_PACKET:
-**Repos:** \`api, customer-web\`
-**Invariant:** \`billing/commission-resolution\`
-**Decision:** Keep the one commission snapshot (\`billing/commission-resolution\`).
-**Symbols:** \`api/src/pay.ts#charge\`
-## Allowlist
-- \`api/src/pay.ts\`
-## Validation
-\`\`\`bash
-npm test
-\`\`\`
-## Stop
-One commission path remains.
-## Acceptance criteria
-| ID | Text | Source |
-| --- | --- | --- |
-| commission | Keep the single commission snapshot. | Grounding decision |
-GROUNDING_HANDOFF -->
-The prompt says BUILDABLE, NEEDS DIAGNOSIS.
-`;
-    assert.equal(parseVerdict(handoff), "BUILDABLE");
-    const order = parseWorkOrder(handoff);
+  it("keeps the first text that is an acceptance matrix", () => {
+    const note = handoff((d) => {
+      d.verdict = "ALREADY SHIPPED";
+      d.workOrder = null;
+      d.repos = [];
+      d.comment = "Trunk already has the fix.";
+    });
+    assert.equal(acceptanceMatrixText([note, PACKET]), PACKET);
+    assert.equal(acceptanceMatrixText([PACKET, note]), PACKET);
+    assert.equal(acceptanceMatrixText([note, "no packet"]), null);
+  });
+
+  it("reads one fenced object and ignores a bare mention of BUILDABLE", () => {
+    const body = handoff((d) => {
+      d.comment = "Codebase audit";
+      d.workOrder!.repos = ["api", "customer-web"];
+      d.workOrder!.invariant = "billing/commission-resolution";
+      d.workOrder!.decision = "Keep the one commission snapshot (billing/commission-resolution).";
+      d.workOrder!.criteria = [
+        { id: "commission", text: "Keep the single commission snapshot.", source: "Grounding decision" },
+      ];
+    });
+    const wrapped = `The prompt says BUILDABLE, NEEDS DIAGNOSIS.\n\n\`\`\`json\n${body}\n\`\`\``;
+    assert.equal(parseVerdict(wrapped), "BUILDABLE");
+    const order = parseWorkOrder(wrapped);
     assert.deepEqual(order?.repos, ["api", "customer-web"]);
-    const separate = handoff.replace("**Repos:** `api, customer-web`", "**Repos:** `api` `customer-web`");
-    assert.deepEqual(parseWorkOrder(separate)?.repos, ["api", "customer-web"]);
-    const published = publishedHandoff(handoff);
-    assert.match(published, /^\*\*Codebase audit:\*\* \*\*BUILDABLE\*\*/);
-    assert.match(published, /<!-- GROUNDING_HANDOFF/);
-    assert.equal(parseWorkOrder(published)?.invariant, "billing/commission-resolution");
+    const published = publishedHandoff(wrapped);
+    assert.match(published, /Keep the one commission snapshot/);
+    assert.equal(parseWorkOrder(published), null);
     assert.equal(publishedHandoff(published), published);
     assert.equal(order?.invariant, "billing/commission-resolution");
-    assert.deepEqual(order?.criteria, [
-      { id: "commission", text: "Keep the single commission snapshot.", source: "Grounding decision" },
-    ]);
-    const scoped = handoff.replace(
-      `| ID | Text | Source |
-| --- | --- | --- |
-| commission | Keep the single commission snapshot. | Grounding decision`,
-      `| ID | Text | Source | Stages | Repos |
-| --- | --- | --- | --- | --- |
-| commission | Keep the single commission snapshot. | Grounding decision | dev | api |
-| handset | Keep the handset path. | Grounding decision |  | mobile`,
-    );
+    const scoped = handoff((d) => {
+      d.workOrder!.criteria = [
+        { id: "commission", text: "Keep the single commission snapshot.", source: "Grounding decision", stages: ["dev"], repos: ["api"] },
+        { id: "handset", text: "Keep the handset path.", source: "Grounding decision", repos: ["mobile"] },
+      ];
+    });
     assert.deepEqual(parseWorkOrder(scoped)?.criteria, [
       { id: "commission", text: "Keep the single commission snapshot.", source: "Grounding decision", stages: ["dev"], repos: ["api"] },
       { id: "handset", text: "Keep the handset path.", source: "Grounding decision", repos: ["mobile"] },
     ]);
-    const duplicate = scoped.replace("| dev | api |", "| dev dev | api |");
-    assert.equal(parseWorkOrder(duplicate), null);
+    const doubled = handoff((d) => {
+      d.workOrder!.criteria = [
+        { id: "commission", text: "Keep the single commission snapshot.", source: "Grounding decision", stages: ["dev", "dev"], repos: ["api"] },
+      ];
+    });
+    assert.equal(parseWorkOrder(doubled), null);
     assert.equal(order?.validation[0], "npm test");
     assert.equal(parseVerdict("The prompt lists BUILDABLE as a choice."), null);
   });
@@ -321,90 +360,56 @@ The prompt says BUILDABLE, NEEDS DIAGNOSIS.
   });
 });
 
-describe("baseline column", () => {
-  const order = (table: string) => [
-    "**Repos:** `api`",
-    "**Allowlist:** `api/src/pay.ts`",
-    "**Invariant:** `charges-are-idempotent`",
-    "**Decision:** Extend the charge handler.",
-    "**Symbols:** `api/src/pay.ts#charge`",
-    "**Validation:** `npm test`",
-    "**Stop:** One charge path remains.",
-    "## Acceptance criteria",
-    table,
-  ].join("\n");
+describe("baseline and effects criterion fields", () => {
+  const criteria = (rows: unknown) => {
+    const handoff = handoffText((draft) => {
+      draft.workOrder!.criteria = rows as never;
+    });
+    return readHandoff(handoff)?.workOrder?.criteria;
+  };
 
-  it("reads pass and fail, and leaves an empty cell without an expectation", () => {
-    const parsed = parseWorkOrder(order([
-      "| ID | Text | Source | Baseline |",
-      "| --- | --- | --- | --- |",
-      "| kept | Existing behavior. | Issue | pass |",
-      "| added | New behavior. | Issue | `fail` |",
-      "| plain | Not checked early. | Issue | |",
-    ].join("\n")));
-    assert.deepEqual(parsed?.criteria.map((row) => row.baseline), ["pass", "fail", undefined]);
+  it("reads baseline and effects and omits absent defaults", () => {
+    const parsed = criteria([
+      { id: "kept", text: "Existing behavior.", source: "Issue", baseline: "pass" },
+      { id: "added", text: "New behavior.", source: "Issue", baseline: "fail", effects: "write" },
+      { id: "plain", text: "Not checked early.", source: "Issue" },
+    ]);
+    assert.deepEqual(parsed?.map((row) => row.baseline), ["pass", "fail", undefined]);
+    assert.deepEqual(parsed?.map((row) => row.effects), [undefined, "write", undefined]);
   });
 
-  it("rejects an unknown expectation and a repeated column", () => {
-    const rows = (value: string) => [
-      "| ID | Text | Source | Baseline |",
-      "| --- | --- | --- | --- |",
-      `| a | Text. | Issue | ${value} |`,
-    ].join("\n");
-    assert.equal(parseWorkOrder(order(rows("sometimes"))), null);
-    assert.equal(parseWorkOrder(order([
-      "| ID | Text | Source | Baseline | Baseline |",
-      "| --- | --- | --- | --- | --- |",
-      "| a | Text. | Issue | pass | pass |",
-    ].join("\n"))), null);
+  it("rejects unknown baseline or effects values", () => {
+    for (const patch of [{ baseline: "sometimes" }, { effects: "destroy" }]) {
+      const handoff = handoffText((draft) => {
+        draft.workOrder!.criteria = [
+          { id: "a", text: "Text.", source: "Issue", ...patch },
+        ] as never;
+      });
+      assert.equal(readHandoff(handoff)?.workOrder, null);
+    }
   });
 
-  it("reads it together with Stages and Repos in any order", () => {
-    const parsed = parseWorkOrder(order([
-      "| ID | Text | Source | Baseline | Stages | Repos |",
-      "| --- | --- | --- | --- | --- | --- |",
-      "| a | Text. | Issue | fail | dev | api |",
-    ].join("\n")));
-    assert.deepEqual(parsed?.criteria[0], { id: "a", text: "Text.", source: "Issue", baseline: "fail", stages: ["dev"], repos: ["api"] });
-  });
-});
-
-describe("effects column", () => {
-  const order = (table: string) => [
-    "**Repos:** `api`",
-    "**Allowlist:** `api/src/pay.ts`",
-    "**Invariant:** `charges-are-idempotent`",
-    "**Decision:** Extend the charge handler.",
-    "**Symbols:** `api/src/pay.ts#charge`",
-    "**Validation:** `npm test`",
-    "**Stop:** One charge path remains.",
-    "## Acceptance criteria",
-    table,
-  ].join("\n");
-
-  it("reads read and write, and leaves an empty cell as the default", () => {
-    const parsed = parseWorkOrder(order([
-      "| ID | Text | Source | Effects |",
-      "| --- | --- | --- | --- |",
-      "| a | Observes. | Issue | read |",
-      "| b | Uploads. | Issue | `write` |",
-      "| c | Plain. | Issue | |",
-    ].join("\n")));
-    assert.deepEqual(parsed?.criteria.map((row) => row.effects), ["read", "write", undefined]);
-  });
-
-  it("rejects an unknown value and reads it with Baseline, Stages and Repos in any order", () => {
-    assert.equal(parseWorkOrder(order([
-      "| ID | Text | Source | Effects |",
-      "| --- | --- | --- | --- |",
-      "| a | Text. | Issue | destroy |",
-    ].join("\n"))), null);
-    const parsed = parseWorkOrder(order([
-      "| ID | Text | Source | Effects | Baseline | Stages | Repos |",
-      "| --- | --- | --- | --- | --- | --- | --- |",
-      "| a | Text. | Issue | write | fail | dev | api |",
-    ].join("\n")));
-    assert.deepEqual(parsed?.criteria[0], { id: "a", text: "Text.", source: "Issue", effects: "write", baseline: "fail", stages: ["dev"], repos: ["api"] });
+  it("keeps stage and repo scope together with the execution contract", () => {
+    const parsed = criteria([
+      {
+        id: "a",
+        text: "Text.",
+        source: "Issue",
+        baseline: "fail",
+        effects: "write",
+        stages: ["dev"],
+        repos: ["api"],
+      },
+    ]);
+    assert.deepEqual(parsed?.[0], {
+      id: "a",
+      text: "Text.",
+      source: "Issue",
+      baseline: "fail",
+      effects: "write",
+      stages: ["dev"],
+      repos: ["api"],
+    });
   });
 });
 
@@ -426,5 +431,17 @@ describe("artifacts line", () => {
     assert.equal(artifactsBlockBuild("**Artifacts:** none", 0), null);
     assert.equal(artifactsBlockBuild("**Artifacts:** none", 1), "contradicted");
     assert.equal(artifactsBlockBuild("**Artifacts:** inspected", 3), null);
+  });
+
+  it("accepts the typed handoff field and rejects a false empty account", () => {
+    const handoff = readHandoff(handoffText((draft) => {
+      draft.artifacts = { state: "inspected", detail: "all three files" };
+    }));
+    assert.deepEqual(handoff?.artifacts, { state: "inspected", detail: "all three files" });
+    assert.equal(handoff && artifactsBlockHandoff(handoff, 3), null);
+    const none = readHandoff(handoffText((draft) => {
+      draft.artifacts = { state: "none", detail: "" };
+    }));
+    assert.equal(none && artifactsBlockHandoff(none, 1), "contradicted");
   });
 });

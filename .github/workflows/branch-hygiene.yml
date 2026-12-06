@@ -1,0 +1,75 @@
+# Deletes a merged head when its pull request closes, and sweeps stale
+# cursor branches weekly. The default branch and a protected branch stay.
+# A branch that is not named cursor/ stays unless its pull request merged.
+
+name: branch-hygiene
+
+on:
+  pull_request:
+    types: [closed]
+  schedule:
+    # Sunday 09:00 America/New_York (13:00 UTC during EST)
+    - cron: "0 13 * * 0"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (no deletes)"
+        type: boolean
+        default: true
+      max_deletions:
+        description: "Max branch deletions"
+        type: number
+        default: 50
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  delete-merged-head:
+    if: github.event_name == 'pull_request' && github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete merged head branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          branch="${{ github.event.pull_request.head.ref }}"
+          if [[ -z "$branch" || "$branch" == "${{ github.event.repository.default_branch }}" ]]; then
+            echo "No head ref to delete"
+            exit 0
+          fi
+          enc="$(jq -rn --arg x "$branch" '$x|@uri')"
+          if gh api "repos/${{ github.repository }}/git/refs/heads/${enc}" >/dev/null 2>&1; then
+            gh api -X DELETE "repos/${{ github.repository }}/git/refs/heads/${enc}"
+            echo "Deleted merged head: ${branch}"
+          else
+            echo "Head ref already gone: ${branch}"
+          fi
+
+  sweep:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm install
+      - name: Classify remote branches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.dry_run }}" == "true" ]]; then
+            args+=(--dry-run)
+          else
+            args+=(--execute)
+          fi
+          if [[ -n "${{ inputs.max_deletions }}" ]]; then
+            args+=(--max-deletions "${{ inputs.max_deletions }}")
+          fi
+          npx tsx scripts/branch-hygiene.ts "${args[@]}"

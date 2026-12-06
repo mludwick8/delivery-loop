@@ -65,7 +65,9 @@ describe("journey proof", () => {
       input: "**Journey proof:** `api/src/users.spec.ts`\n",
     });
     assert.equal(result.status, 0);
-    assert.match(result.stdout, /api\/test\/e2e\/signup\.spec\.ts/);
+    assert.deepEqual(JSON.parse(result.stdout), [
+      { kind: "route-test", repo: "api", path: "test/e2e/signup.spec.ts" },
+    ]);
     assert.doesNotMatch(result.stdout, /pay\.spec\.ts/);
     assert.doesNotMatch(result.stdout, /users\.spec\.ts/);
   });

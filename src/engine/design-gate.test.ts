@@ -10,6 +10,7 @@ import type { ForgeAdapter, Ticket, TrackerAdapter, WorkerAdapter } from "../ada
 import type { ProjectPack } from "../schema/pack.ts";
 import { figmaUrlsFromText, parseFigmaTarget, readFigmaFrame } from "./design-gate.ts";
 import { runTicket } from "./loop.ts";
+import { handoffText } from "./packet.ts";
 
 const FRAME = "https://www.figma.com/design/ABC123/Home?node-id=1-2";
 const HEAD = "a".repeat(40);
@@ -63,27 +64,19 @@ function ticket(overrides: Partial<Ticket> = {}): Ticket {
   };
 }
 
-function order(extra: string): string {
-  return `
-**Verdict:** BUILDABLE
-**Prior request:** none
-**Outside grant:** none
-**Journey evidence:** not-applicable
-<!-- BUILD_PACKET
-**Repos:** \`admin-web\`
-**Allowlist:** \`admin-web/src/home.tsx\`
-**Invariant:** \`charges-are-idempotent\`
-**Decision:** Compose the home screen from the existing primitives.
-**Symbols:** \`admin-web/src/home.tsx#Home\`
-**Validation:** \`npm test\`
-**Stop:** One home screen remains.
-${extra}
-## Acceptance criteria
-| ID | Text | Source |
-| --- | --- | --- |
-| home-screen | Compose the home screen from existing primitives. | Product acceptance |
-BUILD_PACKET -->
-`;
+function order(extra: { designSource?: string; validation?: string[] } = {}): string {
+  return handoffText((draft) => {
+    draft.workOrder!.repos = ["admin-web"];
+    draft.workOrder!.allowlist = ["admin-web/src/home.tsx"];
+    draft.workOrder!.decision = "Compose the home screen from the existing primitives.";
+    draft.workOrder!.symbols = ["admin-web/src/home.tsx#Home"];
+    draft.workOrder!.stop = "One home screen remains.";
+    draft.workOrder!.criteria = [
+      { id: "home-screen", text: "Compose the home screen from existing primitives.", source: "Product acceptance" },
+    ];
+    if (extra.designSource) draft.designSource = extra.designSource;
+    if (extra.validation) draft.workOrder!.validation.push(...extra.validation);
+  });
 }
 
 function harness(text: string) {
@@ -215,7 +208,7 @@ describe("design gate", () => {
   });
 
   it("stops a ticket that names a Figma frame and omits Design source", async () => {
-    const env = harness(order(""));
+    const env = harness(order());
     env.deps.figmaToken = "fixture-token";
     env.deps.figmaFetch = async () =>
       Response.json({ nodes: { "1:2": { document: { id: "1:2", name: "Home frame", type: "FRAME" } } } });
@@ -227,7 +220,7 @@ describe("design gate", () => {
   });
 
   it("stops a UI repo whose work order omits the UI check", async () => {
-    const env = harness(order(""));
+    const env = harness(order());
     const result = await runTicket(env.deps, ticket());
     assert.equal(result.outcome, "invalid-packet");
     assert.equal(result.detail, "design-check");
@@ -240,7 +233,7 @@ describe("design gate", () => {
     const root = mkdtempSync(join(tmpdir(), "design-token-"));
     mkdirSync(join(root, "admin-web/src"), { recursive: true });
     writeFileSync(join(root, "admin-web", TOKEN_FILE), "$brand: #ff6600;\n");
-    const env = harness(order(`**Validation:** \`${UI_CHECK}\``));
+    const env = harness(order({ validation: [UI_CHECK] }));
     env.deps.cwd = root;
     env.deps.forge.designCheck = async () => ({
       state: "failure",
@@ -255,7 +248,7 @@ describe("design gate", () => {
   });
 
   it("ignores a green UI check recorded on a different sha", async () => {
-    const env = harness(order(`**Validation:** \`${UI_CHECK}\``));
+    const env = harness(order({ validation: [UI_CHECK] }));
     let merged = false;
     const forge = githubForge({
       token: "t",
@@ -315,7 +308,7 @@ describe("design gate", () => {
     const previous = process.env.FIGMA_ACCESS_TOKEN;
     delete process.env.FIGMA_ACCESS_TOKEN;
     try {
-      const env = harness(order(`**Design source:** \`${FRAME}\``));
+      const env = harness(order({ designSource: FRAME }));
       env.deps.figmaToken = null;
       const result = await runTicket(env.deps, ticket({ body: `Use ${FRAME}` }));
       assert.equal(result.outcome, "missing-credential");
@@ -329,7 +322,7 @@ describe("design gate", () => {
   });
 
   it("stops before ground when the Figma file read is refused", async () => {
-    const env = harness(order(`**Design source:** \`${FRAME}\``));
+    const env = harness(order({ designSource: FRAME }));
     env.deps.figmaToken = "fixture-token";
     env.deps.figmaFetch = async () => new Response("forbidden", { status: 403 });
     const result = await runTicket(env.deps, ticket({ body: `Use ${FRAME}` }));
@@ -342,7 +335,7 @@ describe("design gate", () => {
   });
 
   it("stops before ground when the Figma file is missing", async () => {
-    const env = harness(order(`**Design source:** \`${FRAME}\``));
+    const env = harness(order({ designSource: FRAME }));
     env.deps.figmaToken = "fixture-token";
     env.deps.figmaFetch = async () => Response.json({ message: "Not found" }, { status: 404 });
     const result = await runTicket(env.deps, ticket({ body: `Use ${FRAME}` }));
@@ -354,7 +347,7 @@ describe("design gate", () => {
   });
 
   it("reports a Figma 400 as a rejected request and keeps the API reason", async () => {
-    const env = harness(order(`**Design source:** \`${FRAME}\``));
+    const env = harness(order({ designSource: FRAME }));
     env.deps.figmaToken = "fixture-token";
     env.deps.figmaFetch = async () => Response.json({ err: "Node id is invalid" }, { status: 400 });
     const result = await runTicket(env.deps, ticket({ body: `Use ${FRAME}` }));
@@ -398,7 +391,7 @@ describe("design gate", () => {
   });
 
   it("puts the Figma frame and the read output in the repair prompt", async () => {
-    const env = harness(order(`**Design source:** \`${FRAME}\`\n**Validation:** \`${UI_CHECK}\``));
+    const env = harness(order({ designSource: FRAME, validation: [UI_CHECK] }));
     env.deps.figmaToken = "fixture-token";
     env.deps.figmaFetch = async () =>
       Response.json({

@@ -10,6 +10,7 @@ import {
   formatCredentialAudit,
   inspectCredentials,
   reacquireEnv,
+  stageAskpassEnv,
   stageGitPassword,
   type CredentialInspection,
 } from "./credentials.ts";
@@ -106,6 +107,10 @@ describe("stage git password", () => {
       Date.parse("2026-11-12T00:00:00.000Z"),
     );
     assert.equal(password, secret);
+    const stage = { GH_TOKEN: "other-token", ...stageAskpassEnv(password) };
+    assert.equal(stage.GH_TOKEN, secret);
+    assert.equal(stage.GITHUB_TOKEN, secret);
+    assert.equal(stage.DELIVERY_LOOP_GIT_PASSWORD, secret);
     assert.throws(
       () => stageGitPassword(pack, { GH_TOKEN: "other-token" }, () => ({ status: 1, stdout: "" })),
       /stage: DELIVERY_LOOP_GITHUB_MINT is required/,

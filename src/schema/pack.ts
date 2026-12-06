@@ -373,8 +373,8 @@ export type ProjectPack = {
    */
   symbolsCommand?: string;
   /**
-   * Prints `**Journey proof:**` tokens on stdout. The engine appends that
-   * stdout to the build receipt. The author does not write the token.
+   * Prints a JSON array of journey proofs on stdout. The engine appends that
+   * stdout to the build receipt. The author does not write the proof.
    */
   journeyCommand?: string;
   /**

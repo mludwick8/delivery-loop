@@ -4,6 +4,8 @@
  * different worker image, or generated-client drift.
  */
 
+import { readJsonRecord } from "./packet.js";
+
 export type QualityCause = "flake" | "trunk" | "environment" | "contract" | "change";
 
 export type QualitySample = {
@@ -30,9 +32,11 @@ export function classifyQualityCause(input: {
   return "change";
 }
 
-/** The worker's stated reason for the edit. A missing line is null. */
+/** The worker's stated reason for the edit, from `{ "hypothesis": "..." }`. A missing field is null. */
 export function parseHypothesis(text: string): string | null {
-  const line = text.match(/\*\*Hypothesis:\*\*\s*(.+)/i)?.[1]?.trim() ?? "";
+  const hypothesis = readJsonRecord(text)?.hypothesis;
+  if (typeof hypothesis !== "string") return null;
+  const line = hypothesis.trim();
   return line || null;
 }
 

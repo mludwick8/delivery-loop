@@ -1,6 +1,6 @@
 {
   "name": "@delivery-loop/cli",
-  "version": "2.4.3",
+  "version": "2.5.0",
   "description": "Autonomous ticket loop. Conduct rules, a durable runner, and swappable coding agents.",
   "type": "module",
   "bin": {
@@ -8,6 +8,8 @@
   },
   "exports": {
     ".": "./src/cli/main.ts",
+    "./engine/policy": "./src/engine/linear-harness-policy.ts",
+    "./schema/pack": "./src/schema/pack.ts",
     "./adapters/runtime": "./src/adapters/runtime.ts",
     "./adapters/types": "./src/adapters/types.ts",
     "./adapters/workers": "./src/adapters/workers.ts",
@@ -16,9 +18,7 @@
     "./adapters/devin-sdk": "./src/adapters/devin-sdk.ts",
     "./adapters/devin-worker": "./src/adapters/devin-worker.ts",
     "./adapters/worker-journal": "./src/adapters/worker-journal.ts",
-    "./adapters/worker-patch": "./src/adapters/worker-patch.ts",
-    "./engine/policy": "./src/engine/policy.ts",
-    "./schema/pack": "./src/schema/pack.ts"
+    "./adapters/worker-patch": "./src/adapters/worker-patch.ts"
   },
   "scripts": {
     "test": "tsx --test src/engine/*.test.ts src/cli/*.test.ts src/adapters/*.test.ts src/schema/*.test.ts src/connectors/*.test.ts"

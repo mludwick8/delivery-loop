@@ -22,5 +22,6 @@ describe("runtime connector registry", () => {
 
   it("fails closed for an unknown runtime connector", () => {
     assert.throws(() => runtimeFor("missing"), /not registered/);
+    assert.throws(() => runtimeFor("constructor"), /not registered/);
   });
 });

@@ -437,10 +437,18 @@ function leaseMarkerBody(nowMs: number, phase: string, runId: string, criteriaRe
 function processAlive(pid: number): boolean {
   try {
     process.kill(pid, 0);
-    return true;
   } catch (error) {
     return (error as { code?: string }).code === "EPERM";
   }
+  // A zombie still answers kill(pid, 0) but can no longer run or release work.
+  // Reap it as dead so a crashed runner does not hold the lease until expiry.
+  const result = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], {
+    encoding: "utf8",
+    timeout: 2_000,
+  });
+  if (result.error || result.status !== 0) return true;
+  const stat = result.stdout.trim();
+  return stat.length > 0 && !stat.startsWith("Z");
 }
 
 const RELEASE_LEASE = JSON.stringify({ schemaVersion: 3, released: true });

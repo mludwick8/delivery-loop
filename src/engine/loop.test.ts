@@ -103,6 +103,9 @@ function harness(text: string, opts?: { quality?: "success" | "failure" | "pendi
   };
   let merged = false;
   const forge: ForgeAdapter = {
+    credentialEnvironment: {
+      deploymentNames: ["GH_TOKEN", "GITHUB_TOKEN"],
+    },
     async directLand({ expectedHeadSha }) { return expectedHeadSha; },
     async openPullRequest() {
       return {
@@ -2682,6 +2685,13 @@ describe("loop", () => {
       workerKeys: { primary: "CURSOR_API_KEY", fallback: "CURSOR_API_KEY_FALLBACK" },
       commitActorTokenEnv: "COMMIT_ACTOR_TOKEN",
       jira: { apiBaseUrl: "https://jira.example", authHeaderEnv: "JIRA_AUTH_HEADER", intakeJql: "project = APP", approvalFieldId: "customfield_1" },
+    };
+    env.deps.runtime = {
+      kind: "test-runtime",
+      credentialEnvironment: {
+        deploymentPrefixes: ["AWS_"],
+        deploymentConfigNames: ["AWS_REGION", "AWS_DEFAULT_REGION"],
+      },
     };
     const credentialNames = ["GH_TOKEN", "GITHUB_TOKEN", "AWS_ACCESS_KEY_ID", "LINEAR_API_KEY", "JIRA_AUTH_HEADER", "CURSOR_API_KEY", "CURSOR_API_KEY_FALLBACK", "WORKER_HTTP_TOKEN", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "COMMIT_ACTOR_TOKEN"];
     const previous = new Map(credentialNames.map((name) => [name, process.env[name]]));
@@ -5965,6 +5975,9 @@ function parallelSweep(input: {
     },
   };
   const forge: ForgeAdapter = {
+    credentialEnvironment: {
+      deploymentNames: ["GH_TOKEN", "GITHUB_TOKEN"],
+    },
     async directLand({ expectedHeadSha }) { return expectedHeadSha; },
     async openPullRequest() {
       return { number: 4, url: "https://github.com/acme/api/pull/4", headSha: "abc", branch: "delivery/api-1", created: true };

@@ -1,6 +1,6 @@
 {
   "name": "@delivery-loop/cli",
-  "version": "2.3.2",
+  "version": "2.4.0",
   "description": "Autonomous ticket loop. Conduct rules, a durable runner, and swappable coding agents.",
   "type": "module",
   "bin": {
@@ -8,6 +8,10 @@
   },
   "exports": {
     ".": "./src/cli/main.ts",
+    "./adapters/runtime": "./src/adapters/runtime.ts",
+    "./adapters/types": "./src/adapters/types.ts",
+    "./adapters/workers": "./src/adapters/workers.ts",
+    "./connectors/model": "./src/connectors/model-connector.ts",
     "./adapters/devin-api": "./src/adapters/devin-api.ts",
     "./adapters/devin-sdk": "./src/adapters/devin-sdk.ts",
     "./adapters/devin-worker": "./src/adapters/devin-worker.ts",

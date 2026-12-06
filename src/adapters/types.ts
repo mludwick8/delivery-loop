@@ -144,8 +144,27 @@ export type Ticket = {
   figmaUrls?: string[];
 };
 
+/**
+ * Environment names a connector owns. The engine uses this metadata to keep
+ * connector credentials out of unrelated commands without naming providers.
+ */
+export type ConnectorEnvironment = {
+  /** Names always withheld from command environments. */
+  excludeNames?: readonly string[];
+  /** Prefixes always withheld from command environments. */
+  excludePrefixes?: readonly string[];
+  /** Names withheld unless deployment credentials are explicitly allowed. */
+  deploymentNames?: readonly string[];
+  /** Prefixes withheld unless deployment credentials are explicitly allowed. */
+  deploymentPrefixes?: readonly string[];
+  /** Names inside a deployment prefix that are configuration, not credentials. */
+  deploymentConfigNames?: readonly string[];
+};
+
 export type TrackerAdapter = {
   kind: string;
+  /** Credentials this tracker needs, expressed without naming the tracker. */
+  credentialEnvironment?: ConnectorEnvironment;
   /** False when the tracker must not receive routine grounding handoffs. */
   groundingComment?: boolean;
   /** Optional tracker-native program discovery and compilation capability. */
@@ -159,12 +178,58 @@ export type TrackerAdapter = {
   stateStore: TrackerStateStore;
 };
 
+export const WORKER_PHASES = ["ground", "build", "repair", "owner-heal"] as const;
+export type WorkerPhase = (typeof WORKER_PHASES)[number];
+export const MODEL_PHASES = ["author", ...WORKER_PHASES] as const;
+export type ModelPhase = (typeof MODEL_PHASES)[number];
+
+/** One model-driven acceptance-authoring session. */
+export type AuthorSession = {
+  id: string;
+  reply(prompt: string, deadline: number): Promise<string>;
+  close(): Promise<void>;
+};
+
+/** Inputs the runner binds to an acceptance-author session. */
+export type AuthorStart = {
+  prompt: string;
+  deadline: number;
+  /** Client-owned repository/context data; the engine does not interpret it. */
+  directory?: string;
+  context?: unknown;
+  artifacts?: unknown;
+};
+
+/** A connector's acceptance-authoring capability. */
+export type AuthorAdapter = {
+  kind: string;
+  start(input: AuthorStart): Promise<AuthorSession>;
+};
+
+/**
+ * One configured model connector. The same connector supplies every required
+ * model-driven phase; an omitted capability fails closed before dispatch.
+ */
+export type ModelConnector = {
+  kind: string;
+  phases: readonly WorkerPhase[];
+  worker: WorkerAdapter;
+  author?: AuthorAdapter;
+};
+
+/** Cloud/runtime concerns that must run before a stage command. */
+export type RuntimeConnector = {
+  kind: string;
+  credentialEnvironment?: ConnectorEnvironment;
+  refreshEnvironment?(env: NodeJS.ProcessEnv): Promise<void>;
+};
+
 export type WorkerStart = {
   prompt: string;
   repoUrl: string;
   baseRef: string;
   /** Trusted lifecycle role, supplied by the runner rather than inferred from prompt text. */
-  phase?: "ground" | "build" | "owner-heal" | "repair";
+  phase?: WorkerPhase;
   /** Runner-owned requirement revision for restart and result admission. */
   criteriaRevision?: string;
   /** Runner-owned ticket identity; never infer it from prompt text. */
@@ -198,6 +263,8 @@ export type WorkerRuntimeContract = {
 
 export type WorkerAdapter = {
   kind: string;
+  /** Credentials this worker needs, expressed without naming the worker. */
+  credentialEnvironment?: ConnectorEnvironment;
   /**
    * Resolve execution semantics without exposing provider identity to the
    * engine. Implementations may use the phase/repository input but must not
@@ -261,6 +328,8 @@ export type ListedPull = {
 };
 
 export type ForgeAdapter = {
+  /** Credentials this forge needs, expressed without naming the forge. */
+  credentialEnvironment?: ConnectorEnvironment;
   openPullRequest(input: {
     repoUrl: string;
     title: string;

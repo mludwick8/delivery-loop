@@ -1,4 +1,4 @@
-import type { ForgeAdapter, LinearProgramTracker, TrackerAdapter, WorkerAdapter } from "../adapters/types.js";
+import type { ForgeAdapter, LinearProgramTracker, RuntimeConnector, TrackerAdapter, WorkerAdapter } from "../adapters/types.js";
 import { githubIssuesTracker, jiraTracker, linearTracker } from "../adapters/trackers.js";
 import type { LoopDeps } from "../engine/loop.js";
 import type { ProjectPack } from "../schema/pack.js";
@@ -85,6 +85,7 @@ export function shipInvocationDeps(
   pack: ProjectPack,
   cwd: string,
   github?: { token: string; slot: "mint" | "gh-token" },
+  runtime?: RuntimeConnector,
 ): LoopDeps {
   return {
     pack,
@@ -92,5 +93,6 @@ export function shipInvocationDeps(
     worker: idleWorker(),
     forge: idleForge(),
     tracker: trackerFor(pack, github),
+    ...(runtime ? { runtime } : {}),
   };
 }

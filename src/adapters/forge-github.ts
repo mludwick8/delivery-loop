@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import "./credential-vocabulary.ts";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -464,6 +465,9 @@ export function githubForge(opts: {
   }
 
   return {
+    credentialEnvironment: {
+      deploymentNames: ["GH_TOKEN", "GITHUB_TOKEN"],
+    },
     hostedRunActive(runId) {
       return isHostedRunActive(runId);
     },

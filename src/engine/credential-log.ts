@@ -12,52 +12,37 @@ export type CredentialNote = {
 
 export type CredentialNoteFn = (call: CredentialNote) => void;
 
-const SLOTS = new Set([
-  "mint",
-  "gh-token",
-  "linear",
-  "figma",
-  "primary",
-  "jira",
-  "fallback",
-  "worker-http",
-  "codex",
-  "claude",
-]);
+const LABEL = /^[a-z][a-z0-9-]{0,39}$/;
+const SLOTS = new Set<string>();
+const ENDPOINTS = new Set<string>();
 
-const ENDPOINTS = new Set([
-  "mint",
-  "check-runs",
-  "pulls",
-  "contents",
-  "commits",
-  "compare",
-  "actions",
-  "issues",
-  "git",
-  "user",
-  "rate-limit",
-  "github",
-  "linear-graphql",
-  "jira-rest",
-  "cursor-launch",
-  "figma",
-  "worker-http",
-  "worker-http-start",
-  "worker-http-status",
-  "worker-http-seed",
-  "worker-request-issue",
-  "worker-request-assign",
-  "copilot",
-  "codex",
-  "claude",
-]);
+/**
+ * Register connector-owned credential labels. Built-ins register from the
+ * adapter layer; a new connector can register its own vocabulary without
+ * editing engine core. Strict labels keep secrets out of logs.
+ */
+export function registerCredentialVocabulary(input: {
+  slots?: readonly string[];
+  endpoints?: readonly string[];
+}): void {
+  for (const [kind, values, target] of [
+    ["slot", input.slots ?? [], SLOTS],
+    ["endpoint", input.endpoints ?? [], ENDPOINTS],
+  ] as const) {
+    for (const value of values) {
+      if (!LABEL.test(value)) {
+        throw new Error(`Invalid credential ${kind} vocabulary`);
+      }
+      target.add(value);
+    }
+  }
+}
 
 type CountKey = { slot: string; endpoint: string; status: number; count: number };
 
 const counts = new Map<string, CountKey>();
 
-function cleanToken(value: string, allowed: Set<string>): string {
+function cleanToken(value: string, allowed: ReadonlySet<string>): string {
   return allowed.has(value) ? value : "unknown";
 }
 

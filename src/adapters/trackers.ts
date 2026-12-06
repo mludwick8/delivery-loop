@@ -3,6 +3,7 @@ import {
   type CredentialNoteFn,
   type CredentialReacquire,
 } from "../engine/credential-log.ts";
+import "./credential-vocabulary.ts";
 import { liveCredential, reacquireEnv } from "../engine/credentials.ts";
 import { figmaUrlsFromText } from "../engine/design-gate.ts";
 import type { IssueBlocker } from "../engine/policy.js";
@@ -390,6 +391,9 @@ export function linearTracker(opts: {
 
   return {
     kind: "linear",
+    credentialEnvironment: {
+      excludeNames: ["LINEAR_API_KEY"],
+    },
     groundingComment: true,
     program,
     stateStore,
@@ -762,6 +766,9 @@ export function githubIssuesTracker(opts: {
 
   return {
     kind: "github",
+    credentialEnvironment: {
+      deploymentNames: ["GH_TOKEN", "GITHUB_TOKEN"],
+    },
     stateStore,
     async listIntake() {
       const issues = (await api(
@@ -939,6 +946,9 @@ export function jiraTracker(opts: JiraConfig & {
 
   return {
     kind: "jira",
+    credentialEnvironment: {
+      excludeNames: [opts.authHeaderEnv],
+    },
     groundingComment: false,
     stateStore,
     listIntake,

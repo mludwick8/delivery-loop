@@ -1,4 +1,5 @@
 import { spawnSync } from "node:child_process";
+import "../adapters/credential-vocabulary.ts";
 import { createHash } from "node:crypto";
 import {
   appendFileSync,
@@ -33,9 +34,9 @@ import {
 } from "../adapters/workers.js";
 import { createInstallationToken } from "../adapters/github-mint.js";
 import { githubRepoFromUrl } from "../adapters/types.js";
-import type { ForgeAdapter, LinearProgramTracker, TrackerAdapter, WorkerAdapter } from "../adapters/types.js";
+import type { ForgeAdapter, LinearProgramTracker, RuntimeConnector, TrackerAdapter, WorkerAdapter } from "../adapters/types.js";
 import { findConnector } from "../connectors/catalog.js";
-import { ensureAwsSession } from "../engine/aws-session.js";
+import { runtimeFor, type RuntimeConnectorFactories } from "../adapters/runtime.js";
 import { writeCredentialSummary } from "../engine/credential-log.js";
 import { assertReferencedCredentials, credentialAuditFailed, formatCredentialAudit, inspectCredentials } from "../engine/credentials.js";
 import { providerCredentialProbe } from "../adapters/credential-probes.js";
@@ -400,17 +401,33 @@ function openForge(pack: ProjectPack, withActors: boolean, step: string): {
   };
 }
 
-export async function adaptersFor(pack: ProjectPack, step: string): Promise<{
+export type AdapterConnectors = {
+  /** A configured worker implementation, for connector kinds the CLI cannot build. */
+  worker?: (pack: ProjectPack) => WorkerAdapter;
+  /** A configured cloud/runtime implementation. */
+  runtime?: RuntimeConnector;
+  /** Additional runtime connector ids, keyed by the pack's runtime selection. */
+  runtimeFactories?: RuntimeConnectorFactories;
+};
+
+export async function adaptersFor(
+  pack: ProjectPack,
+  step: string,
+  connectors: AdapterConnectors = {},
+): Promise<{
   tracker: TrackerAdapter & Partial<LinearProgramTracker>;
   worker: WorkerAdapter;
   forge: ForgeAdapter;
+  runtime?: RuntimeConnector;
 }> {
   assertReferencedCredentials(pack);
+  const runtime =
+    connectors.runtime ?? runtimeFor(pack.runtime, connectors.runtimeFactories);
   const { forge, tokens, installation } = openForge(pack, true, step);
   const github = pack.identity === "mint" ? await tokens.mint() : undefined;
   const tracker = trackerFor(pack, github, installation);
-  const worker = workerFor(pack, tokens, forge);
-  return { tracker, worker, forge };
+  const worker = workerFor(pack, tokens, forge, connectors.worker);
+  return { tracker, worker, forge, ...(runtime ? { runtime } : {}) };
 }
 
 function httpTokens(explicit?: WorkerHttpToken): WorkerHttpToken {
@@ -466,7 +483,13 @@ function filesFromForge(forge: ForgeAdapter | undefined): WorkerHttpFiles | unde
   };
 }
 
-function workerFor(pack: ProjectPack, tokens?: WorkerHttpToken, forge?: ForgeAdapter): WorkerAdapter {
+function workerFor(
+  pack: ProjectPack,
+  tokens?: WorkerHttpToken,
+  forge?: ForgeAdapter,
+  connector?: (pack: ProjectPack) => WorkerAdapter,
+): WorkerAdapter {
+  if (connector) return connector(pack);
   if (pack.worker === "cursor") {
     const names = workerKeyNames(pack);
     const primary = process.env[names.primary];
@@ -474,6 +497,7 @@ function workerFor(pack: ProjectPack, tokens?: WorkerHttpToken, forge?: ForgeAda
     return cursorWorker({
       slots: cursorKeySlots(primary, process.env[names.fallback]),
       model: pack.workerModel,
+      credentialEnvNames: [names.primary, names.fallback],
     });
   }
   if (pack.worker === "claude") return claudeWorker({ apiKey: requireEnv("ANTHROPIC_API_KEY") });
@@ -500,6 +524,9 @@ function workerFor(pack: ProjectPack, tokens?: WorkerHttpToken, forge?: ForgeAda
       token: process.env.WORKER_HTTP_TOKEN,
       tokens: httpTokens(tokens),
     });
+  }
+  if (pack.worker === "devin") {
+    throw new Error("worker devin needs a configured connector factory");
   }
   throw new Error(`worker ${pack.worker} is not a launcher`);
 }
@@ -538,11 +565,12 @@ function dispatchOrRun(mode: string, argv: string[]): void {
     if (action === "ship" && !plan.shipAll && plan.issues.length === 0) throw new Error("ship needs a ticket id");
     const step = action === "sweep" ? "ship sweep" : "ship";
     const runShip = async () => {
-    await ensureAwsSession(process.env);
+    const runtime = runtimeFor(pack.runtime);
+    await runtime?.refreshEnvironment?.(process.env);
     assertReferencedCredentials(pack);
     const opened = openForge(pack, false, step);
     const github = pack.identity === "mint" ? await opened.tokens.mint() : undefined;
-    const deps = shipInvocationDeps(pack, process.cwd(), github);
+    const deps = shipInvocationDeps(pack, process.cwd(), github, runtime);
     deps.ownerHeal = async (input) => {
       const side = pack.workerHttp?.statusStore ? openForge(pack, false, "ship") : undefined;
       const worker = workerFor(pack, side?.tokens, side?.forge);
@@ -659,10 +687,15 @@ function dispatchOrRun(mode: string, argv: string[]): void {
     process.env.DELIVERY_LOOP_PAGE_STARTED_MS || "",
   );
   const runLocal = async () => {
-  await ensureAwsSession(process.env);
+  const runtime = runtimeFor(pack.runtime);
+  await runtime?.refreshEnvironment?.(process.env);
   const deps = {
     pack,
-    ...(await adaptersFor(pack, mode === "sweep" ? "sweep" : "deliver")),
+    ...(await adaptersFor(
+      pack,
+      mode === "sweep" ? "sweep" : "deliver",
+      runtime ? { runtime } : {},
+    )),
     cwd: process.cwd(),
     project: plan.project,
     pageStartedAtMs: Number.isFinite(started) && started > 0 ? started : null,

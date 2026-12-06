@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { RuntimeConnector } from "./types.ts";
 
 /**
  * Stage commands receive the job's AWS session. That session is one hour,
@@ -166,6 +167,18 @@ function assumeRole(roleArn: string, token: string, env: NodeJS.ProcessEnv, run:
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+/** AWS as a selectable runtime connector; the engine core sees only this contract. */
+export function awsRuntime(): RuntimeConnector {
+  return {
+    kind: "aws",
+    credentialEnvironment: {
+      deploymentPrefixes: ["AWS_"],
+      deploymentConfigNames: ["AWS_REGION", "AWS_DEFAULT_REGION"],
+    },
+    refreshEnvironment: ensureAwsSession,
+  };
 }
 
 export async function ensureAwsSession(

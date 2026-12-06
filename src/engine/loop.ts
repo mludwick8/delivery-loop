@@ -8,12 +8,11 @@ import { fileURLToPath } from "node:url";
 
 import { DEFAULT_JOURNEY_SPEC, matchesJourneySpec, proofLinesFor } from "../../scripts/journey-proof.mjs";
 import { interpretMintOutput, runMintCommand } from "../adapters/github-mint.ts";
-import { ensureAwsSession } from "./aws-session.ts";
 import { assertReferencedCredentials, stageAskpassEnv, stageGitPassword } from "./credentials.ts";
 import { noteMint } from "./credential-log.ts";
 import { parseTypedStageOutcome, transientReason, transientWaitMs, type StageCommandResult } from "./step-outcome.ts";
-import { githubRepoFromUrl, type CompareStatus, type DeliveryState, type DesignCheckProbe, type FetchLike, type ForgeAdapter, type JsonValue, type ListedPull, type StageVerificationReceipt, type Ticket, type TrackerAdapter, type WorkerAdapter, type WorkerResult, type WorkerRuntimeContract, type WorkerStart } from "../adapters/types.js";
-import { agentHome, holdStatus, repoByName, unblockingStates, workerKeyNames, type ProjectPack, type PromotionStage, type RepoSpec } from "../schema/pack.js";
+import { githubRepoFromUrl, type CompareStatus, type ConnectorEnvironment, type DeliveryState, type DesignCheckProbe, type FetchLike, type ForgeAdapter, type JsonValue, type ListedPull, type RuntimeConnector, type StageVerificationReceipt, type Ticket, type TrackerAdapter, type WorkerAdapter, type WorkerResult, type WorkerRuntimeContract, type WorkerStart } from "../adapters/types.js";
+import { agentHome, holdStatus, repoByName, unblockingStates, type ProjectPack, type PromotionStage, type RepoSpec } from "../schema/pack.js";
 import {
   designRepairText,
   designRepo,
@@ -92,6 +91,8 @@ export type LoopDeps = {
   tracker: TrackerAdapter;
   worker: WorkerAdapter;
   forge: ForgeAdapter;
+  /** Selected cloud/runtime connector. Absent means no runtime preflight. */
+  runtime?: RuntimeConnector;
   nowMs?: number;
   pageStartedAtMs?: number | null;
   invariantsMarkdown?: string;
@@ -129,6 +130,8 @@ export type LoopDeps = {
   ownerHeal?: (input: { prompt: string; repoUrl: string; baseRef: string; identifier: string; criteriaRevision: string; deadline: number }) => Promise<OwnerHealOutcome | import("../adapters/types.js").WorkerResult | string | void>;
   /** Client policy, not a landing implementation. The engine owns the mutation. */
   validateOwnerRepair?: (input: { identifier: string; criteriaRevision: string; repo: RepoSpec; candidate: OwnerRepairCandidate; base: string }) => Promise<void>;
+  /** Extra client-owned failure evidence for an owner-heal prompt. */
+  ownerHealContext?: (input: { identifier: string; criteriaRevision: string; reason: string }) => Promise<string | undefined>;
   /** Runs `qualityCommand` when `check` is `command`. Default runs it in the checkout. */
   runCommand?: (
     command: string,
@@ -944,7 +947,7 @@ async function checkEligibility(
     const command = deps.pack.eligibility.command.trim();
     if (!command) return policyError("Eligibility command is missing.");
     const run = deps.runPackCommand ?? defaultRunPackCommand;
-    const result = await Promise.resolve(run(command, deps.cwd ?? process.cwd(), `${JSON.stringify(ticket)}\n`, commandEnvironment(deps.pack)));
+    const result = await Promise.resolve(run(command, deps.cwd ?? process.cwd(), `${JSON.stringify(ticket)}\n`, commandEnvironmentFor(deps)));
     if (result.status !== 0) {
       return policyError(`Eligibility command exited with status ${result.status ?? "unknown"}.`);
     }
@@ -2155,13 +2158,13 @@ async function runStageCommand(
 ): Promise<{ stdout: string; failed: string | null; timedOut: boolean; outcome: StageCommandResult | null }> {
   const run = deps.runPackCommand ?? spawnPackCommand;
   try {
-    await ensureAwsSession(process.env);
+    await deps.runtime?.refreshEnvironment?.(process.env);
     const result = await runWithTransient(deps, async () => {
       const value = await Promise.resolve(run(
         command,
         repoCheckoutDir(deps.cwd ?? process.cwd(), repo, deps.pack),
         `${JSON.stringify(input)}\n`,
-        { ...commandEnvironment(deps.pack, true), ...stageAskpassEnv(stageGitPassword(deps.pack)) },
+        { ...commandEnvironmentFor(deps, true), ...stageAskpassEnv(stageGitPassword(deps.pack)) },
         timeoutMs,
       ));
       return { status: value.status, output: `${value.stdout}\n${value.stderr ?? ""}`, stdout: value.stdout, timedOut: value.timedOut === true };
@@ -2577,7 +2580,7 @@ async function symbolsResolve(deps: LoopDeps, symbols: string[]): Promise<boolea
   const command = deps.pack.symbolsCommand?.trim();
   if (!command || symbols.length === 0) return true;
   const run = deps.runPackCommand ?? defaultRunPackCommand;
-  const result = await Promise.resolve(run(command, deps.cwd ?? process.cwd(), `${symbols.join("\n")}\n`, commandEnvironment(deps.pack)));
+  const result = await Promise.resolve(run(command, deps.cwd ?? process.cwd(), `${symbols.join("\n")}\n`, commandEnvironmentFor(deps)));
   return result.status === 0;
 }
 
@@ -2595,7 +2598,7 @@ async function journeyCommandProof(deps: LoopDeps, stdin: string): Promise<Journ
   const command = deps.pack.journeyCommand?.trim();
   if (!command) return { ok: true, stdout: "" };
   const run = deps.runPackCommand ?? defaultRunPackCommand;
-  const result = await Promise.resolve(run(command, deps.cwd ?? process.cwd(), stdin, commandEnvironment(deps.pack)));
+  const result = await Promise.resolve(run(command, deps.cwd ?? process.cwd(), stdin, commandEnvironmentFor(deps)));
   const stdout = result.stdout ?? "";
   if (result.status !== 0) return { ok: false, reason: "failed", status: result.status, stdout };
   if (parseStructuredJourneyProof(stdout)) return { ok: true, stdout };
@@ -3285,34 +3288,111 @@ async function writeTicketStatus(deps: LoopDeps, ticket: Ticket, state: string):
   }
 }
 
-function commandEnvironment(pack: ProjectPack, allowDeploymentCredentials = false): NodeJS.ProcessEnv {
-  const workerKeys = Object.values(workerKeyNames(pack));
-  const commitActor = pack.commitActorTokenEnv && !(allowDeploymentCredentials && ["GH_TOKEN", "GITHUB_TOKEN"].includes(pack.commitActorTokenEnv))
-    ? pack.commitActorTokenEnv
-    : undefined;
+type EnvironmentConnector = {
+  credentialEnvironment?: ConnectorEnvironment;
+};
+
+function environmentSources(deps: LoopDeps): readonly EnvironmentConnector[] {
+  return [deps.runtime, deps.tracker, deps.worker, deps.forge];
+}
+
+function environmentPolicy(sources: readonly (EnvironmentConnector | undefined)[]): {
+  excludedNames: Set<string>;
+  excludedPrefixes: string[];
+  deploymentNames: Set<string>;
+  deploymentPrefixes: string[];
+  deploymentConfigNames: Set<string>;
+} {
+  const policy = {
+    excludedNames: new Set<string>(),
+    excludedPrefixes: [] as string[],
+    deploymentNames: new Set<string>(),
+    deploymentPrefixes: [] as string[],
+    deploymentConfigNames: new Set<string>(),
+  };
+  for (const source of sources) {
+    const environment = source?.credentialEnvironment;
+    if (!environment) continue;
+    for (const name of environment.excludeNames ?? []) policy.excludedNames.add(name);
+    policy.excludedPrefixes.push(...(environment.excludePrefixes ?? []));
+    for (const name of environment.deploymentNames ?? []) policy.deploymentNames.add(name);
+    policy.deploymentPrefixes.push(...(environment.deploymentPrefixes ?? []));
+    for (const name of environment.deploymentConfigNames ?? []) {
+      policy.deploymentConfigNames.add(name);
+    }
+  }
+  return policy;
+}
+
+function matchesEnvironment(
+  name: string,
+  names: ReadonlySet<string>,
+  prefixes: readonly string[],
+): boolean {
+  if (names.has(name)) return true;
+  return prefixes.some((prefix) => name.startsWith(prefix));
+}
+
+function commandEnvironment(
+  pack: ProjectPack,
+  allowDeploymentCredentials = false,
+  sources: readonly (EnvironmentConnector | undefined)[] = [],
+): NodeJS.ProcessEnv {
+  const policy = environmentPolicy(sources);
+  const commitActor =
+    pack.commitActorTokenEnv &&
+    !(allowDeploymentCredentials && policy.deploymentNames.has(pack.commitActorTokenEnv))
+      ? pack.commitActorTokenEnv
+      : undefined;
   const excluded = new Set([
-    "LINEAR_API_KEY", "ANTHROPIC_API_KEY", "OPENAI_API_KEY", "WORKER_HTTP_TOKEN",
-    "GOOGLE_APPLICATION_CREDENTIALS", "AZURE_CLIENT_SECRET", "GIT_ASKPASS", "SSH_AUTH_SOCK", "SSH_AGENT_PID",
+    "GIT_ASKPASS", "SSH_AUTH_SOCK", "SSH_AGENT_PID",
     "DOCKER_CONFIG", "DOCKER_AUTH_CONFIG", "NPM_CONFIG_USERCONFIG", "NETRC", "KUBECONFIG",
     pack.jira?.authHeaderEnv,
     pack.design?.figmaTokenEnv ?? "FIGMA_ACCESS_TOKEN",
+    pack.workerKeys?.primary,
+    pack.workerKeys?.fallback,
     commitActor,
-    ...workerKeys,
+    ...policy.excludedNames,
   ].filter((name): name is string => Boolean(name)));
   const credentialName = /(?:TOKEN|SECRET|PASSWORD|CREDENTIAL|API_KEY|ACCESS_KEY|PRIVATE_KEY|AUTHORIZATION|AUTH_HEADER|BEARER)/i;
   const env: NodeJS.ProcessEnv = {};
   for (const [name, value] of Object.entries(process.env)) {
-    const awsCredential = name.startsWith("AWS_") && name !== "AWS_REGION" && name !== "AWS_DEFAULT_REGION";
-    const deploymentCredential = name === "GH_TOKEN" || name === "GITHUB_TOKEN" || awsCredential;
-    if (value === undefined || excluded.has(name) || name.startsWith("DELIVERY_LOOP_") || name.startsWith("GIT_CONFIG_") ||
-      (deploymentCredential && !allowDeploymentCredentials) || (credentialName.test(name) && !(allowDeploymentCredentials && deploymentCredential))) continue;
+    const deploymentCredential =
+      !policy.deploymentConfigNames.has(name) &&
+      matchesEnvironment(name, policy.deploymentNames, policy.deploymentPrefixes);
+    if (
+      value === undefined ||
+      excluded.has(name) ||
+      policy.excludedPrefixes.some((prefix) => name.startsWith(prefix)) ||
+      name.startsWith("DELIVERY_LOOP_") ||
+      name.startsWith("GIT_CONFIG_") ||
+      (deploymentCredential && !allowDeploymentCredentials) ||
+      (credentialName.test(name) &&
+        !(allowDeploymentCredentials && deploymentCredential))
+    ) {
+      continue;
+    }
     env[name] = value;
   }
   return env;
 }
 
-export function candidateFetchEnvironment(pack: ProjectPack, repoUrl: string): NodeJS.ProcessEnv {
-  const env = commandEnvironment(pack);
+function commandEnvironmentFor(
+  deps: LoopDeps,
+  allowDeploymentCredentials = false,
+): NodeJS.ProcessEnv {
+  return commandEnvironment(
+    deps.pack,
+    allowDeploymentCredentials,
+    environmentSources(deps),
+  );
+}
+export function candidateFetchEnvironment(
+  pack: ProjectPack,
+  repoUrl: string,
+  sources: readonly (EnvironmentConnector | undefined)[] = [],
+): NodeJS.ProcessEnv {
+  const env = commandEnvironment(pack, false, sources);
   let url: URL | null = null;
   try {
     url = new URL(repoUrl);
@@ -3377,7 +3457,11 @@ function runCommandAtCommit(
   if (present.status !== 0) {
     let fetchEnv: NodeJS.ProcessEnv;
     try {
-      fetchEnv = candidateFetchEnvironment(deps.pack, repo.url);
+      fetchEnv = candidateFetchEnvironment(
+        deps.pack,
+        repo.url,
+        environmentSources(deps),
+      );
     } catch (error) {
       return { status: 1, stderr: error instanceof Error ? error.message : String(error) };
     }
@@ -3407,7 +3491,7 @@ function runCommandAtCommit(
     const remaining = deadline - Date.now();
     if (remaining <= 0) return { status: 1, stdout: "", stderr: "Candidate quality deadline exhausted" };
     const run = deps.runCommand ?? defaultRunCommand;
-    const env: NodeJS.ProcessEnv = { ...commandEnvironment(deps.pack), CI: "true" };
+    const env: NodeJS.ProcessEnv = { ...commandEnvironmentFor(deps), CI: "true" };
     if (options.input) {
       const inputFile = join(tempRoot, "candidate-input.json");
       writeFileSync(inputFile, JSON.stringify({ ...options.input, candidateDir: worktree }), { mode: 0o600 });
@@ -3840,8 +3924,13 @@ async function applyOwnerHeal(
     (marker) => marker.kind === "owner-heal" && ownerHealMarkerType(marker.body) === type,
   );
   const home = agentHome(deps.pack);
-  const prompt = ownerHealPrompt({
+  const failureContext = await deps.ownerHealContext?.({
+    identifier: ticket.identifier,
+    criteriaRevision: ticket.criteriaRevision,
     reason,
+  });
+  const prompt = ownerHealPrompt({
+    reason: failureContext ? `${reason}\n\n${failureContext}` : reason,
     tokenEnv: deps.pack.commitActorTokenEnv,
     issue: ticket.identifier,
     releaseTags: releaseTagsForHeal(),
@@ -4472,7 +4561,7 @@ async function waitForQuality(
   if (deps.pack.check === "command") {
     const cwd = repoCheckoutDir(deps.cwd ?? process.cwd(), pr.repo, deps.pack);
     const run = deps.runCommand ?? defaultRunCommand;
-    const result = run(deps.pack.qualityCommand, cwd, commandEnvironment(deps.pack));
+    const result = run(deps.pack.qualityCommand, cwd, commandEnvironmentFor(deps));
     return result.status === 0
       ? { state: "success", detail: deps.pack.qualityCommand }
       : { state: "failure", detail: `${deps.pack.qualityCommand} exited ${result.status ?? "null"}` };
@@ -4596,7 +4685,7 @@ async function withServices<T>(deps: LoopDeps, run: () => Promise<T>): Promise<T
   if (specs.length === 0) return run();
   const running = await startServices(specs, {
     cwd: deps.cwd ?? process.cwd(),
-    env: commandEnvironment(deps.pack, true),
+    env: commandEnvironmentFor(deps, true),
     runtime: deps.serviceRuntime,
   });
   for (const name of running.started) noteEngine(deps, `started service ${name}`);

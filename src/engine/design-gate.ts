@@ -6,6 +6,7 @@ import type { DesignCheckProbe, FetchLike, Ticket } from "../adapters/types.ts";
 import type { DesignRepo, DesignSpec } from "../schema/pack.ts";
 import { credentialFetch, type CredentialNoteFn } from "./credential-log.ts";
 import { liveCredential } from "./credentials.ts";
+import { readHandoff } from "./packet.ts";
 
 const FIGMA_START_RE =
   /https?:\/\/(?:www\.)?figma\.com\/(?:file|design|proto|board|slides)\//gi;
@@ -85,38 +86,12 @@ export function ticketFigmaUrls(ticket: Ticket): string[] {
 }
 
 export function designSourceUrls(text: string): string[] {
-  const lines = text.split("\n");
-  const chunks: string[] = [];
-  for (let i = 0; i < lines.length; i++) {
-    if (!/\*\*Design source:\*\*/i.test(lines[i])) continue;
-    const chunk = [lines[i]];
-    for (let j = i + 1; j < lines.length; j++) {
-      if (/^\*\*[A-Za-z]/.test(lines[j]) || /^##\s/.test(lines[j])) break;
-      chunk.push(lines[j]);
-    }
-    chunks.push(chunk.join("\n"));
-  }
-  return figmaUrlsFromText(chunks.join("\n"));
-}
-
-function validationRegion(text: string): string {
-  const lines = text.split("\n");
-  const parts: string[] = [];
-  for (const line of lines) {
-    if (/\*\*Validation:\*\*/i.test(line)) parts.push(line);
-  }
-  const start = lines.findIndex((line) => line.trim().toLowerCase() === "## validation");
-  if (start >= 0) {
-    for (const line of lines.slice(start + 1)) {
-      if (/^##\s/.test(line)) break;
-      parts.push(line);
-    }
-  }
-  return parts.join("\n");
+  const source = readHandoff(text)?.designSource ?? "";
+  return source ? figmaUrlsFromText(source) : [];
 }
 
 export function validationIncludes(text: string, command: string): boolean {
-  return validationRegion(text).includes(command);
+  return readHandoff(text)?.workOrder?.validation.some((line) => line.includes(command)) ?? false;
 }
 
 export type DesignWorkStop =

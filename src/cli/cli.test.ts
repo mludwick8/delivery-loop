@@ -5,8 +5,19 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 
-import { failForPolicyErrors, init, installConnector, recordPageChain, update, validateStageReceipt, writeProject, type StageVerificationReceipt, type StageVerifyInput } from "./main.ts";
+import { deliveryLoopRuleText, failForPolicyErrors, init, installConnector, practiceSection, recordPageChain, update, validateStageReceipt, writeProject, type StageVerificationReceipt, type StageVerifyInput } from "./main.ts";
 import { loadPack } from "../schema/pack.ts";
+
+describe("practice rule", () => {
+  it("copies the practice section into the repo rule", () => {
+    const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+    const conduct = readFileSync(join(root, "conduct/conduct/SKILL.md"), "utf8");
+    assert.equal(
+      readFileSync(join(root, ".cursor/rules/delivery-loop.mdc"), "utf8"),
+      deliveryLoopRuleText(conduct),
+    );
+  });
+});
 
 describe("installer", () => {
   it("writes a project, refreshes skills, and leaves the pack in place", () => {
@@ -32,7 +43,17 @@ describe("installer", () => {
     const canonical = join(dir, ".agents/skills");
     const methodSkill = join(canonical, "delivery-loop/SKILL.md");
     const conductSkill = join(canonical, "delivery-loop-conduct/SKILL.md");
-    assert.match(readFileSync(conductSkill, "utf8"), /One code path/);
+    const conduct = readFileSync(conductSkill, "utf8");
+    assert.match(conduct, /One code path/);
+    assert.match(conduct, /A source comment is not a second spec/);
+    assert.match(conduct, /A generated file belongs to its generator/);
+    assert.match(conduct, /A value that crosses a boundary has one typed path/);
+    const practice = practiceSection(conduct);
+    assert.match(practice, /A generated file belongs to its generator/);
+    assert.doesNotMatch(practice, /BUILDABLE/);
+    const rule = readFileSync(join(dir, ".cursor/rules/delivery-loop.mdc"), "utf8");
+    assert.equal(rule, deliveryLoopRuleText(conduct));
+    assert.match(rule, /alwaysApply: true/);
     assert.match(readFileSync(methodSkill, "utf8"), /schemaVersion: 2/);
     for (const client of [".cursor", ".claude"]) {
       for (const skill of ["delivery-loop", "delivery-loop-conduct"]) {

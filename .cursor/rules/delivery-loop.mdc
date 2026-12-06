@@ -1,12 +1,24 @@
 ---
-description: Delivery Loop v2 pointers. The engine owns orchestration and status writes; clients pin a tag.
+description: Delivery Loop v2 practice laws, copied from conduct. The engine owns orchestration and status writes.
 alwaysApply: true
 ---
 
 # Delivery loop
 
-The versioned master source is `conduct/methodology/SKILL.md`; installs expose it as `.agents/skills/delivery-loop/SKILL.md`. Code conduct is sourced from `conduct/conduct/SKILL.md` and installed as `.agents/skills/delivery-loop-conduct/SKILL.md`. Cursor and Claude skill entries link to those canonical directories.
+- One code path. Extend the owner of a behavior. Do not add a second implementation that can disagree with it.
+- If a behavior already has an owner, every caller uses that owner. Change that owner first. Repeating the rule in a screen, a default argument, or another constant is unfinished. The subject does not matter.
+- A measure the owner does not claim stays separate. A change that belongs in one place does not get a new shared owner.
+- When extending an owner, include the remaining callers that still do the old behavior, or name a category exclusion.
+- A one-off patch that leaves the wrong rule in place is unfinished. Change the owner of the rule.
+- A source comment is not a second spec. Code is the source of truth for behavior. Do not add a comment that restates the next lines. When a source comment contradicts the code, delete the comment in the same change. Change the code to match that comment only when a test or an invariant already states the rule. Do not commit commented-out code. Keep a source comment only when the language cannot carry the constraint: why a non-obvious choice exists, an external bug or ordering limit, or a tool directive with its reason. A doc comment the contract emitter publishes stays on that emitter. A generated comment belongs to the generator. Do not strip source comments in a sweep.
+- A generated file belongs to its generator. Hand-editing it is unfinished. The install names the generator and the command that runs it.
+- A value that crosses a boundary has one typed path. A second hand-written type for that value is unfinished. The install names the boundary and the check.
+- Evidence before a code change. A live incident is a disagreement between what should have happened and what the system that owns the outcome shows. Name the explanations that could produce it, including one where this repository's code is innocent. A code change waits until a probe shows the outside system did what we asked and this repository's code did something else.
+- The install's quality check must be green before merge.
+- A failing test is fixed in the owner of the behavior. Do not edit a test so it expects the wrong behavior. Change a test only when the work order names that test, or an invariant already says the test states the wrong rule.
 
-Follow the pinned v2 methodology and the client's own overlay. The client owns eligibility, product acceptance meaning, Jira settings, and deployment/environment instructions. The engine is the only status writer. `audit` is read-only. `deliver` and intake `sweep` are explicit commands, not scheduled triggers. `ship`, `ship continue`, and `ship sweep` take the carried set from the stage plan and check approval before promote or continue. `ship sweep` is the hourly schedule and the `ship-continue` repository dispatch.
+The install owns the concrete proof: the generator, the boundary, and the file that is the source of truth. It names when a module should split and makes a shared primitive safe for every caller before the feature uses it. Those names live in the install's invariants and prompt files.
 
-For v1 pack or run-state migration, follow `.agents/skills/delivery-loop/MIGRATION-V1-TO-V2.md`. Never add a v1 parser or skill alias.
+Follow the pinned v2 methodology and the client's own overlay. The client owns eligibility, product acceptance meaning, tracker settings, and deployment instructions. The engine is the only status writer. `audit` is read-only. `deliver` and intake `sweep` are explicit commands, not scheduled triggers. `ship`, `ship continue`, and `ship sweep` take the carried set from the stage plan and check approval before promote or continue. `ship sweep` is the hourly schedule and the `ship-continue` repository dispatch.
+
+Methodology is `conduct/methodology/SKILL.md`, installed as `.agents/skills/delivery-loop/SKILL.md`. This law is `conduct/conduct/SKILL.md`, installed as `.agents/skills/delivery-loop-conduct/SKILL.md`.

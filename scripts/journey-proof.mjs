@@ -154,9 +154,25 @@ function main() {
   } catch {
     stdin = "";
   }
-  const named = args.map((arg) => `\`${arg}\``).join("\n");
-  const lines = proofLinesFor(`${stdin}\n${named}`, pattern);
-  if (lines.length > 0) process.stdout.write(`${lines.join("\n")}\n`);
+  const tokens = [...backtickTokens(stdin), ...args];
+  const proofs = [];
+  const seen = new Set();
+  for (const raw of tokens) {
+    const token = raw.trim();
+    if (!token || seen.has(token)) continue;
+    if (isDurableRecordingUrl(token)) {
+      seen.add(token);
+      proofs.push({ kind: "recording", url: token });
+      continue;
+    }
+    const slash = token.indexOf("/");
+    if (slash <= 0 || !ROUTE_SUFFIX.test(token)) continue;
+    const path = token.slice(slash + 1);
+    if (!matchesJourneySpec(path, pattern)) continue;
+    seen.add(token);
+    proofs.push({ kind: "route-test", repo: token.slice(0, slash), path });
+  }
+  if (proofs.length > 0) process.stdout.write(`${JSON.stringify(proofs)}\n`);
 }
 
 const invoked = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;

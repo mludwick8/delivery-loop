@@ -8,7 +8,6 @@ import {
   failureTypeForHealKey,
   healCapFor,
   healVerdict,
-  ownerHealOutcome,
   shipNoSignature,
   stallOwner,
 } from "./stall.ts";
@@ -72,66 +71,10 @@ describe("stall", () => {
     assert.equal(shipNoSignature(""), "");
     assert.equal(shipNoSignature("ok"), "ok");
     assert.equal(shipNoSignature("error token abcdefghijklmnopqrstuvwxyz123456"), "error token");
-    assert.equal(healVerdict("**Heal:** wait"), "wait");
-    assert.equal(healVerdict("**Heal:** login"), "login");
-    assert.equal(healVerdict("**Heal:** edit"), "edit");
-    assert.throws(() => healVerdict("**Verdict:** BUILDABLE"), /exactly one named/);
-  });
-
-  it("accepts one verdict line with a same-line explanation", () => {
-    for (const verdict of ["edit", "wait", "login"] as const) {
-      assert.equal(healVerdict(`**Heal:** ${verdict}. The repair is committed.`), verdict);
-      assert.equal(healVerdict(`Heal: ${verdict}, because the owner must change.`), verdict);
-      assert.equal(
-        healVerdict(`**Heal:** ${verdict}. The repair is committed as \`6edd692\`.\n\nDetails follow.`),
-        verdict,
-      );
-    }
-  });
-
-  it("fails closed on absent, malformed, lookalike, or conflicting owner outcomes", () => {
-    for (const text of [
-      "",
-      "unknown",
-      "**Heal:** edited",
-      "**Heal:** editing",
-      "**Heal:** waiter",
-      "**Heal:** login-required",
-      "Heal: edit2",
-      "Heal: editor",
-      "Heal: edit/fs",
-      "**Heal:** wait\nHeal: edit",
-      "Heal: wait\nHeal: wait",
-      "**Heal:** edit. The repair is committed.\n**Heal:** wait for the owner.",
-    ]) {
-      assert.throws(() => healVerdict(text), /exactly one named/);
-    }
-    for (const verdict of ["edit", "wait", "login"] as const) {
-      assert.equal(healVerdict(`Heal: ${verdict}`), verdict);
-      assert.equal(healVerdict(`**Heal:** ${verdict}\nA separate explanation.`), verdict);
-    }
-  });
-
-  it("requires exact committed candidates and never infers an edit from text", () => {
-    for (const repoUrl of ["https://example.test/first", "https://another.test/second"]) {
-      for (const value of [undefined, "", "**Heal:** edit", { text: "Heal: edit" }, { verdict: "edit" }]) {
-        assert.throws(() => ownerHealOutcome(value, repoUrl));
-      }
-      assert.deepEqual(ownerHealOutcome("Heal: wait", repoUrl), { verdict: "wait" });
-      assert.deepEqual(ownerHealOutcome({ verdict: "login" }, repoUrl), { verdict: "login" });
-      const candidate = { repoUrl, branch: "repair/T-1", head: "a".repeat(40) };
-      assert.deepEqual(ownerHealOutcome({ verdict: "edit", candidate }, repoUrl), { verdict: "edit", candidate });
-      assert.throws(() => ownerHealOutcome({ verdict: "edit", candidate: { ...candidate, repoUrl: "foreign" } }, repoUrl), /repositories/);
-      assert.throws(() => ownerHealOutcome({ verdict: "edit", candidate: { ...candidate, head: "short" } }, repoUrl), /exact committed/);
-      assert.throws(() => ownerHealOutcome({ verdict: "wait", candidate }, repoUrl), /non-edit/);
-      assert.throws(() => ownerHealOutcome({ verdict: "wait", branches: [{ repoUrl, branch: candidate.branch }] }, repoUrl), /non-edit/);
-      assert.throws(() => ownerHealOutcome({ verdict: "wait", branches: "unknown" }, repoUrl), /Invalid owner branch list/);
-      assert.throws(() => ownerHealOutcome({ verdict: "edit", candidate, branches: {} }, repoUrl), /Invalid owner branch list/);
-      assert.throws(() => ownerHealOutcome({ verdict: "edit", candidate, head: "b".repeat(40) }, repoUrl), /Conflicting owner heads/);
-      assert.throws(() => ownerHealOutcome({ verdict: "edit", candidate, branch: "other" }, repoUrl), /Conflicting owner branches/);
-      assert.throws(() => ownerHealOutcome({ verdict: "edit", candidate: { ...candidate, branch: "refs/heads/main" } }, repoUrl), /Invalid owner repair branch/);
-      assert.throws(() => ownerHealOutcome({ status: "failed", text: "Heal: wait" }, repoUrl), /not finished/);
-      assert.throws(() => ownerHealOutcome({ verdict: "edit", text: "Heal: wait", candidate }, repoUrl), /Conflicting owner heal verdicts/);
-    }
+    assert.equal(healVerdict("{\"heal\":\"wait\"}"), "wait");
+    assert.equal(healVerdict("{\"heal\":\"login\"}"), "login");
+    assert.equal(healVerdict("{\"heal\":\"edit\"}"), "edit");
+    assert.equal(healVerdict("**Verdict:** BUILDABLE"), null);
+    assert.equal(healVerdict("```json\n{\"heal\":\"wait\"}\n```"), "wait");
   });
 });

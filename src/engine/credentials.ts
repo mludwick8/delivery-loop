@@ -208,13 +208,22 @@ export function gitAskpassPath(): string {
   return fileURLToPath(new URL("../../scripts/git-askpass.sh", import.meta.url));
 }
 
-/** Stage git calls authenticate through this helper. The password is not logged. */
+/**
+ * Stage git calls authenticate through this helper. The password is not logged.
+ * GH_TOKEN is the same password. A checkout askpass that only reads GH_TOKEN
+ * then sends this mint, not a token left in the parent from an earlier hour.
+ */
 export function stageAskpassEnv(password: string): NodeJS.ProcessEnv {
   const path = gitAskpassPath();
-  return {
+  const env: NodeJS.ProcessEnv = {
     GIT_ASKPASS: path,
     DELIVERY_LOOP_GIT_ASKPASS: path,
     DELIVERY_LOOP_GIT_PASSWORD: password,
     GIT_TERMINAL_PROMPT: "0",
   };
+  if (password) {
+    env.GH_TOKEN = password;
+    env.GITHUB_TOKEN = password;
+  }
+  return env;
 }

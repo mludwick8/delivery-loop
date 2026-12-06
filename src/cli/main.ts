@@ -205,6 +205,36 @@ export function failForPolicyErrors(results: readonly { outcome: string }[]): vo
   if (results.some((result) => result.outcome === "policy-error" || deliveryExitCode(result) !== 0)) process.exitCode = 1;
 }
 
+const PRACTICE_HEADING = "## Practice\n";
+const TICKET_HEADING = "\n## Ticket\n";
+
+/** The practice section of conduct. The always-on rule copies this text. */
+export function practiceSection(conduct: string): string {
+  const start = conduct.indexOf(PRACTICE_HEADING);
+  const end = conduct.indexOf(TICKET_HEADING);
+  if (start < 0 || end < start) throw new Error("conduct practice section missing");
+  return conduct.slice(start + PRACTICE_HEADING.length, end).trim();
+}
+
+/** Cursor rule installed into a client. The body is the practice section. */
+export function deliveryLoopRuleText(conduct: string): string {
+  return [
+    "---",
+    "description: Delivery Loop v2 practice laws, copied from conduct. The engine owns orchestration and status writes.",
+    "alwaysApply: true",
+    "---",
+    "",
+    "# Delivery loop",
+    "",
+    practiceSection(conduct),
+    "",
+    "Follow the pinned v2 methodology and the client's own overlay. The client owns eligibility, product acceptance meaning, tracker settings, and deployment instructions. The engine is the only status writer. `audit` is read-only. `deliver` and intake `sweep` are explicit commands, not scheduled triggers. `ship`, `ship continue`, and `ship sweep` take the carried set from the stage plan and check approval before promote or continue. `ship sweep` is the hourly schedule and the `ship-continue` repository dispatch.",
+    "",
+    "Methodology is `conduct/methodology/SKILL.md`, installed as `.agents/skills/delivery-loop/SKILL.md`. This law is `conduct/conduct/SKILL.md`, installed as `.agents/skills/delivery-loop-conduct/SKILL.md`.",
+    "",
+  ].join("\n");
+}
+
 /** The runner reads `chain=true` and starts the page that loads this trunk. */
 export function recordPageChain(results: readonly TicketResult[], output = process.env.GITHUB_OUTPUT): void {
   if (!output || !needsNextPage([...results])) return;
@@ -224,9 +254,9 @@ function installHarnessFiles(dir: string): void {
   rmSync(resolve(dir, ".cursor/skills/conduct"), { recursive: true, force: true });
   rmSync(resolve(dir, ".cursor/skills/methodology"), { recursive: true, force: true });
   mkdirSync(resolve(dir, ".cursor/rules"), { recursive: true });
-  copyFileSync(
-    resolve(packageRoot, ".cursor/rules/delivery-loop.mdc"),
+  writeFileSync(
     resolve(dir, ".cursor/rules/delivery-loop.mdc"),
+    deliveryLoopRuleText(readFileSync(resolve(packageRoot, "conduct/conduct/SKILL.md"), "utf8")),
   );
   mkdirSync(resolve(dir, ".github/workflows"), { recursive: true });
   writeFileSync(resolve(dir, ".github/workflows/delivery-loop.yml"), runnerWorkflowText());

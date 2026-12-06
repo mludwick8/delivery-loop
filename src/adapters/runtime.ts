@@ -19,7 +19,11 @@ export function runtimeFor(
   custom: RuntimeConnectorFactories = {},
 ): RuntimeConnector | undefined {
   if (kind === undefined) return undefined;
-  const factory = custom[kind] ?? BUILT_IN[kind];
+  const factory = Object.hasOwn(custom, kind)
+    ? custom[kind]
+    : Object.hasOwn(BUILT_IN, kind)
+      ? BUILT_IN[kind]
+      : undefined;
   if (!factory) throw new Error(`runtime connector is not registered: ${kind}`);
   return factory();
 }

@@ -4149,6 +4149,7 @@ async function spendFix(
       repoUrl: home.url,
       baseRef: home.trunk,
       phase: "repair",
+      targetBranch: current.branch,
     });
     const finished = await finishWorker(deps.worker, started.runId, ticket);
     if (finished.status === "running") throw new WorkerUncertainError();

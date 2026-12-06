@@ -22,6 +22,8 @@ type Binding = {
   deadline: number;
   profileId: string;
   providerRepo: string;
+  /** Repair only: runner-owned branch whose exact head is the base. */
+  targetBranch?: string;
   maxAcu?: number;
   maxRuntimeMs: number;
   /** Opaque client digest of the exact accepted requirements used by this operation. */
@@ -50,6 +52,7 @@ function bindingFor(value: unknown): Binding {
       typeof row.actor !== "string" || !row.actor ||
       typeof row.deadline !== "number" || !Number.isSafeInteger(row.deadline) || row.deadline <= 0 ||
       typeof row.profileId !== "string" || !row.profileId || typeof row.providerRepo !== "string" || !row.providerRepo ||
+      (row.targetBranch !== undefined && (typeof row.targetBranch !== "string" || !row.targetBranch || row.targetBranch.length > 256 || !/^[A-Za-z0-9._/-]+$/.test(row.targetBranch) || row.targetBranch.startsWith("-") || row.targetBranch.includes(".."))) ||
       (row.maxAcu !== undefined && (typeof row.maxAcu !== "number" || !Number.isSafeInteger(row.maxAcu) || row.maxAcu <= 0)) ||
       typeof row.maxRuntimeMs !== "number" || !Number.isSafeInteger(row.maxRuntimeMs) || row.maxRuntimeMs <= 0 ||
       (row.acceptanceDigest !== undefined && (typeof row.acceptanceDigest !== "string" || !/^[a-f0-9]{64}$/.test(row.acceptanceDigest))) ||
@@ -58,7 +61,9 @@ function bindingFor(value: unknown): Binding {
   }
   return { repoUrl: row.repoUrl, baseRef: row.baseRef, baseSha: row.baseSha,
     revision: row.revision, identifier: row.identifier, actor: row.actor, deadline: row.deadline,
-    profileId: row.profileId, providerRepo: row.providerRepo, ...(row.maxAcu === undefined ? {} : { maxAcu: row.maxAcu }), maxRuntimeMs: row.maxRuntimeMs,
+    profileId: row.profileId, providerRepo: row.providerRepo,
+    ...(row.targetBranch === undefined ? {} : { targetBranch: row.targetBranch }),
+    ...(row.maxAcu === undefined ? {} : { maxAcu: row.maxAcu }), maxRuntimeMs: row.maxRuntimeMs,
     ...(row.acceptanceDigest === undefined ? {} : { acceptanceDigest: row.acceptanceDigest }),
     phase: row.phase as Binding["phase"] };
 }

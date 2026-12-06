@@ -234,6 +234,11 @@ export type WorkerStart = {
   criteriaRevision?: string;
   /** Runner-owned ticket identity; never infer it from prompt text. */
   identifier?: string;
+  /**
+   * Branch a repair continues. The runner resolves its exact head and owns
+   * publication; the worker must not infer this from prompt text.
+   */
+  targetBranch?: string;
   /** Persist the stable run ID before a dispatch that could create remote work. */
   onDispatch?: (runId: string) => Promise<void>;
 };

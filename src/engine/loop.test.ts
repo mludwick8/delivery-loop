@@ -720,6 +720,7 @@ describe("loop", () => {
       prompts.push(input.prompt);
       if (input.prompt.includes("Resolve the merge conflict")) {
         assert.equal(input.phase, "repair");
+        assert.equal(input.targetBranch, "delivery/api-1");
         moved = true;
       }
       return start(input);

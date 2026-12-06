@@ -1,14 +1,18 @@
 {
   "name": "@delivery-loop/cli",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "description": "Autonomous ticket loop. Conduct rules, a durable runner, and swappable coding agents.",
   "type": "module",
   "bin": {
-    "delivery-loop": "./bin/delivery-loop.js"
+    "delivery-loop": "./bin/delivery-loop.js",
+    "delivery-loop-host": "./bin/delivery-loop-host.js"
   },
   "exports": {
     ".": "./src/cli/main.ts",
     "./engine/policy": "./src/engine/linear-harness-policy.ts",
+    "./engine/sweep-result": "./src/engine/sweep-result.ts",
+    "./hosts/devin": "./src/hosts/devin.ts",
+    "./hosts/sweep-loop": "./src/hosts/sweep-loop.ts",
     "./schema/pack": "./src/schema/pack.ts",
     "./adapters/runtime": "./src/adapters/runtime.ts",
     "./adapters/types": "./src/adapters/types.ts",
@@ -21,7 +25,7 @@
     "./adapters/worker-patch": "./src/adapters/worker-patch.ts"
   },
   "scripts": {
-    "test": "tsx --test src/engine/*.test.ts src/cli/*.test.ts src/adapters/*.test.ts src/schema/*.test.ts src/connectors/*.test.ts"
+    "test": "tsx --test src/engine/*.test.ts src/cli/*.test.ts src/adapters/*.test.ts src/schema/*.test.ts src/connectors/*.test.ts src/hosts/*.test.ts"
   },
   "dependencies": {
     "@cognition-ai/sdk": "^0.0.1-beta.9",

@@ -343,6 +343,31 @@ describe("work order", () => {
     assert.equal(parseVerdict("The prompt lists BUILDABLE as a choice."), null);
   });
 
+  it("finds one valid handoff among prose and other fenced JSON", () => {
+    const body = handoff((d) => {
+      d.comment = "Codebase audit";
+    });
+    const wrapped = [
+      "I inspected the repository.",
+      "```json",
+      '{"unrelated":true}',
+      "```",
+      "The final handoff follows.",
+      "```json",
+      body,
+      "```",
+    ].join("\n");
+    assert.equal(parseWorkOrder(wrapped)?.repos[0], "api");
+  });
+
+  it("rejects two distinct valid handoff objects", () => {
+    const other = handoff((d) => {
+      d.comment = "Different handoff";
+    });
+    const wrapped = `\`\`\`json\n${handoff()}\n\`\`\`\n\`\`\`json\n${other}\n\`\`\``;
+    assert.equal(parseWorkOrder(wrapped), null);
+  });
+
   it("matches an invariant heading", () => {
     const doc = "# Invariants\n\n## charges-are-idempotent\n\nKeep it.\n";
     assert.equal(invariantExists(doc, "charges-are-idempotent"), true);

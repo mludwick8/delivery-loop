@@ -636,6 +636,22 @@ export function parseJourneyProofs(text: string, journeySpec?: string): JourneyP
 }
 
 /**
+ * Journey evidence in one text.
+ * A ground and a receipt are joined before the proof check. Each part can
+ * carry its own fenced handoff, so the join has more than one fence and is
+ * not one record. The evidence is the first of those handoffs that names it.
+ */
+function journeyEvidenceIn(text: string): JourneyEvidence | null {
+  const direct = parseJourneyEvidence(text);
+  if (direct) return direct;
+  for (const match of text.matchAll(/```(?:json)?[ \t]*\n([\s\S]*?)\n```/g)) {
+    const kind = parseJourneyEvidence(match[1] ?? "");
+    if (kind) return kind;
+  }
+  return null;
+}
+
+/**
  * `recorded` and `blocked` are proven when every cited proof is real.
  * A recording URL is in the build receipt. A route test is on the commit and matches `journeySpec`.
  */
@@ -645,7 +661,7 @@ export function journeyEvidenceProven(
   fileOnCommit: (repo: string, path: string) => boolean,
   journeySpec?: string,
 ): boolean {
-  const evidence = parseJourneyEvidence(declared) ?? parseJourneyEvidence(receipt);
+  const evidence = journeyEvidenceIn(declared) ?? journeyEvidenceIn(receipt);
   if (evidence === "not-applicable") return true;
   if (evidence !== "recorded" && evidence !== "blocked") return false;
   const proofs = parseJourneyProofs(`${declared}\n${receipt}`, journeySpec);

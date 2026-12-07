@@ -187,6 +187,34 @@ describe("journey evidence", () => {
     assert.equal(journeyEvidenceProven(declared, declared, () => false, spec), false);
   });
 
+  it("reads journey evidence from each fence when a receipt repeats the ground", () => {
+    const body = JSON.stringify(JSON.parse(handoff((d) => {
+      d.journeyEvidence = "blocked";
+      d.journeyProofs = [];
+    })), null, 2);
+    const fenced = `Audit\n\n\`\`\`json\n${body}\n\`\`\``;
+    const receipt = `${fenced}\n\n${fenced}\n\nbuild finished`;
+    const stdout = JSON.stringify([{
+      kind: "route-test",
+      repo: "operator-app",
+      path: "integration_test/choose_navigation_app_sheet_test.dart",
+    }]);
+    const spec = "{e2e,integration_test,journey,test/e2e}/**";
+    const joined = `${fenced}\n${receipt}\n${stdout}`;
+    assert.equal(parseJourneyEvidence(joined), null);
+    assert.equal(parseJourneyEvidence(receipt), null);
+    assert.equal(
+      journeyEvidenceProven(
+        joined,
+        `${receipt}\n${stdout}`,
+        (repo, path) => repo === "operator-app" && path === "integration_test/choose_navigation_app_sheet_test.dart",
+        spec,
+      ),
+      true,
+    );
+    assert.equal(journeyEvidenceProven(joined, `${receipt}\n${stdout}`, () => false, spec), false);
+  });
+
   it("accepts a journey spec and leaves an api unit spec out", () => {
     const text = JSON.stringify([
       { kind: "route-test", repo: "api", path: "test/pay.spec.ts" },

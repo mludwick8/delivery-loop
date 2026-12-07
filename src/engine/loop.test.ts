@@ -1428,6 +1428,37 @@ describe("loop", () => {
     assert.equal(logs.some((line) => line.includes("result=unavailable")), false);
   });
 
+  it("lands when the saved receipt repeats the ground and contents is 200", async () => {
+    const body = JSON.stringify(JSON.parse(audit("api", "blocked")), null, 2);
+    const fenced = `Audit\n\n\`\`\`json\n${body}\n\`\`\``;
+    const receipt = `${fenced}\n\n${fenced}\nbuild finished`;
+    const env = harness(BUILDABLE);
+    env.deps.pack = {
+      ...pack,
+      journeyCommand: "node scripts/journey-proof.mjs",
+      journeySpec: "{e2e,integration_test,journey,test/e2e}/**",
+    };
+    env.deps.runPackCommand = () => ({
+      status: 0,
+      stdout: JSON.stringify([{
+        kind: "route-test",
+        repo: "api",
+        path: "integration_test/choose_navigation_app_sheet_test.dart",
+      }]),
+    });
+    env.deps.forge.readTextFile = async () => ({ status: 200, text: "test\n" });
+    let heals = 0;
+    env.deps.ownerHeal = async () => {
+      heals += 1;
+      return '{"heal":"wait"}';
+    };
+    await seedLandResume(env, false, [{ repo: "api", sha: MERGED_SHA }], fenced, receipt);
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(heals, 0, result.detail);
+    assert.equal(result.outcome, "landed");
+    assert.equal(env.state(), pack.status.complete);
+  });
+
   it("logs a contents status that is not a file result", async () => {
     const env = harness(routeGround());
     const logs: string[] = [];

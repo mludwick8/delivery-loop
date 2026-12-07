@@ -477,8 +477,10 @@ async function finishWorker(
         ? { criteriaRevision: ticket.criteriaRevision, identifier: ticket.identifier }
         : undefined,
     );
-  } catch {
-    throw new WorkerUncertainError();
+  } catch (error) {
+    throw new WorkerUncertainError(
+      error instanceof Error ? error.message : String(error),
+    );
   }
   if (joined.status === "failed") {
     if (joined.failure === "uncertain") throw new WorkerUncertainError(joined.text);

@@ -413,8 +413,13 @@ function requireActiveTicketLock(deps: LoopDeps, ticket: Ticket, phase?: string)
 }
 
 class WorkerUncertainError extends Error {
-  constructor() {
-    super("Worker status is uncertain; no replacement was started");
+  constructor(detail?: string) {
+    const text = detail?.trim();
+    super(
+      text
+        ? `Worker status is uncertain: ${text.slice(0, 500)}`
+        : "Worker status is uncertain; no replacement was started",
+    );
   }
 }
 
@@ -476,7 +481,7 @@ async function finishWorker(
     throw new WorkerUncertainError();
   }
   if (joined.status === "failed") {
-    if (joined.failure === "uncertain") throw new WorkerUncertainError();
+    if (joined.failure === "uncertain") throw new WorkerUncertainError(joined.text);
     throw new Error(joined.text || "worker failed");
   }
   return joined;

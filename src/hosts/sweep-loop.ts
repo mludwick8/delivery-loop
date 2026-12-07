@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
 import {
@@ -91,9 +91,16 @@ async function runSweepCommand(
 export async function runSweepLoop(
   options: SweepLoopOptions,
 ): Promise<SweepLoopResult> {
-  const logDirectory = options.logDirectory ?? join(options.stateDirectory, "runner-logs");
+  // Logs and the terminal result are runtime artifacts. Keep them out of the
+  // controller's durable directory so a restore never sees them as drift.
+  const runtimeDirectory = join(
+    dirname(options.stateDirectory),
+    `${basename(options.stateDirectory)}-runtime`,
+  );
+  const logDirectory =
+    options.logDirectory ?? join(runtimeDirectory, "runner-logs");
   const resultFile =
-    options.resultFile ?? join(options.stateDirectory, "runner-result.json");
+    options.resultFile ?? join(runtimeDirectory, "runner-result.json");
   const maxSweeps = options.maxSweeps ?? 40;
   const deadlineMs = options.deadlineMs ?? 4 * 60 * 60 * 1000;
   const now = options.now ?? Date.now;

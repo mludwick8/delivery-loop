@@ -3471,15 +3471,16 @@ async function alreadyFinished(deps: LoopDeps, ticket: Ticket): Promise<boolean>
 /**
  * Land the pull requests this ticket already has. Merged ones count as landed.
  * Every open pull request is ready before the first squash. One that is not
- * ready leaves the others unmerged. Missing proof stays on ground.
+ * ready leaves the others unmerged. A handoff with no journey line stays on
+ * ground. `blocked` already built; proof is checked after these merges.
  */
 async function resumeExistingPulls(deps: LoopDeps, ticket: Ticket): Promise<TicketResult | null> {
   const found = await findTicketPulls(deps, ticket);
   if (!found) return null;
   const texts = resumeProofTexts(deps, ticket);
-  const journey = parseJourneyEvidence(texts.declared) ?? parseJourneyEvidence(texts.receipt);
+  const source = parseJourneyEvidence(texts.declared) ? texts.declared : texts.receipt;
   const grant = parseOutsideGrant(texts.declared);
-  if ((journey !== "recorded" && journey !== "not-applicable") || !grant) return null;
+  if (journeyEvidenceBlocksBuild(source) || !grant) return null;
   noteTicket(deps, { identifier: ticket.identifier, phase: "land" });
   const merged: MergedHead[] = [];
   for (const row of sortByPack(deps.pack, found.merged, (item) => item.repo.name)) {

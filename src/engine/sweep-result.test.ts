@@ -21,6 +21,7 @@ describe("sweep result contract", () => {
     assert.equal(sweepNeedsAnotherPass([{ outcome: "worker-running" }]), true);
     assert.equal(sweepNeedsAnotherPass([{ outcome: "skipped-lease" }]), true);
     assert.equal(sweepNeedsAnotherPass([{ outcome: "quality-pending" }]), true);
+    assert.equal(sweepNeedsAnotherPass([{ outcome: "land-blocked" }]), true);
     assert.equal(sweepNeedsAnotherPass([{ outcome: "worker-uncertain" }]), false);
     assert.equal(sweepStatus([{ outcome: "worker-uncertain" }]), "blocked");
     assert.equal(sweepStatus([{ outcome: "worker-failed" }]), "blocked");
@@ -30,7 +31,7 @@ describe("sweep result contract", () => {
 
   it("does not report a failed delivery as completed", () => {
     assert.equal(sweepStatus([{ outcome: "quality-failed" }]), "failed");
-    assert.equal(sweepStatus([{ outcome: "land-blocked" }]), "failed");
+    assert.equal(sweepStatus([{ outcome: "land-blocked" }]), "blocked");
     assert.equal(sweepStatus([{ outcome: "journey-missing" }]), "blocked");
     assert.equal(sweepStatus([{ outcome: "quality-pending" }]), "blocked");
     assert.equal(

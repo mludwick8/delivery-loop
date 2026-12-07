@@ -328,12 +328,11 @@ export type TicketResult = {
 };
 
 /**
- * A page that stopped so an edited trunk can load does not exit 0.
- * A ticket that stays in intake is the heal running again, not a failed run.
+ * A designed pause writes `chain=true` and the next page loads the trunk.
+ * That pause is not a failed run. Only a policy error fails the process.
  */
 export function deliveryExitCode(result: { outcome: string }): number {
-  if (result.outcome === "land-blocked" || result.outcome === "worker-uncertain") return 1;
-  return 0;
+  return result.outcome === "policy-error" ? 1 : 0;
 }
 
 const PROGRESS_DETAIL_MAX = 200;

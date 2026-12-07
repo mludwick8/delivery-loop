@@ -16,6 +16,7 @@ const RETRY_OUTCOMES = new Set([
   "trunk-waiting",
   "journey-missing",
   "skipped-page",
+  "land-blocked",
 ]);
 
 const SUCCESS_OUTCOMES = new Set([

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
@@ -33,6 +33,38 @@ describe("sweep loop host", () => {
       assert.equal(saved.status, "completed");
       assert.deepEqual(await readdir(join(directory, "state")), []);
       assert.equal(result.resultFile, join(runtime, "runner-result.json"));
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("uses the next sweep to resolve a designed land pause", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "sweep-loop-host-"));
+    try {
+      const script = join(directory, "controller.cjs");
+      const count = join(directory, "count");
+      await writeFile(
+        script,
+        `const fs = require("node:fs");
+const count = ${JSON.stringify(count)};
+const attempt = fs.existsSync(count) ? Number(fs.readFileSync(count, "utf8")) + 1 : 1;
+fs.writeFileSync(count, String(attempt));
+const outcome = attempt === 1 ? "land-blocked" : "landed";
+console.log("\\n[\\n" + JSON.stringify([{ identifier: "T-1", outcome }], null, 2) + "\\n");
+`,
+      );
+      const result = await runSweepLoop({
+        command: { program: process.execPath, args: [script] },
+        cwd: directory,
+        env: process.env,
+        stateDirectory: join(directory, "state"),
+        pauseMs: 1,
+      });
+      assert.equal(result.status, "completed");
+      assert.deepEqual(
+        result.attempts.map((attempt) => attempt.results?.[0]?.outcome),
+        ["land-blocked", "landed"],
+      );
     } finally {
       await rm(directory, { recursive: true, force: true });
     }

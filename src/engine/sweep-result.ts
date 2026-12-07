@@ -8,6 +8,23 @@ export type SweepTicketResult = {
 
 export type SweepStatus = "completed" | "blocked" | "failed";
 
+const RETRY_OUTCOMES = new Set([
+  "worker-running",
+  "skipped-lease",
+  "quality-pending",
+  "quality-unscheduled",
+  "trunk-waiting",
+  "journey-missing",
+  "skipped-page",
+]);
+
+const SUCCESS_OUTCOMES = new Set([
+  "landed",
+  "already-complete",
+  "verdict",
+  "skipped-graph",
+]);
+
 function resultRows(value: unknown): SweepTicketResult[] | null {
   if (!Array.isArray(value)) return null;
   const rows: SweepTicketResult[] = [];
@@ -43,25 +60,28 @@ export function parseSweepResults(stdout: string): SweepTicketResult[] | null {
 export function sweepNeedsAnotherPass(results: readonly SweepTicketResult[] | null): boolean {
   return (
     Array.isArray(results) &&
-    results.some(
-      (result) => result.outcome === "worker-running" || result.outcome === "skipped-lease",
-    )
+    results.some((result) => RETRY_OUTCOMES.has(result.outcome ?? ""))
   );
 }
 
 export function sweepStatus(results: readonly SweepTicketResult[] | null): SweepStatus {
   if (!Array.isArray(results)) return "failed";
   if (results.length === 0) return "completed";
-  if (results.some((result) => result.outcome === "worker-uncertain")) return "blocked";
+  if (results.some((result) => RETRY_OUTCOMES.has(result.outcome ?? ""))) {
+    return "blocked";
+  }
   if (
     results.some(
       (result) =>
         result.outcome === "blocked" ||
+        result.outcome === "worker-uncertain" ||
         result.outcome === "worker-failed" ||
         result.outcome === "policy-error",
     )
   ) {
     return "blocked";
   }
-  return "completed";
+  return results.every((result) => SUCCESS_OUTCOMES.has(result.outcome ?? ""))
+    ? "completed"
+    : "failed";
 }

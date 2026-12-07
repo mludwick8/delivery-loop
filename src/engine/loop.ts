@@ -11,7 +11,7 @@ import { ensureAwsSession } from "./aws-session.ts";
 import { assertReferencedCredentials, stageAskpassEnv, stageGitPassword } from "./credentials.ts";
 import { noteMint } from "./credential-log.ts";
 import { parseTypedStageOutcome, transientReason, transientWaitMs, type StageCommandResult } from "./step-outcome.ts";
-import { githubRepoFromUrl, type CompareStatus, type ConnectorEnvironment, type DeliveryState, type DesignCheckProbe, type FetchLike, type ForgeAdapter, type ListedPull, type LinearProgramTracker, type RuntimeConnector, type StageVerificationReceipt, type Ticket, type TrackerAdapter, type WorkerAdapter, type WorkerResult, type WorkerRuntimeContract, type WorkerStart } from "../adapters/types.js";
+import { githubRepoFromUrl, type CompareStatus, type ConnectorEnvironment, type DeliveryState, type DesignCheckProbe, type FetchLike, type ForgeAdapter, type ListedPull, type LinearProgramTracker, type RuntimeConnector, type StageVerificationReceipt, type Ticket, type TrackerAdapter, type WorkerAdapter, type WorkerPhase, type WorkerResult, type WorkerRuntimeContract, type WorkerStart } from "../adapters/types.js";
 import { agentHome, holdStatus, repoByName, unblockingStates, workerKeyNames, type ProjectPack, type PromotionStage, type RepoSpec } from "../schema/pack.js";
 import {
   designRepairText,
@@ -418,10 +418,20 @@ class WorkerUncertainError extends Error {
   }
 }
 
+const WORKER_PHASE = {
+  ground: "ground",
+  build: "build",
+  repair: "repair",
+  cifix: "repair",
+  "owner-heal": "owner-heal",
+} as const satisfies Record<string, WorkerPhase>;
+
+type WorkerLifecyclePhase = keyof typeof WORKER_PHASE;
+
 async function startWorker(
   deps: LoopDeps,
   ticket: Ticket,
-  phase: string,
+  phase: WorkerLifecyclePhase,
   input: WorkerStart,
 ): Promise<{ runId: string }> {
   requireActiveTicketLock(deps, ticket, phase);
@@ -430,6 +440,7 @@ async function startWorker(
   try {
     started = await deps.worker.start({
       ...input,
+      phase: WORKER_PHASE[phase],
       criteriaRevision: ticket.criteriaRevision,
       identifier: ticket.identifier,
       onDispatch: async (runId) => {

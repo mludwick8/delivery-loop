@@ -521,6 +521,9 @@ function previousOwnerActive(
   deps: LoopDeps,
 ): boolean | null {
   if (stamp.ghaRunId) {
+    // A page of this same hosted run owns the lease and may rejoin its worker.
+    // A different run must prove this one is gone before taking over.
+    if (stamp.ghaRunId === (process.env.GITHUB_RUN_ID?.trim() ?? "")) return false;
     const ask = deps.githubRunActive ?? ((id) => isGithubActionsRunActive(id));
     return ask(stamp.ghaRunId);
   }
@@ -1076,9 +1079,17 @@ async function executeTicket(deps: LoopDeps, ticket: Ticket): Promise<TicketResu
 
   const home = agentHome(deps.pack);
   if (lease.cursorRunId && lease.cursorRunId !== "pending") {
-    const joined = await deps.worker.join(
-      JSON.stringify({ agentId: lease.cursorRunId, runId: lease.cursorRunId, status: "running" }),
-    );
+    const resumeId = deps.worker.resumeRun
+      ? deps.worker.resumeRun(lease.cursorRunId)
+      : JSON.stringify({
+          agentId: lease.cursorRunId,
+          runId: lease.cursorRunId,
+          status: "running",
+        });
+    const joined = await deps.worker.join(resumeId, {
+      criteriaRevision: ticket.criteriaRevision,
+      identifier: ticket.identifier,
+    });
     if (joined.status === "running") {
       return { identifier: ticket.identifier, outcome: "worker-running", detail: lease.cursorRunId };
     }

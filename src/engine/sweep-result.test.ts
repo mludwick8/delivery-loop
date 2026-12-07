@@ -20,10 +20,22 @@ describe("sweep result contract", () => {
   it("resumes known work and never retries an uncertain worker", () => {
     assert.equal(sweepNeedsAnotherPass([{ outcome: "worker-running" }]), true);
     assert.equal(sweepNeedsAnotherPass([{ outcome: "skipped-lease" }]), true);
+    assert.equal(sweepNeedsAnotherPass([{ outcome: "quality-pending" }]), true);
     assert.equal(sweepNeedsAnotherPass([{ outcome: "worker-uncertain" }]), false);
     assert.equal(sweepStatus([{ outcome: "worker-uncertain" }]), "blocked");
     assert.equal(sweepStatus([{ outcome: "worker-failed" }]), "blocked");
     assert.equal(sweepStatus([{ outcome: "landed" }]), "completed");
     assert.equal(sweepStatus([]), "completed");
+  });
+
+  it("does not report a failed delivery as completed", () => {
+    assert.equal(sweepStatus([{ outcome: "quality-failed" }]), "failed");
+    assert.equal(sweepStatus([{ outcome: "land-blocked" }]), "failed");
+    assert.equal(sweepStatus([{ outcome: "journey-missing" }]), "blocked");
+    assert.equal(sweepStatus([{ outcome: "quality-pending" }]), "blocked");
+    assert.equal(
+      sweepStatus([{ outcome: "landed" }, { outcome: "already-complete" }]),
+      "completed",
+    );
   });
 });

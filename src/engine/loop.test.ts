@@ -3466,6 +3466,35 @@ describe("loop", () => {
     assert.equal(env.state(), pack.status.complete);
   });
 
+  it("resumes an open pull request when the saved journey is still blocked", async () => {
+    const env = harness(BUILDABLE);
+    surfaceBoard(env);
+    const ground = audit("api, mobile", "blocked");
+    let merges = 0;
+    env.deps.forge.squashMerge = async () => {
+      merges += 1;
+      return MERGED_SHA;
+    };
+    env.deps.forge.listPullRequests = async (input) =>
+      input.repoUrl.endsWith("/api")
+        ? [listedPull({ number: 1, branch: input.head, base: input.base, state: "merged" })]
+        : [listedPull({ number: 2, branch: input.head, base: input.base, state: "open", headSha: OPEN_SHA })];
+    env.deps.forge.mergeability = async () => ({ state: "clean", headSha: OPEN_SHA });
+    env.deps.journeyFileAt = () => false;
+    const prompts: string[] = [];
+    env.deps.worker.start = async (input) => {
+      prompts.push(input.prompt);
+      return { runId: "run-1" };
+    };
+    await seedWorkOrder(env, ground);
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(prompts.filter((prompt) => prompt.includes("Do not edit files")).length, 0);
+    assert.equal(prompts.filter((prompt) => prompt.includes("Fix that owner")).length, 1);
+    assert.equal(merges, 1);
+    assert.equal(result.outcome, "journey-missing");
+    assert.equal(env.state(), "Todo");
+  });
+
   it("does not merge a ready pull request while another open surface is not ready", async () => {
     const env = harness(BUILDABLE);
     const api = { name: "api", url: "https://github.com/acme/api", trunk: "main" };

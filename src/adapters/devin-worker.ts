@@ -350,7 +350,14 @@ export function devinWorker(options: {
         }
         const active = session.status === "running" &&
           (session.detail === "finished" || session.detail === "waiting_for_user");
-        if (active) {
+        // A finished session can sleep before the runner observes its
+        // completion. Its structured output is still the pre-finality
+        // snapshot; the finality turn resumes the session and proves end_turn.
+        const completedWhileInactive =
+          session.status === "suspended" &&
+          session.detail === "inactivity" &&
+          session.structuredOutput !== null;
+        if (active || completedWhileInactive) {
           const finalized = await finalizeSession({
             operationId: id,
             binding,

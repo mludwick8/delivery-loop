@@ -420,8 +420,8 @@ it("recovers a saved receipt after the session exits or sleeps and the deadline 
     const context = { criteriaRevision: input.criteriaRevision, identifier: input.identifier };
     state = "suspended";
     detail = "inactivity";
-    assert.equal((await make().join(run.runId, context)).failure, "uncertain");
-    assert.equal(accepts, 0);
+    assert.equal((await make().join(run.runId, context)).status, "finished");
+    assert.equal(accepts, 1);
     state = "running";
     detail = "finished";
     const first = await make().join(run.runId, context);
@@ -438,7 +438,7 @@ it("recovers a saved receipt after the session exits or sleeps and the deadline 
     detail = "usage_limit_exceeded";
     assert.deepEqual(await make().join(run.runId, context), first);
     assert.equal(accepts, 1);
-    assert.equal(recoveries, 4);
+    assert.equal(recoveries, 5);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 

@@ -1546,6 +1546,39 @@ describe("loop", () => {
     assert.equal(env.comments.some((body) => body.includes("DELIVERY_LEASE")), false);
   });
 
+  it("rejoins its own live run's worker instead of treating the lease as foreign", async () => {
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
+    const previousRun = process.env.GITHUB_RUN_ID;
+    process.env.GITHUB_RUN_ID = "42";
+    try {
+      const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+      await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
+        ...env.deliveryState(),
+        markers: [{
+          kind: "delivery-lease",
+          body: JSON.stringify({ schemaVersion: 2, expiresAt: future, ghaRunId: "42", cursorAgentId: null, cursorRunId: "run-9", cursorPhase: "ground" }),
+          createdAt: new Date(0).toISOString(),
+        }],
+      });
+      const resumed: string[] = [];
+      env.deps.worker.resumeRun = (id) => `resumed:${id}`;
+      env.deps.worker.join = async (runId, context) => {
+        resumed.push(runId);
+        assert.deepEqual(context, {
+          criteriaRevision: ticket().criteriaRevision,
+          identifier: "API-1",
+        });
+        return { status: "running", text: "" };
+      };
+      const result = await runTicket(env.deps, ticket());
+      assert.equal(result.outcome, "worker-running");
+      assert.deepEqual(resumed, ["resumed:run-9"]);
+    } finally {
+      if (previousRun === undefined) delete process.env.GITHUB_RUN_ID;
+      else process.env.GITHUB_RUN_ID = previousRun;
+    }
+  });
+
   it("keeps a v2 lease whose Actions run is still live", async () => {
     const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     env.deps.githubRunActive = () => true;

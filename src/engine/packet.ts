@@ -340,15 +340,26 @@ function handoffFromValue(value: unknown): Handoff | null {
   };
 }
 
-/** One JSON object, or one fenced JSON object. A later line may be the object when texts are joined. */
+/** Exactly one distinct handoff among direct, fenced, or one-line JSON values. */
 export function readHandoff(text: string): Handoff | null {
-  const direct = handoffFromValue(jsonValue(text));
-  if (direct) return direct;
-  for (const line of text.split("\n")) {
-    const handoff = handoffFromValue(jsonValue(line));
-    if (handoff) return handoff;
+  const found = new Map<string, Handoff>();
+  const add = (value: unknown) => {
+    const handoff = handoffFromValue(value);
+    if (handoff) found.set(JSON.stringify(handoff), handoff);
+  };
+  add(jsonValue(text));
+  // A worker may explain its reasoning around the one valid handoff object.
+  // Accept exactly one distinct handoff among any fenced or one-line JSON
+  // values; ambiguity stays a failed parse.
+  for (const match of text.matchAll(/```(?:json)?[ \t]*\n([\s\S]*?)\n```/g)) {
+    try {
+      add(JSON.parse((match[1] ?? "").trim()));
+    } catch {
+      /* not JSON */
+    }
   }
-  return null;
+  for (const line of text.split("\n")) add(jsonValue(line));
+  return found.size === 1 ? [...found.values()][0]! : null;
 }
 
 export type HandoffDraft = Handoff;

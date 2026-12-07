@@ -3,6 +3,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 
+import { needsNextPage } from "../engine/loop.ts";
 import {
   parseSweepResults,
   sweepNeedsAnotherPass,
@@ -24,10 +25,19 @@ export type SweepAttempt = {
 
 export type SweepLoopResult = {
   status: SweepStatus;
+  /** The controller's page ended with work that belongs on a later page. */
+  nextPage: boolean;
   attempts: SweepAttempt[];
   stateDirectory: string;
   resultFile: string;
 };
+
+/** Engine page continuation plus the host's resumable worker states. */
+export function sweepNeedsAnotherPage(
+  results: readonly SweepTicketResult[],
+): boolean {
+  return needsNextPage(results) || sweepNeedsAnotherPass(results);
+}
 
 export type SweepLoopOptions = {
   command: SweepCommand;
@@ -111,6 +121,7 @@ export async function runSweepLoop(
 
   const attempts: SweepAttempt[] = [];
   let status: SweepStatus = "failed";
+  let lastResults: SweepTicketResult[] | null = null;
   try {
     for (let attempt = 1; attempt <= maxSweeps; attempt += 1) {
       if (now() >= deadline) throw new Error("Runner time budget exhausted");
@@ -123,10 +134,12 @@ export async function runSweepLoop(
       const results = parseSweepResults(stdout);
       if (!results) {
         attempts.push({ attempt });
+        lastResults = null;
         status = "failed";
         break;
       }
       attempts.push({ attempt, results });
+      lastResults = results;
       if (sweepNeedsAnotherPass(results)) {
         await wait(options.pauseMs ?? 60_000);
         continue;
@@ -139,11 +152,13 @@ export async function runSweepLoop(
       attempt: attempts.length + 1,
       error: error instanceof Error ? error.message : String(error),
     });
+    lastResults = null;
     status = "failed";
   }
 
   const result: SweepLoopResult = {
-    status,
+    status: lastResults ? sweepStatus(lastResults) : status,
+    nextPage: lastResults ? sweepNeedsAnotherPage(lastResults) : false,
     attempts,
     stateDirectory: options.stateDirectory,
     resultFile,

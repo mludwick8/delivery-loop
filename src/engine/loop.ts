@@ -4404,7 +4404,7 @@ async function waitForQuality(
  * A resume, a pending check, or an owner edit ends this page and the runner
  * starts the next one. A repeated failure stays in that chain.
  */
-export function needsNextPage(results: TicketResult[]): boolean {
+export function needsNextPage(results: readonly { outcome: string }[]): boolean {
   return results.some(
     (result) =>
       result.outcome === "quality-pending" ||

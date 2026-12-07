@@ -25,6 +25,7 @@ describe("sweep loop host", () => {
         pauseMs: 1,
       });
       assert.equal(result.status, "completed");
+      assert.equal(result.nextPage, false);
       assert.deepEqual(result.attempts[0]?.results, rows);
       const runtime = join(directory, "state-runtime");
       const log = await readFile(join(runtime, "runner-logs", "sweep-01.log"), "utf8");
@@ -61,10 +62,61 @@ console.log("\\n[\\n" + JSON.stringify([{ identifier: "T-1", outcome }], null, 2
         pauseMs: 1,
       });
       assert.equal(result.status, "completed");
+      assert.equal(result.nextPage, false);
       assert.deepEqual(
         result.attempts.map((attempt) => attempt.results?.[0]?.outcome),
         ["land-blocked", "landed"],
       );
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("marks a designed page pause for continuation", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "sweep-loop-host-"));
+    try {
+      const rows = [{ identifier: "T-1", outcome: "skipped-page" }];
+      const result = await runSweepLoop({
+        command: {
+          program: process.execPath,
+          args: [
+            "-e",
+            `console.log(${JSON.stringify(`\n[\n${JSON.stringify(rows, null, 2)}\n`)})`,
+          ],
+        },
+        cwd: directory,
+        env: process.env,
+        stateDirectory: join(directory, "state"),
+        maxSweeps: 1,
+        pauseMs: 1,
+      });
+      assert.equal(result.status, "blocked");
+      assert.equal(result.nextPage, true);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a quality failure nonzero while requesting the next page", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "sweep-loop-host-"));
+    try {
+      const rows = [{ identifier: "T-1", outcome: "quality-failed" }];
+      const result = await runSweepLoop({
+        command: {
+          program: process.execPath,
+          args: [
+            "-e",
+            `console.log(${JSON.stringify(`\n[\n${JSON.stringify(rows, null, 2)}\n`)})`,
+          ],
+        },
+        cwd: directory,
+        env: process.env,
+        stateDirectory: join(directory, "state"),
+        maxSweeps: 1,
+        pauseMs: 1,
+      });
+      assert.equal(result.status, "failed");
+      assert.equal(result.nextPage, true);
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
@@ -81,6 +133,7 @@ console.log("\\n[\\n" + JSON.stringify([{ identifier: "T-1", outcome }], null, 2
         pauseMs: 1,
       });
       assert.equal(result.status, "failed");
+      assert.equal(result.nextPage, false);
       assert.match(result.attempts[0]?.error ?? "", /exited 3/);
     } finally {
       await rm(directory, { recursive: true, force: true });

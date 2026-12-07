@@ -306,6 +306,19 @@ function routeGround(): string {
 }
 
 describe("loop", () => {
+  it("labels every worker dispatch with its model lifecycle phase", async () => {
+    const env = harness(BUILDABLE);
+    const phases: (string | undefined)[] = [];
+    const start = env.deps.worker.start.bind(env.deps.worker);
+    env.deps.worker.start = async (input) => {
+      phases.push(input.phase);
+      return start(input);
+    };
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "landed");
+    assert.deepEqual(phases, ["ground", "build"]);
+  });
+
   it("runs policy with normalized input but no mutation credentials before the lease and worker", async () => {
     const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     env.deps.pack = {

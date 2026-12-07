@@ -202,7 +202,7 @@ export function runnerWorkflowText(): string {
 }
 
 export function failForPolicyErrors(results: readonly { outcome: string }[]): void {
-  if (results.some((result) => result.outcome === "policy-error" || deliveryExitCode(result) !== 0)) process.exitCode = 1;
+  if (results.some((result) => deliveryExitCode(result) !== 0)) process.exitCode = 1;
 }
 
 const PRACTICE_HEADING = "## Practice\n";

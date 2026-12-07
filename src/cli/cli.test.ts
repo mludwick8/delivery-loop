@@ -313,6 +313,8 @@ describe("dispatch result exit codes", () => {
       process.exitCode = 0;
       failForPolicyErrors([{ outcome: "blocked" }, { outcome: "already-complete" }]);
       assert.equal(process.exitCode, 0);
+      failForPolicyErrors([{ outcome: "land-blocked" }]);
+      assert.equal(process.exitCode, 0);
       failForPolicyErrors([{ outcome: "policy-error" }]);
       assert.equal(process.exitCode, 1);
     } finally {

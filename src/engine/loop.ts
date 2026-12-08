@@ -72,6 +72,7 @@ import {
   type QualityCause,
   type QualitySample,
 } from "./quality-cause.js";
+import { startServices, type ServiceRuntime } from "./services.ts";
 import {
   failureTypeForHealKey,
   HealExhaustedError,
@@ -95,6 +96,8 @@ export type LoopDeps = {
   pageStartedAtMs?: number | null;
   invariantsMarkdown?: string;
   cwd?: string;
+  /** Override for tests. Default starts pack services around deliver and sweep. */
+  serviceRuntime?: Partial<ServiceRuntime>;
   maxQualityPolls?: number;
   /** Tracker project name. Limits intake and loads the sibling snapshot. */
   project?: string | null;
@@ -4514,7 +4517,31 @@ async function intakeScope(deps: LoopDeps, ticket: Ticket): Promise<IntakeCandid
   return { id: ticket.identifier, repos: recordedLandRepos(deps, ticket) };
 }
 
+/**
+ * Run `run` with the pack's services up. They start before the first ticket,
+ * stay warm, and stop when it ends, whatever it returned.
+ */
+async function withServices<T>(deps: LoopDeps, run: () => Promise<T>): Promise<T> {
+  const specs = deps.pack.services ?? [];
+  if (specs.length === 0) return run();
+  const running = await startServices(specs, {
+    cwd: deps.cwd ?? process.cwd(),
+    env: commandEnvironmentFor(deps, true),
+    runtime: deps.serviceRuntime,
+  });
+  for (const name of running.started) noteEngine(deps, `started service ${name}`);
+  try {
+    return await run();
+  } finally {
+    await running.stop();
+  }
+}
+
 export async function sweep(deps: LoopDeps): Promise<TicketResult[]> {
+  return withServices(deps, () => sweepTickets(deps));
+}
+
+async function sweepTickets(deps: LoopDeps): Promise<TicketResult[]> {
   await probeConfiguredCredentials(deps);
   if (!deps.pageControl) deps.pageControl = { stop: false, healed: [] };
   const settled = new Set<string>();
@@ -4675,6 +4702,17 @@ export async function auditEligibility(
 }
 
 export async function deliver(
+  deps: LoopDeps,
+  identifier: string,
+  opts?: { until?: "ground" },
+): Promise<TicketResult> {
+  // Grounding verifies nothing, so it has no use for the services verification needs.
+  return opts?.until
+    ? deliverTicket(deps, identifier, opts)
+    : withServices(deps, () => deliverTicket(deps, identifier, opts));
+}
+
+async function deliverTicket(
   deps: LoopDeps,
   identifier: string,
   opts?: { until?: "ground" },

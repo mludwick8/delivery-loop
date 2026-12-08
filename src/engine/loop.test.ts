@@ -727,6 +727,84 @@ describe("loop", () => {
     assert.equal(needsNextPage(results), true);
   });
 
+  describe("services", () => {
+    function withDatabase() {
+      const env = harness(BUILDABLE);
+      const events: string[] = [];
+      let up = false;
+      env.deps.pack = {
+        ...env.deps.pack,
+        services: [{ name: "db", check: { host: "127.0.0.1", port: 5432 }, start: "start-db" }],
+      };
+      env.deps.serviceRuntime = {
+        open: async () => up,
+        logDirectory: () => "/tmp",
+        wait: async () => undefined,
+        spawn: (command) => {
+          events.push(`start:${command}`);
+          up = true;
+          return { pid: 7, once: () => undefined };
+        },
+        stop: () => {
+          events.push("stop");
+        },
+      };
+      return { env, events };
+    }
+
+    it("brings services up before the first ticket of a sweep and stops them when it ends", async () => {
+      const { env, events } = withDatabase();
+      env.deps.tracker.listIntake = async () => {
+        events.push("intake");
+        return [];
+      };
+      await sweep(env.deps);
+      assert.deepEqual(events, ["start:start-db", "intake", "stop"]);
+    });
+
+    it("does the same around a delivered ticket, and stops them even when the run fails", async () => {
+      const { env, events } = withDatabase();
+      env.deps.tracker.get = async () => {
+        events.push("get");
+        throw new Error("tracker unavailable");
+      };
+      await assert.rejects(deliver(env.deps, "API-1"), /tracker unavailable/);
+      assert.deepEqual(events, ["start:start-db", "get", "stop"]);
+    });
+
+    it("fails the run before any ticket when a service cannot start, and runs nothing", async () => {
+      const { env, events } = withDatabase();
+      env.deps.serviceRuntime = {
+        ...env.deps.serviceRuntime,
+        spawn: () => ({ pid: 8, once: (_event, listener) => void listener() }),
+        open: async () => false,
+      };
+      env.deps.tracker.listIntake = async () => {
+        events.push("intake");
+        return [];
+      };
+      await assert.rejects(sweep(env.deps), /service db exited before it came up/);
+      assert.equal(events.includes("intake"), false, "no ticket work happened");
+    });
+
+    it("leaves a run without services, and a grounding-only run, alone", async () => {
+      const plain = harness(BUILDABLE);
+      plain.deps.serviceRuntime = {
+        spawn: () => {
+          throw new Error("must not start anything");
+        },
+      };
+      plain.deps.tracker.listIntake = async () => [];
+      await sweep(plain.deps);
+      const { env, events } = withDatabase();
+      env.deps.tracker.get = async () => {
+        throw new Error("stop here");
+      };
+      await assert.rejects(deliver(env.deps, "API-1", { until: "ground" }), /stop here/);
+      assert.deepEqual(events, [], "grounding verifies nothing, so it starts no service");
+    });
+  });
+
   it("probes configured credentials once at the start of a sweep", async () => {
     const env = harness(BUILDABLE);
     let probes = 0;

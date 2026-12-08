@@ -2293,6 +2293,213 @@ describe("loop", () => {
     assert.equal(env.state(), pack.status.complete);
   });
 
+  it("blocks a stage on a failed preflight without promoting or spending a heal attempt", async () => {
+    const env = harness(BUILDABLE);
+    let heals = 0;
+    env.deps.ownerHeal = async () => {
+      heals += 1;
+      return '{"heal":"wait"}';
+    };
+    env.deps.pack = {
+      ...pack,
+      promotionStages: [{
+        id: "deliver-stage",
+        target: "opaque-target",
+        authorization: "deliver",
+        preflightCommand: "preflight",
+        promoteCommand: "promote",
+        repos: ["api"],
+        verifyCommand: "verify",
+      }],
+    };
+    const events: string[] = [];
+    env.deps.runPackCommand = (command, _cwd, stdin) => {
+      events.push(command);
+      const input = JSON.parse(stdin) as { phase?: string };
+      return command === "preflight"
+        ? { status: 1, stdout: "", stderr: "browser login expired" }
+        : { status: 0, stdout: input.phase ?? "" };
+    };
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "blocked");
+    assert.equal(result.reasonCode, "prerequisite");
+    assert.match(result.detail, /preflight failed: .*browser login expired/);
+    assert.deepEqual(events, ["preflight"]);
+    assert.equal(heals, 0);
+    assert.equal(env.deliveryState().markers.filter((marker) => marker.kind === "owner-heal").length, 0);
+  });
+
+  it("runs a passing preflight before promotion", async () => {
+    const env = harness(BUILDABLE);
+    env.deps.pack = {
+      ...pack,
+      promotionStages: [{
+        id: "deliver-stage",
+        target: "opaque-target",
+        authorization: "deliver",
+        preflightCommand: "preflight",
+        promoteCommand: "promote",
+        repos: ["api"],
+        verifyCommand: "verify",
+      }],
+    };
+    const events: string[] = [];
+    env.deps.runPackCommand = (command, _cwd, stdin) => {
+      events.push(command);
+      const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
+      if (command === "verify") {
+        return { status: 0, stdout: receiptFor({ stageId: input.stageId, target: input.target, criteriaRevision: input.criteriaRevision ?? "", deployed: input.landedShas ?? [] }) };
+      }
+      return { status: 0, stdout: "" };
+    };
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "landed");
+    assert.deepEqual(events, ["preflight", "promote", "verify"]);
+  });
+
+  it("prepares a stage fixture before verification and cleans it up after", async () => {
+    const env = harness(BUILDABLE);
+    const stage: PromotionStage = {
+      id: "deliver-stage",
+      target: "opaque-target",
+      authorization: "deliver",
+      promoteCommand: "promote",
+      repos: ["api"],
+      verifyCommand: "verify",
+      fixtureCommand: "fixture",
+    };
+    env.deps.pack = { ...pack, promotionStages: [stage] };
+    const events: string[] = [];
+    env.deps.runPackCommand = (command, _cwd, stdin) => {
+      const input = JSON.parse(stdin) as { phase?: string; fixture?: unknown; stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
+      if (command === "fixture") {
+        events.push(`fixture:${input.phase}:${JSON.stringify(input.fixture ?? null)}`);
+        return { status: 0, stdout: input.phase === "prepare" ? '{"rows":2}' : "" };
+      }
+      if (command === "verify") {
+        events.push(`verify:${JSON.stringify(input.fixture ?? null)}`);
+        return { status: 0, stdout: receiptFor({ stageId: input.stageId, target: input.target, criteriaRevision: input.criteriaRevision ?? "", deployed: input.landedShas ?? [] }) };
+      }
+      return { status: 0, stdout: "" };
+    };
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "landed");
+    assert.deepEqual(events, ['fixture:prepare:null', 'verify:{"rows":2}', 'fixture:cleanup:{"rows":2}']);
+  });
+
+  it("runs stage hooks as real processes: preflight, fixture prepare, verify, fixture cleanup", async () => {
+    const root = mkdtempSync(join(tmpdir(), "dl-stage-process-"));
+    try {
+      writeFileSync(join(root, "stage.mjs"), [
+        'import { appendFileSync, existsSync } from "node:fs";',
+        'let text = "";',
+        'for await (const chunk of process.stdin) text += chunk;',
+        'const input = JSON.parse(text);',
+        'const role = process.argv[2];',
+        'const phase = input.phase ?? role;',
+        'appendFileSync("trail.log", `${phase}:${JSON.stringify(input.fixture ?? null)}\\n`);',
+        'if (role === "fixture" && phase === "prepare") process.stdout.write(JSON.stringify({ rows: 3 }));',
+        'if (role === "verify") {',
+        '  if (!existsSync("fail-verify")) process.stdout.write(JSON.stringify({ stageId: input.stageId, target: input.target, outcome: "passed", reason: "", criteriaRevision: input.criteriaRevision, deployed: input.landedShas, criteria: input.criteria.map((row) => ({ id: row.id, outcome: "verified", evidence: ["ok"] })) }));',
+        '  else process.exit(1);',
+        '}',
+      ].join("\n"));
+      const stage: PromotionStage = {
+        id: "deliver-stage",
+        target: "opaque-target",
+        authorization: "deliver",
+        preflightCommand: "node stage.mjs preflight",
+        promoteCommand: "node stage.mjs promote",
+        fixtureCommand: "node stage.mjs fixture",
+        verifyCommand: "node stage.mjs verify",
+        repos: ["api"],
+      };
+      const run = async (failVerify: boolean) => {
+        rmSync(join(root, "trail.log"), { force: true });
+        if (failVerify) writeFileSync(join(root, "fail-verify"), "");
+        else rmSync(join(root, "fail-verify"), { force: true });
+        const env = harness(BUILDABLE);
+        env.deps.cwd = root;
+        env.deps.ownerHeal = async () => '{"heal":"wait"}';
+        env.deps.pack = { ...pack, agent: { url: pack.repos[0]!.url, trunk: "main" }, promotionStages: [stage] };
+        const result = await runTicket(env.deps, ticket());
+        const trail = existsSync(join(root, "trail.log")) ? readFileSync(join(root, "trail.log"), "utf8").trim().split("\n") : [];
+        return { result, trail };
+      };
+      const passed = await run(false);
+      assert.equal(passed.result.outcome, "landed");
+      assert.deepEqual(passed.trail, ["preflight:null", "promote:null", "prepare:null", 'verify:{"rows":3}', 'cleanup:{"rows":3}']);
+      const failed = await run(true);
+      assert.notEqual(failed.result.outcome, "landed");
+      assert.deepEqual(failed.trail.slice(0, 5), ["preflight:null", "promote:null", "prepare:null", 'verify:{"rows":3}', 'cleanup:{"rows":3}']);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("cleans up a stage fixture when verification fails and skips verification when prepare fails", async () => {
+    const stage: PromotionStage = {
+      id: "deliver-stage",
+      target: "opaque-target",
+      authorization: "deliver",
+      promoteCommand: "promote",
+      repos: ["api"],
+      verifyCommand: "verify",
+      fixtureCommand: "fixture",
+    };
+    const failed = harness(BUILDABLE);
+    failed.deps.ownerHeal = async () => '{"heal":"wait"}';
+    failed.deps.pack = { ...pack, promotionStages: [stage] };
+    const failedEvents: string[] = [];
+    failed.deps.runPackCommand = (command, _cwd, stdin) => {
+      const input = JSON.parse(stdin) as { phase?: string };
+      failedEvents.push(command === "fixture" ? `fixture:${input.phase}` : command);
+      return { status: command === "verify" ? 1 : 0, stdout: "" };
+    };
+    assert.notEqual((await runTicket(failed.deps, ticket())).outcome, "landed");
+    assert.ok(failedEvents.includes("verify"));
+    assert.deepEqual(failedEvents.filter((event) => event.startsWith("fixture")).slice(0, 2), ["fixture:prepare", "fixture:cleanup"]);
+
+    const unprepared = harness(BUILDABLE);
+    unprepared.deps.ownerHeal = async () => '{"heal":"wait"}';
+    unprepared.deps.pack = { ...pack, promotionStages: [stage] };
+    const unpreparedEvents: string[] = [];
+    unprepared.deps.runPackCommand = (command) => {
+      unpreparedEvents.push(command);
+      return { status: command === "fixture" ? 1 : 0, stdout: "" };
+    };
+    assert.notEqual((await runTicket(unprepared.deps, ticket())).outcome, "landed");
+    assert.ok(!unpreparedEvents.includes("verify"));
+  });
+
+  it("fails a stage whose fixture cleanup fails even when verification passed", async () => {
+    const env = harness(BUILDABLE);
+    env.deps.ownerHeal = async () => '{"heal":"wait"}';
+    env.deps.pack = {
+      ...pack,
+      promotionStages: [{
+        id: "deliver-stage",
+        target: "opaque-target",
+        authorization: "deliver",
+        promoteCommand: "promote",
+        repos: ["api"],
+        verifyCommand: "verify",
+        fixtureCommand: "fixture",
+      }],
+    };
+    env.deps.runPackCommand = (command, _cwd, stdin) => {
+      const input = JSON.parse(stdin) as { phase?: string; stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
+      if (command === "fixture") return { status: input.phase === "cleanup" ? 1 : 0, stdout: "" };
+      if (command === "verify") {
+        return { status: 0, stdout: receiptFor({ stageId: input.stageId, target: input.target, criteriaRevision: input.criteriaRevision ?? "", deployed: input.landedShas ?? [] }) };
+      }
+      return { status: 0, stdout: "" };
+    };
+    const result = await runTicket(env.deps, ticket());
+    assert.notEqual(result.outcome, "landed");
+    assert.match(result.detail, /fixture cleanup failed/);
+  });
+
   it("does not run a later delivery stage after a blocked receipt", async () => {
     const env = harness(BUILDABLE);
     env.deps.ownerHeal = async () => '{"heal":"wait"}';

@@ -11,7 +11,7 @@ import { ensureAwsSession } from "./aws-session.ts";
 import { assertReferencedCredentials, stageAskpassEnv, stageGitPassword } from "./credentials.ts";
 import { noteMint } from "./credential-log.ts";
 import { parseTypedStageOutcome, transientReason, transientWaitMs, type StageCommandResult } from "./step-outcome.ts";
-import { githubRepoFromUrl, type CompareStatus, type ConnectorEnvironment, type DeliveryState, type DesignCheckProbe, type FetchLike, type ForgeAdapter, type ListedPull, type LinearProgramTracker, type RuntimeConnector, type StageVerificationReceipt, type Ticket, type TrackerAdapter, type WorkerAdapter, type WorkerPhase, type WorkerResult, type WorkerRuntimeContract, type WorkerStart } from "../adapters/types.js";
+import { githubRepoFromUrl, type CompareStatus, type ConnectorEnvironment, type DeliveryState, type DesignCheckProbe, type FetchLike, type ForgeAdapter, type JsonValue, type ListedPull, type LinearProgramTracker, type RuntimeConnector, type StageVerificationReceipt, type Ticket, type TrackerAdapter, type WorkerAdapter, type WorkerPhase, type WorkerResult, type WorkerRuntimeContract, type WorkerStart } from "../adapters/types.js";
 import { agentHome, holdStatus, repoByName, unblockingStates, workerKeyNames, type ProjectPack, type PromotionStage, type RepoSpec } from "../schema/pack.js";
 import {
   designRepairText,
@@ -1762,7 +1762,7 @@ async function runWithTransient<T extends { status: number | null; output: strin
 
 
 type StageProblem = {
-  outcome: "blocked" | "parked" | "failed" | "broken" | "waiting" | "needs-step";
+  outcome: "blocked" | "parked" | "failed" | "broken" | "waiting" | "needs-step" | "prerequisite";
   stage: PromotionStage;
   reason: string;
   evidence: string[];
@@ -1810,7 +1810,19 @@ export type StageVerifyInput = {
   landedShas: { repo: string; sha: string }[];
   criteria: AcceptanceCriterion[];
   releaseSet: Record<string, string>;
+  /** What the stage's fixture prepare command printed, when it printed JSON. */
+  fixture?: JsonValue;
 };
+
+function parseFixtureHandle(stdout: string): JsonValue | undefined {
+  const text = stdout.trim();
+  if (!text) return undefined;
+  try {
+    return JSON.parse(text) as JsonValue;
+  } catch {
+    return undefined;
+  }
+}
 
 function releaseSetFrom(rows: readonly { repo: string; sha: string }[]): Record<string, string> {
   const set: Record<string, string> = {};
@@ -2009,6 +2021,7 @@ function stageRunFrom(problems: StageProblem[]): StageRun {
   const rank: Record<StageProblem["outcome"], number> = {
     broken: 0,
     failed: 1,
+    prerequisite: 1.5,
     blocked: 2,
     waiting: 3,
     "needs-step": 4,
@@ -2130,7 +2143,7 @@ async function blockTimedOutStage(
   deps: LoopDeps,
   ticket: Ticket,
   stage: PromotionStage,
-  kind: "promote" | "verify" | "continue",
+  kind: "promote" | "verify" | "continue" | "fixture",
   timeoutMs: number,
   landedHere: { repo: string; sha: string }[],
   criteria: readonly AcceptanceCriterion[],
@@ -2208,6 +2221,23 @@ async function runOneStage(
   const commandTimeout = continuing ? stage.continue?.timeoutMs : stage.promote?.timeoutMs;
   if (!command) return { outcome: "failed", stage, reason: `stage ${stage.id} has no continueCommand`, evidence: [] };
   const releaseSet = options.releaseSet ?? releaseSetFrom(landedHere);
+  if (stage.preflightCommand) {
+    const checked = await runStageCommand(deps, stage.preflightCommand, repos[0]!.spec!, {
+      phase: "preflight",
+      ticketId: ticket.identifier,
+      stageId: stage.id,
+      target: stage.target,
+      criteriaRevision: ticket.criteriaRevision,
+      landedShas: landedHere,
+      releaseSet,
+    }, stage.preflight?.timeoutMs);
+    if (checked.timedOut || checked.failed) {
+      const reason = checked.timedOut
+        ? `preflight timed out after ${stage.preflight!.timeoutMs}ms`
+        : `preflight failed: ${checked.failed}`;
+      return { outcome: "prerequisite", stage, reason, evidence: [] };
+    }
+  }
   if (authorization === "ship") {
     const planRepo = repos[0]!;
     const planSha = scoped.find((item) => item.repo === planRepo.name)!.sha;
@@ -2268,7 +2298,33 @@ async function runOneStage(
     releaseSet,
     ...(selectionIds(options.selection) ? { selection: selectionIds(options.selection) } : {}),
   };
-  const verified = await runStageCommand(deps, stage.verifyCommand, verifyRepo, verifyInput, stage.verify?.timeoutMs);
+  let fixture: JsonValue | undefined;
+  if (stage.fixtureCommand) {
+    const prepared = await runStageCommand(deps, stage.fixtureCommand, verifyRepo, { ...verifyInput, phase: "prepare" }, stage.fixture?.timeoutMs);
+    if (prepared.timedOut) return blockTimedOutStage(deps, ticket, stage, "fixture", stage.fixture!.timeoutMs, landedHere, expected);
+    if (prepared.failed) return { outcome: "failed", stage, reason: `fixture prepare failed: ${prepared.failed}`, evidence: [] };
+    fixture = parseFixtureHandle(prepared.stdout);
+  }
+  const verified = await runStageCommand(
+    deps,
+    stage.verifyCommand,
+    verifyRepo,
+    fixture === undefined ? verifyInput : { ...verifyInput, fixture },
+    stage.verify?.timeoutMs,
+  );
+  if (stage.fixtureCommand) {
+    const cleaned = await runStageCommand(
+      deps,
+      stage.fixtureCommand,
+      verifyRepo,
+      { ...verifyInput, phase: "cleanup", ...(fixture === undefined ? {} : { fixture }) },
+      stage.fixture?.timeoutMs,
+    );
+    if (cleaned.timedOut) {
+      return { outcome: "failed", stage, reason: `fixture cleanup timed out after ${stage.fixture!.timeoutMs}ms`, evidence: [] };
+    }
+    if (cleaned.failed) return { outcome: "failed", stage, reason: `fixture cleanup failed: ${cleaned.failed}`, evidence: [] };
+  }
   if (verified.timedOut) return blockTimedOutStage(deps, ticket, stage, "verify", stage.verify!.timeoutMs, landedHere, expected);
   if (authorization === "ship" && verified.outcome && verified.outcome.outcome !== "passed" && verified.outcome.outcome !== "transient") {
     return finishTypedShipOutcome(deps, ticket, stage, verified.outcome, landedHere, expected);
@@ -3084,14 +3140,16 @@ async function settleTrunk(
   }
   if (order) {
   let stages = await runPromotionStages(deps, ticket, "deliver", candidates, order.criteria);
-  // Read a failed delivery stage again before editing its owner. A timeout already spent its budget.
-  if (stages.outcome !== "complete" && stages.problems.every((problem) => problem.timedOut !== true)) {
+  // Read a failed delivery stage again before editing its owner. A timeout or
+  // missing prerequisite already spent its budget or is not an owner defect.
+  if (stages.outcome !== "complete" && stages.problems.every((problem) => problem.timedOut !== true && problem.outcome !== "prerequisite")) {
     stages = await runPromotionStages(deps, ticket, "deliver", candidates, order.criteria);
   }
   if (stages.outcome !== "complete") {
     await writeMarker(deps, ticket, "land-resume", JSON.stringify({ kind: "wait", hold, rows: candidates, declared, receipt: carried } satisfies LandResume));
     let resumed = false;
     for (const problem of stages.problems) {
+      if (problem.outcome === "prerequisite") continue;
       const signature = shipNoSignature(problem.reason) || problem.reason;
       const verdict = await applyOwnerHeal(deps, ticket, `heal:promote:${problem.stage.id}:${signature}`, stageProblemText(problem));
       if (verdict === "edit") resumed = true;
@@ -3105,6 +3163,9 @@ async function settleTrunk(
         outcome: "land-blocked",
         detail: "The procedure owner was edited. The next page resumes this branch.",
       };
+    }
+    if (stages.outcome === "prerequisite") {
+      return { identifier: ticket.identifier, outcome: "blocked", detail: `stage ${stages.stage.id} needs its prerequisite: ${stages.reason}`, reasonCode: "prerequisite" };
     }
     if (stages.outcome === "failed") {
       return { identifier: ticket.identifier, outcome: "quality-failed", detail: `stage ${stages.stage.id}: ${stages.reason}` };

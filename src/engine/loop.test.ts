@@ -640,6 +640,34 @@ describe("loop", () => {
     assert.equal(prompts.some((prompt) => prompt.includes("Design check returned no")), false);
   });
 
+  it("resolves a dirty pull request instead of healing a missing quality run", async () => {
+    const env = harness(BUILDABLE);
+    env.deps.sleep = async () => {};
+    env.deps.qualityNoRunMs = 0;
+    let moved = false;
+    env.deps.lookupHead = () => (moved ? "def" : "abc");
+    const prompts: string[] = [];
+    const start = env.deps.worker.start.bind(env.deps.worker);
+    env.deps.worker.start = async (input) => {
+      prompts.push(input.prompt);
+      if (input.prompt.includes("Resolve the merge conflict")) moved = true;
+      return start(input);
+    };
+    env.deps.forge.quality = async (input) =>
+      input.headSha === "def"
+        ? { state: "success", detail: "quality success" }
+        : { state: "pending", detail: "no Actions runs yet for abc1234" };
+    env.deps.forge.mergeability = async () =>
+      moved
+        ? { state: "clean", headSha: "def" }
+        : { state: "conflict", headSha: "abc" };
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "landed");
+    assert.equal(env.merged(), true);
+    assert.equal(prompts.some((prompt) => prompt.includes("Resolve the merge conflict")), true);
+    assert.equal(prompts.some((prompt) => prompt.includes("Quality returned no")), false);
+  });
+
   it("resumes a conflict on the next page when this page's budget is spent", async () => {
     const env = harness(BUILDABLE);
     env.deps.ciFixMax = 1;

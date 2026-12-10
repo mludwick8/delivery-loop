@@ -4258,10 +4258,9 @@ async function landPull(
       continue;
     }
     const design = await readDesignCheck(deps, ticket, current);
-    // A dirty pull request never schedules pull_request workflows, so a missing
-    // UI check is the conflict, not a failed design token run.
-    let conflictHidesDesign = false;
-    if (design?.state === "missing") {
+    // GitHub does not run pull_request workflows while the pull request conflicts.
+    let conflictHidesChecks = false;
+    if (qualityRunUnscheduled(quality.detail) || design?.state === "missing") {
       const peek = await deps.forge.mergeability({
         repoUrl: current.repo.url,
         number: current.number,
@@ -4271,9 +4270,9 @@ async function landPull(
         current = { ...current, headSha: peekHead };
         continue;
       }
-      conflictHidesDesign = peek.state === "conflict";
+      conflictHidesChecks = peek.state === "conflict";
     }
-    if (design && design.state !== "success" && !conflictHidesDesign) {
+    if (design && design.state !== "success" && !conflictHidesChecks) {
       const designKey = `heal:quality:${current.repo.name}:design-${design.state}`;
       if (!rechecked.has(designKey)) {
         rechecked.add(designKey);
@@ -4300,14 +4299,14 @@ async function landPull(
         continue;
       }
     }
-    if ((quality.state === "pending" || quality.state === "unscheduled") && !conflictHidesDesign) {
+    if ((quality.state === "pending" || quality.state === "unscheduled") && !conflictHidesChecks) {
       const pendingKey = `reread:${quality.state}:${shipNoSignature(quality.detail) || quality.state}`;
       if (!rechecked.has(pendingKey)) {
         rechecked.add(pendingKey);
         continue;
       }
     }
-    if (!conflictHidesDesign) {
+    if (!conflictHidesChecks) {
       const early = await explainQuality(deps, ticket, current, quality);
       if (early) return early;
     }

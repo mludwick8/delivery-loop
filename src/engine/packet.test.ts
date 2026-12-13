@@ -30,6 +30,7 @@ import {
   priorRequestBlocksBuild,
   parkStateForVerdict,
   foreignRingJoin,
+  joinedEvidenceNote,
   readHandoff,
   verdictForGround,
   type HandoffDraft,
@@ -323,6 +324,11 @@ describe("journey evidence", () => {
       }),
       "Canceled",
     );
+    const note = joinedEvidenceNote("QUI-1901", "Payment failed", "stripe:in_1 stack", text);
+    assert.match(note, /^Evidence kept from QUI-1901\./);
+    assert.match(note, /Payment failed/);
+    assert.match(note, /stripe:in_1 stack/);
+    assert.match(note, /\*\*RING join:\*\* QUI-1900/);
   });
 
   it("parks on the install hold name and stops when that name is missing", () => {

@@ -546,6 +546,11 @@ export function verdictForGround(identifier: string, text: string): Verdict | nu
   return parseVerdict(text);
 }
 
+/** Plain text. An audit heading is removed by the install janitor. */
+export function joinedEvidenceNote(identifier: string, title: string, body: string, handoff: string): string {
+  return [`Evidence kept from ${identifier.trim()}.`, "", title.trim(), "", body.trim(), "", publishedHandoff(handoff).trim()].join("\n");
+}
+
 export function parseWorkOrder(text: string): WorkOrder | null {
   return readHandoff(text)?.workOrder ?? null;
 }

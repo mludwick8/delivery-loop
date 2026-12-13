@@ -927,6 +927,40 @@ describe("loop", () => {
     assert.deepEqual(again.map((row) => row.outcome), ["verdict"]);
   });
 
+  it("copies a duplicate card onto the owner before canceling it", async () => {
+    const env = harness(handoffText((draft) => { draft.ringJoin = "QUI-1900"; }));
+    const notes: { id: string; body: string }[] = [];
+    env.deps.tracker.comment = async (id, body) => {
+      notes.push({ id, body });
+      env.comments.push(body);
+    };
+    const card = ticket({ title: "Payment failed", body: "stripe:in_1 stack" });
+    const result = await runTicket(env.deps, card);
+    assert.equal(result.detail, "DUPLICATE");
+    assert.equal(env.state(), "Canceled");
+    const kept = notes.filter((row) => row.id === "QUI-1900");
+    assert.equal(kept.length, 1);
+    assert.match(kept[0]?.body ?? "", /^Evidence kept from API-1\./);
+    assert.match(kept[0]?.body ?? "", /stripe:in_1 stack/);
+    assert.match(kept[0]?.body ?? "", /Payment failed/);
+    env.deps.tracker.get = async (id) => ticket({
+      identifier: id,
+      comments: notes.filter((row) => row.id === id).map((row) => ({ body: row.body })),
+    });
+    await runTicket(env.deps, card);
+    assert.equal(notes.filter((row) => row.id === "QUI-1900").length, 1);
+  });
+
+  it("leaves the duplicate open when the owner note fails", async () => {
+    const env = harness(handoffText((draft) => { draft.ringJoin = "QUI-1900"; }));
+    env.deps.tracker.comment = async (id, body) => {
+      if (id === "QUI-1900") throw new Error("linear down");
+      env.comments.push(body);
+    };
+    await assert.rejects(() => runTicket(env.deps, ticket()), /linear down/);
+    assert.equal(env.state(), "Todo");
+  });
+
   it("puts universal conduct ahead of the install build doc", async () => {
     const root = mkdtempSync(join(tmpdir(), "delivery-loop-"));
     writeFileSync(join(root, "build.md"), "INSTALL BUILD DOC");

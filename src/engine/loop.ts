@@ -60,6 +60,8 @@ import {
   parseJourneyEvidence,
   parseJourneyProofs,
   publishedHandoff,
+  foreignRingJoin,
+  joinedEvidenceNote,
   parseStructuredJourneyProof,
   parseOutsideGrant,
   parsePriorRequest,
@@ -263,6 +265,14 @@ async function readDeliveryState(deps: LoopDeps, ticket: Ticket): Promise<Delive
   if (changed) await deps.tracker.stateStore.writeDeliveryState(ticket.identifier, state);
   states.set(ticket.identifier, state);
   return state;
+}
+
+async function keepJoinedEvidence(deps: LoopDeps, ticket: Ticket, ownerId: string, handoff: string): Promise<void> {
+  const owner = await deps.tracker.get(ownerId);
+  const note = joinedEvidenceNote(ticket.identifier, ticket.title, ticket.body, handoff);
+  const marker = note.split("\n", 1)[0] ?? "";
+  if (owner.comments.some((comment) => comment.body.includes(marker))) return;
+  await deps.tracker.comment(ownerId, note);
 }
 
 async function diagnosisAnswerHeld(deps: LoopDeps, ticket: Ticket): Promise<boolean> {
@@ -1316,6 +1326,8 @@ async function runHeldTicket(
           ground.text,
         );
       }
+      const owner = verdict === "DUPLICATE" ? foreignRingJoin(ground.text, ticket.identifier) : null;
+      if (owner) await keepJoinedEvidence(deps, ticket, owner, ground.text);
       if (parked) await deps.tracker.setState(ticket.identifier, parked, ticket.criteriaRevision);
     }
     return {

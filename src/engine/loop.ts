@@ -47,6 +47,10 @@ import {
 import { confirmLandBranches, lookupRemoteHead, renderBranch } from "./land-branches.js";
 import {
   citedCommitShas,
+  diagnosisSettled,
+  INTAKE_ANSWER_KIND,
+  intakeAnswerBody,
+  intakeAnswerCurrent,
   invariantExists,
   investigationBlocksBuild,
   journeyEvidenceBlocksBuild,
@@ -241,15 +245,30 @@ async function readDeliveryState(deps: LoopDeps, ticket: Ticket): Promise<Delive
     }
   }
   const staleWorkOrder = Boolean(workOrder && savedRevision !== ticket.criteriaRevision);
-  const markers = staleWorkOrder
-    ? stored.markers.filter((marker) => !["work-order", "land-resume", "land-pulls", "landed-commits", "proof-receipt", "active-promotion-stage"].includes(marker.kind))
+  const intakeAnswer = stored.markers.find((marker) => marker.kind === INTAKE_ANSWER_KIND);
+  const staleIntake = Boolean(intakeAnswer && !intakeAnswerCurrent(intakeAnswer.body, ticket.criteriaRevision));
+  const dropKinds = new Set<string>();
+  if (staleWorkOrder) {
+    for (const kind of ["work-order", "land-resume", "land-pulls", "landed-commits", "proof-receipt", "active-promotion-stage"]) {
+      dropKinds.add(kind);
+    }
+  }
+  if (staleIntake) dropKinds.add(INTAKE_ANSWER_KIND);
+  const markers = dropKinds.size > 0
+    ? stored.markers.filter((marker) => !dropKinds.has(marker.kind))
     : stored.markers;
   const stageReceipts = stored.stageReceipts.filter((receipt) => receipt.criteriaRevision === ticket.criteriaRevision);
-  const changed = staleWorkOrder || stageReceipts.length !== stored.stageReceipts.length;
+  const changed = staleWorkOrder || staleIntake || stageReceipts.length !== stored.stageReceipts.length;
   const state: DeliveryState = changed ? { ...stored, markers, stageReceipts } : stored;
   if (changed) await deps.tracker.stateStore.writeDeliveryState(ticket.identifier, state);
   states.set(ticket.identifier, state);
   return state;
+}
+
+async function diagnosisAnswerHeld(deps: LoopDeps, ticket: Ticket): Promise<boolean> {
+  const state = await readDeliveryState(deps, ticket);
+  const marker = state.markers.find((item) => item.kind === INTAKE_ANSWER_KIND);
+  return Boolean(marker && intakeAnswerCurrent(marker.body, ticket.criteriaRevision));
 }
 
 async function writeDeliveryState(deps: LoopDeps, ticket: Ticket, state: DeliveryState): Promise<void> {
@@ -310,6 +329,7 @@ export type TicketResult = {
     | "skipped-graph"
     | "skipped-lease"
     | "skipped-page"
+    | "skipped-settled"
     | "verdict"
     | "missing-connector"
     | "missing-credential"
@@ -1250,6 +1270,9 @@ async function runHeldTicket(
       `**Verdict:** ${verdict ?? "MISSING"}\n\n${publishedHandoff(ground.text)}`,
     );
     if (verdict) {
+      if (diagnosisSettled(ground.text)) {
+        await writeMarker(deps, ticket, INTAKE_ANSWER_KIND, intakeAnswerBody(ticket.criteriaRevision));
+      }
       const commits =
         verdict === "ALREADY SHIPPED"
           ? trunkTicketCommits(deps, ticket.identifier, ground.text)
@@ -4876,6 +4899,10 @@ async function sweepTickets(deps: LoopDeps): Promise<TicketResult[]> {
       blocked.add(result.identifier);
       return;
     }
+    if (result.outcome === "skipped-settled") {
+      settled.add(result.identifier);
+      return;
+    }
     settled.add(result.identifier);
     if (result.outcome === "landed" || result.outcome === "verdict") {
       blocked.clear();
@@ -4948,6 +4975,16 @@ async function sweepTickets(deps: LoopDeps): Promise<TicketResult[]> {
             identifier: ticket.identifier,
             outcome: "skipped-graph",
             detail: graph.reasons.join("; "),
+          };
+          noteDone(deps, result);
+          settle(result, moved);
+          continue;
+        }
+        if (await diagnosisAnswerHeld(deps, ticket)) {
+          const result: TicketResult = {
+            identifier: ticket.identifier,
+            outcome: "skipped-settled",
+            detail: "diagnosis-queried",
           };
           noteDone(deps, result);
           settle(result, moved);

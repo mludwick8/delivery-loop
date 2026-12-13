@@ -23,6 +23,9 @@ import {
   parseWorkOrder,
   publishedHandoff,
   citesQuery,
+  diagnosisSettled,
+  intakeAnswerBody,
+  intakeAnswerCurrent,
   investigationBlocksBuild,
   priorRequestBlocksBuild,
   parkStateForVerdict,
@@ -452,6 +455,24 @@ describe("work order", () => {
     assert.equal(invariantExists("# none\n", "billing/commission-resolution", root, headings), true);
     assert.equal(invariantExists("# none\n", "billing/other", root, headings), false);
     assert.equal(invariantExists("# none\n", "billing/commission-resolution", root, []), false);
+  });
+
+  it("treats a queried diagnosis as a finished answer for this criteria revision", () => {
+    const queried = handoff((draft) => {
+      draft.verdict = "NEEDS DIAGNOSIS";
+      draft.evidence = "queried";
+    });
+    const unread = handoff((draft) => {
+      draft.verdict = "NEEDS DIAGNOSIS";
+      draft.evidence = null;
+    });
+    assert.equal(diagnosisSettled(queried), true);
+    assert.equal(diagnosisSettled(unread), false);
+    assert.equal(diagnosisSettled(handoff()), false);
+    const revision = "a".repeat(64);
+    const body = intakeAnswerBody(revision);
+    assert.equal(intakeAnswerCurrent(body, revision), true);
+    assert.equal(intakeAnswerCurrent(body, "b".repeat(64)), false);
   });
 });
 

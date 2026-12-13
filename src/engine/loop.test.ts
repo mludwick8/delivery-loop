@@ -867,6 +867,66 @@ describe("loop", () => {
     assert.ok(reads >= 2);
   });
 
+  it("does not start another sweep worker after a queried diagnosis", async () => {
+    const env = harness(handoffText((draft) => {
+      draft.verdict = "NEEDS DIAGNOSIS";
+      draft.evidence = "queried";
+    }));
+    let starts = 0;
+    const start = env.deps.worker.start.bind(env.deps.worker);
+    env.deps.worker.start = async (input) => {
+      starts += 1;
+      return start(input);
+    };
+    const first = await sweep(env.deps);
+    assert.deepEqual(first.map((row) => row.outcome), ["verdict"]);
+    assert.equal(starts, 1);
+    assert.equal(env.comments.length, 1);
+    const second = await sweep(env.deps);
+    assert.deepEqual(second.map((row) => `${row.outcome}:${row.detail}`), ["skipped-settled:diagnosis-queried"]);
+    assert.equal(starts, 1);
+    assert.equal(env.comments.length, 1);
+    const delivered = await runTicket(env.deps, ticket());
+    assert.equal(delivered.outcome, "verdict");
+    assert.equal(starts, 2);
+  });
+
+  it("starts the sweep again when the diagnosis did not read a live system", async () => {
+    const env = harness(handoffText((draft) => {
+      draft.verdict = "NEEDS DIAGNOSIS";
+      draft.evidence = null;
+    }));
+    let starts = 0;
+    const start = env.deps.worker.start.bind(env.deps.worker);
+    env.deps.worker.start = async (input) => {
+      starts += 1;
+      return start(input);
+    };
+    await sweep(env.deps);
+    await sweep(env.deps);
+    assert.equal(starts, 2);
+  });
+
+  it("starts the sweep again when the ticket text changes after a queried diagnosis", async () => {
+    const env = harness(handoffText((draft) => {
+      draft.verdict = "NEEDS DIAGNOSIS";
+      draft.evidence = "queried";
+    }));
+    let starts = 0;
+    const start = env.deps.worker.start.bind(env.deps.worker);
+    env.deps.worker.start = async (input) => {
+      starts += 1;
+      return start(input);
+    };
+    await sweep(env.deps);
+    const revision = "b".repeat(64);
+    env.deps.tracker.listIntake = async () => [ticket({ criteriaRevision: revision })];
+    env.deps.tracker.get = async (id) => ticket({ identifier: id, criteriaRevision: revision });
+    const again = await sweep(env.deps);
+    assert.equal(starts, 2);
+    assert.deepEqual(again.map((row) => row.outcome), ["verdict"]);
+  });
+
   it("puts universal conduct ahead of the install build doc", async () => {
     const root = mkdtempSync(join(tmpdir(), "delivery-loop-"));
     writeFileSync(join(root, "build.md"), "INSTALL BUILD DOC");

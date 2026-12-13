@@ -597,6 +597,33 @@ export function citesQuery(text: string): boolean {
   return readHandoff(text)?.evidence === "queried";
 }
 
+export const INTAKE_ANSWER_KIND = "intake-answer";
+
+/**
+ * A queried diagnosis is a finished answer. A missing read is an unfinished attempt.
+ * The sweep uses that split so a disagreement does not start another worker.
+ */
+export function diagnosisSettled(text: string): boolean {
+  const handoff = readHandoff(text);
+  return handoff?.verdict === "NEEDS DIAGNOSIS" && handoff.evidence === "queried";
+}
+
+export function intakeAnswerBody(criteriaRevision: string): string {
+  return JSON.stringify({ criteriaRevision, kind: "diagnosis-queried" });
+}
+
+export function intakeAnswerCurrent(body: string, criteriaRevision: string): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return false;
+  }
+  if (parsed === null || typeof parsed !== "object") return false;
+  const row = parsed as { criteriaRevision?: unknown; kind?: unknown };
+  return row.criteriaRevision === criteriaRevision && row.kind === "diagnosis-queried";
+}
+
 /**
  * Why a BUILDABLE handoff that read a live system must not build.
  * A query with no killed alternative, or with `none` / `not-applicable`, stays in intake.

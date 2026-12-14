@@ -238,7 +238,8 @@ export type JiraConfig = {
 /** Where a worker receipt is written. Absent and `none` drop it. */
 export type TraceConfig =
   | { kind: "none" }
-  | { kind: "http"; urlEnv: string };
+  | { kind: "http"; urlEnv: string }
+  | { kind: "s3"; bucketEnv: string };
 
 export type ProjectPack = {
   schemaVersion: 2;
@@ -557,10 +558,12 @@ export function loadPack(path: string): ProjectPack {
   return raw;
 }
 
+const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
 function loadTrace(value: unknown, path: string): TraceConfig {
   if (value === undefined || value === null) return { kind: "none" };
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(`${path} trace.kind is none or http`);
+    throw new Error(`${path} trace.kind is none, http, or s3`);
   }
   const record = value as Record<string, unknown>;
   const keys = Object.keys(record).sort().join(",");
@@ -568,13 +571,17 @@ function loadTrace(value: unknown, path: string): TraceConfig {
     if (keys !== "kind") throw new Error(`${path} trace none has no other fields`);
     return { kind: "none" };
   }
-  if (record.kind !== "http") throw new Error(`${path} trace.kind is none or http`);
-  if (keys !== "kind,urlEnv") throw new Error(`${path} trace http names urlEnv`);
-  const urlEnv = typeof record.urlEnv === "string" ? record.urlEnv.trim() : "";
-  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(urlEnv)) {
-    throw new Error(`${path} trace.urlEnv must name an environment variable`);
+  if (record.kind === "http") {
+    if (keys !== "kind,urlEnv") throw new Error(`${path} trace http names urlEnv`);
+    const urlEnv = typeof record.urlEnv === "string" ? record.urlEnv.trim() : "";
+    if (!ENV_NAME.test(urlEnv)) throw new Error(`${path} trace.urlEnv must name an environment variable`);
+    return { kind: "http", urlEnv };
   }
-  return { kind: "http", urlEnv };
+  if (record.kind !== "s3") throw new Error(`${path} trace.kind is none, http, or s3`);
+  if (keys !== "bucketEnv,kind") throw new Error(`${path} trace s3 names bucketEnv`);
+  const bucketEnv = typeof record.bucketEnv === "string" ? record.bucketEnv.trim() : "";
+  if (!ENV_NAME.test(bucketEnv)) throw new Error(`${path} trace.bucketEnv must name an environment variable`);
+  return { kind: "s3", bucketEnv };
 }
 
 function loadContractEdges(

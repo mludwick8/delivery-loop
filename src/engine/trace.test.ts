@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 
 import { workerResultFromStatusBody } from "../adapters/workers.ts";
-import { buildRunObservation, engineRef, recordTrace, traceSink } from "./trace.ts";
+import { buildRunObservation, engineRef, receiptObjectKey, recordTrace, traceSink } from "./trace.ts";
 
 describe("worker receipt", () => {
   it("keeps vendor ids from the status file and leaves the worker text out", () => {
@@ -74,6 +74,44 @@ describe("worker receipt", () => {
     const failing = traceSink({ kind: "http", urlEnv: "DELIVERY_LOOP_TRACE_URL" }, {
       DELIVERY_LOOP_TRACE_URL: "https://trace.example/receipts",
     }, async () => new Response(null, { status: 500 }));
+    await recordTrace(failing, observation);
+  });
+
+  it("puts one object per run and drops the receipt when the bucket name is empty", async () => {
+    const puts: { bucket: string; key: string; body: string }[] = [];
+    const observation = buildRunObservation({
+      install: "https://github.com/acme/workspace",
+      ticket: "QUI-1",
+      phase: "heal",
+      runId: "run-1",
+      status: "finished",
+      heal: { key: "heal:quality:api:red", choice: "unchanged", counted: false, cause: "quality failure", owner: "api/src/owner.ts", ownerChange: "comment-only" },
+    });
+    assert.equal(receiptObjectKey(observation), "receipts/QUI-1/heal/run-1.json");
+    const sink = traceSink(
+      { kind: "s3", bucketEnv: "DELIVERY_LOOP_TRACE_BUCKET" },
+      { DELIVERY_LOOP_TRACE_BUCKET: "qws-delivery-receipts" },
+      fetch,
+      async (input) => { puts.push(input); },
+    );
+    await recordTrace(sink, observation);
+    assert.equal(puts.length, 1);
+    assert.equal(puts[0]?.bucket, "qws-delivery-receipts");
+    assert.equal(puts[0]?.key, "receipts/QUI-1/heal/run-1.json");
+    assert.equal(JSON.parse(puts[0]?.body ?? "{}").heal.counted, false);
+    const empty = traceSink(
+      { kind: "s3", bucketEnv: "DELIVERY_LOOP_TRACE_BUCKET" },
+      {},
+      fetch,
+      async () => { throw new Error("should not put"); },
+    );
+    await recordTrace(empty, observation);
+    const failing = traceSink(
+      { kind: "s3", bucketEnv: "DELIVERY_LOOP_TRACE_BUCKET" },
+      { DELIVERY_LOOP_TRACE_BUCKET: "qws-delivery-receipts" },
+      fetch,
+      async () => { throw new Error("put failed"); },
+    );
     await recordTrace(failing, observation);
   });
 });

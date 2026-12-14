@@ -136,7 +136,7 @@ heal:
 
 A ground, build, fix, or heal worker writes one receipt after it reaches `finished` or `failed`. The receipt carries the ticket, the phase, the engine ref, the delivery run id, the status, the head and branches when the worker reported them, and `vendor` plus `vendorRunId` when the status file includes them. A run id that already matches `bc-…` is stored as vendor `cursor`. A heal receipt also carries the heal key, the choice, the cause and owner for an edit, the owner-change kind, and `counted`. `counted` is true only when the edit changed the existing owner file. The worker text is not copied onto the receipt.
 
-`trace.kind` `none`, or an absent `trace`, drops the receipt. `trace.kind` `http` posts the JSON to the URL in `trace.urlEnv`. An empty variable drops it. A failed post does not move the ticket, and the URL is not printed. The ticket loop does not read the receipt. The `owner-heal` marker remains the memory the next page uses. The Actions run event written by `scripts/run-event.sh` stays the record of that job.
+`trace.kind` `none`, or an absent `trace`, drops the receipt. `trace.kind` `http` posts the JSON to the URL in `trace.urlEnv`. `trace.kind` `s3` puts the same JSON at `receipts/<ticket>/<phase>/<run-id>.json` in the bucket named by `trace.bucketEnv`. An empty variable drops it. A failed write does not move the ticket, and the URL and the bucket name are not printed. The ticket loop does not read the receipt. The `owner-heal` marker remains the memory the next page uses. The Actions run event written by `scripts/run-event.sh` stays the record of that job.
 
 ## What a client adds
 

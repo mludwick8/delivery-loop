@@ -1774,6 +1774,34 @@ describe("loop", () => {
     assert.equal(starts, 1);
   });
 
+  it("retries a leased ticket in the same sweep after the holder releases it", async () => {
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
+    let held = true;
+    env.deps.githubRunActive = () => held;
+    env.deps.sleep = async () => {
+      held = false;
+    };
+    const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
+      ...env.deliveryState(),
+      markers: [{
+        kind: "delivery-lease",
+        body: JSON.stringify({ schemaVersion: 2, expiresAt: future, ghaRunId: "42", cursorAgentId: null, cursorRunId: "run-9", cursorPhase: "ground" }),
+        createdAt: new Date(0).toISOString(),
+      }],
+    });
+    let starts = 0;
+    const start = env.deps.worker.start.bind(env.deps.worker);
+    env.deps.worker.start = async (input) => {
+      starts += 1;
+      return start(input);
+    };
+    const results = await sweep(env.deps);
+    assert.equal(starts, 1);
+    assert.deepEqual(results.map((row) => row.outcome), ["verdict"]);
+    assert.equal(needsNextPage(results), false);
+  });
+
   it("rejoins its own live run's worker instead of treating the lease as foreign", async () => {
     const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     const previousRun = process.env.GITHUB_RUN_ID;

@@ -34,6 +34,7 @@ import {
   landingShaNeedsRebuild,
   machineLabelsToClearOnTerminal,
   pageBudgetRemainingMs,
+  PIPELINE_LEASE_POLL_MS,
   qualityRunUnscheduled,
   QUALITY_NO_RUN_MS,
   shouldStealDeliveryLease,
@@ -4599,6 +4600,7 @@ export function needsNextPage(results: readonly { outcome: string }[]): boolean 
       result.outcome === "land-blocked" ||
       result.outcome === "ship-blocked" ||
       result.outcome === "skipped-page" ||
+      result.outcome === "skipped-lease" ||
       result.outcome === "worker-running" ||
       result.outcome === "journey-missing",
   );
@@ -4672,8 +4674,14 @@ async function sweepTickets(deps: LoopDeps): Promise<TicketResult[]> {
   const inFlight = new Map<string, Promise<TicketResult>>();
   const scopeById = new Map<string, IntakeCandidate>();
   const edges = deps.pack.contractEdges ?? [];
+  const leaseNext = new Map<string, number>();
 
   const settle = (result: TicketResult, moved: { value: boolean }): void => {
+    if (result.outcome === "skipped-lease") {
+      deliveryStateCache.get(deps)?.delete(result.identifier);
+      leaseNext.set(result.identifier, (deps.nowMs ?? Date.now()) + PIPELINE_LEASE_POLL_MS);
+      return;
+    }
     results.push(result);
     if (result.outcome === "skipped-graph" || result.outcome === "blocked") {
       blocked.add(result.identifier);
@@ -4739,6 +4747,8 @@ async function sweepTickets(deps: LoopDeps): Promise<TicketResult[]> {
       }
       const ready: Ticket[] = [];
       for (const ticket of waiting) {
+        const leaseDue = leaseNext.get(ticket.identifier);
+        if (leaseDue !== undefined && (deps.nowMs ?? Date.now()) < leaseDue) continue;
         const graph = evaluateGraphReady(
           ticket.identifier,
           ticket.blockedBy,
@@ -4761,6 +4771,36 @@ async function sweepTickets(deps: LoopDeps): Promise<TicketResult[]> {
       const starts = selectIntakeStarts(candidates, flying, edges);
       if (starts.length === 0) {
         if (inFlight.size === 0) {
+          const nowMs = deps.nowMs ?? Date.now();
+          const deferred = waiting.filter((ticket) => {
+            const due = leaseNext.get(ticket.identifier);
+            return due !== undefined && due > nowMs;
+          });
+          if (deferred.length > 0) {
+            const remainingMs = pageBudgetRemainingMs({
+              nowMs,
+              startedAtMs: deps.pageStartedAtMs ?? null,
+            });
+            if (shouldStopForPageReserve({ remainingMs })) {
+              for (const ticket of deferred) {
+                const result: TicketResult = {
+                  identifier: ticket.identifier,
+                  outcome: "skipped-lease",
+                  detail: "lease held",
+                };
+                noteDone(deps, result);
+                results.push(result);
+              }
+              return results;
+            }
+            const wait = Math.min(
+              ...deferred.map((ticket) => (leaseNext.get(ticket.identifier) ?? nowMs) - nowMs),
+            );
+            const sleep = deps.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
+            await sleep(Math.max(0, wait));
+            for (const ticket of deferred) leaseNext.delete(ticket.identifier);
+            continue;
+          }
           idle = true;
           break;
         }

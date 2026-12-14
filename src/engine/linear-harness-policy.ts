@@ -655,9 +655,10 @@ export type PipelineLeaseDecision =
   | { action: "timeout"; waitedMs: number; expiresAt: number | null };
 
 /**
- * `/deliver` (pipeline) waits on a live lease instead of SKIPPED.
- * Sweep/ground/build stay fail-fast so one leased ticket cannot stall a wave.
  * A configured completion status while waiting means the other run finished.
+ * `runTicket` returns skipped-lease on the first look so a sweep does not hold
+ * a wave slot. The sweep retries that ticket on `PIPELINE_LEASE_POLL_MS` after
+ * the other ready tickets, and a page that stops on skipped-lease continues.
  */
 export function decidePipelineLeaseAction(input: {
   stateName?: string | null;

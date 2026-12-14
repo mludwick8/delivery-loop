@@ -18,7 +18,7 @@ delivery-loop update
 
 Use `delivery-loop audit` for a read-only eligibility review, `delivery-loop deliver <id>` for one ticket, and `delivery-loop sweep` for an explicitly dispatched intake run. `delivery-loop ship <id>` runs ship-authorized stages; `delivery-loop ship continue` resumes the active ship stage; `delivery-loop ship sweep` runs due ship retries. See the [v1-to-v2 migration guide](conduct/methodology/MIGRATION-V1-TO-V2.md) before upgrading a v1 client; v2 has no v1 pack or run-state compatibility path.
 
-Optional run events are written by `scripts/run-event.sh` and posted only when `DELIVERY_LOOP_EVENT_URL` is set. Credential logs record the slot, endpoint class, and status, never tokens, headers, or request URLs.
+A worker receipt is written after each ground, build, fix, or heal worker finishes. `trace.kind: none` drops it. `trace.kind: http` posts it to the URL named by `trace.urlEnv`. The ticket loop does not read it. Optional run events are written by `scripts/run-event.sh` and posted only when `DELIVERY_LOOP_EVENT_URL` is set. Credential logs record the slot, endpoint class, and status, never tokens, headers, or request URLs.
 
 ## Connector model
 

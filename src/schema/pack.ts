@@ -235,6 +235,11 @@ export type JiraConfig = {
   approvalFieldId: string;
 };
 
+/** Where a worker receipt is written. Absent and `none` drop it. */
+export type TraceConfig =
+  | { kind: "none" }
+  | { kind: "http"; urlEnv: string };
+
 export type ProjectPack = {
   schemaVersion: 2;
   tracker: TrackerKind;
@@ -401,6 +406,8 @@ export type ProjectPack = {
     maxAttempts?: number;
     caps?: Record<string, number>;
   };
+  /** Worker receipt sink. Absent drops the receipt. */
+  trace?: TraceConfig;
 };
 
 export function defaultStatus(): { intake: string } {
@@ -545,8 +552,29 @@ export function loadPack(path: string): ProjectPack {
   raw.workerModel = loadWorkerModel(raw.workerModel, path);
   raw.workerHttp = loadWorkerHttp(raw.workerHttp, raw.worker, path);
   raw.transient = loadTransient(raw.transient, path);
+  raw.trace = loadTrace(raw.trace, path);
   raw.contractEdges = loadContractEdges(raw.contractEdges, path, raw.repos);
   return raw;
+}
+
+function loadTrace(value: unknown, path: string): TraceConfig {
+  if (value === undefined || value === null) return { kind: "none" };
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`${path} trace.kind is none or http`);
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).sort().join(",");
+  if (record.kind === "none") {
+    if (keys !== "kind") throw new Error(`${path} trace none has no other fields`);
+    return { kind: "none" };
+  }
+  if (record.kind !== "http") throw new Error(`${path} trace.kind is none or http`);
+  if (keys !== "kind,urlEnv") throw new Error(`${path} trace http names urlEnv`);
+  const urlEnv = typeof record.urlEnv === "string" ? record.urlEnv.trim() : "";
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(urlEnv)) {
+    throw new Error(`${path} trace.urlEnv must name an environment variable`);
+  }
+  return { kind: "http", urlEnv };
 }
 
 function loadContractEdges(

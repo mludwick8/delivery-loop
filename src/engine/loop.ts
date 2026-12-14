@@ -84,6 +84,7 @@ import {
   type OwnerHealOutcome,
   type OwnerRepairCandidate,
 } from "./stall.js";
+import { buildRunObservation, recordTrace, traceSink, type RunObservation, type TraceSink } from "./trace.js";
 
 export type LoopDeps = {
   pack: ProjectPack;
@@ -146,6 +147,8 @@ export type LoopDeps = {
     criteriaRevision: string;
     reason: string;
   }) => Promise<string | undefined>;
+  /** Override for tests. Default comes from `pack.trace` and drops the receipt when that is `none`. */
+  trace?: TraceSink;
   /** Runs `qualityCommand` when `check` is `command`. Default runs it in the checkout. */
   runCommand?: (
     command: string,
@@ -900,6 +903,66 @@ function trunkTicketCommits(
   return rows;
 }
 
+function traceOf(deps: LoopDeps): TraceSink {
+  return deps.trace ?? traceSink(deps.pack.trace, process.env);
+}
+
+async function observeWorker(
+  deps: LoopDeps,
+  input: {
+    ticket: string;
+    phase: string;
+    runId: string;
+    result?: WorkerResult;
+    status?: "finished" | "failed";
+    heal?: RunObservation["heal"];
+  },
+): Promise<void> {
+  const status = input.result?.status === "finished" || input.result?.status === "failed"
+    ? input.result.status
+    : input.status;
+  if (status !== "finished" && status !== "failed") return;
+  await recordTrace(traceOf(deps), buildRunObservation({
+    install: agentHome(deps.pack).url,
+    ticket: input.ticket,
+    phase: input.phase,
+    runId: input.runId,
+    status,
+    result: input.result,
+    heal: input.heal,
+  }));
+}
+
+async function finishWorker(
+  deps: LoopDeps,
+  ticket: Ticket,
+  phase: string,
+  runId: string,
+  record: "always" | "failure",
+): Promise<WorkerResult> {
+  let joined: WorkerResult;
+  try {
+    joined = await deps.worker.join(runId, {
+      criteriaRevision: ticket.criteriaRevision,
+      identifier: ticket.identifier,
+    });
+  } catch (error) {
+    await observeWorker(deps, { ticket: ticket.identifier, phase, runId, status: "failed" });
+    throw new WorkerUncertainError(
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+  if (joined.status === "failed") {
+    await observeWorker(deps, { ticket: ticket.identifier, phase, runId, result: joined });
+    if (joined.failure === "uncertain") throw new WorkerUncertainError(joined.text);
+    throw new Error(joined.text || "worker failed");
+  }
+  if (record === "always") {
+    await observeWorker(deps, { ticket: ticket.identifier, phase, runId, result: joined });
+  }
+  return joined;
+}
+
 function policyError(reason: string): PolicyResult {
   return { outcome: "policy-error", reasonCode: "policy-error", reason };
 }
@@ -1104,12 +1167,21 @@ async function executeTicket(deps: LoopDeps, ticket: Ticket): Promise<TicketResu
         criteriaRevision: ticket.criteriaRevision,
         identifier: ticket.identifier,
       });
+      if (joined.status === "finished" || joined.status === "failed") {
+        await observeWorker(deps, {
+          ticket: ticket.identifier,
+          phase: lease.cursorPhase ?? "ground",
+          runId: lease.cursorRunId,
+          result: joined,
+        });
+      }
       if (joined.status === "running") {
         return { identifier: ticket.identifier, outcome: "worker-running", detail: lease.cursorRunId };
       }
       if (joined.status === "finished" && joined.text.trim() && journeyProofReceiptState(deps, ticket)?.attempted) {
         await rememberJourneyReceipt(deps, ticket, joined.text);
       }
+    }
     }
   }
   await writeMarker(deps, ticket, "delivery-lease", leaseMarkerBody(now, "ground", "pending"));
@@ -1143,7 +1215,7 @@ async function runHeldTicket(
       repoUrl: home.url,
       baseRef: home.trunk,
     });
-    ground = await finishWorker(deps.worker, started.runId, ticket);
+    ground = await finishWorker(deps, ticket, "ground", started.runId, "always");
     if (ground.status === "running") {
       return {
         identifier: ticket.identifier,
@@ -1400,7 +1472,7 @@ async function runHeldTicket(
         repoUrl: home.url,
         baseRef: home.trunk,
       });
-      built = await finishWorker(deps.worker, started.runId, ticket);
+      built = await finishWorker(deps, ticket, "build", started.runId, "always");
       if (built.status === "running") {
         return {
           identifier: ticket.identifier,
@@ -3705,6 +3777,8 @@ async function applyOwnerHeal(
   }
   const base = pending?.base ?? lookup(home.url, home.trunk);
   let outcome: OwnerHealOutcome;
+  let healRunId = "heal";
+  let joined: WorkerResult | undefined;
   try {
     if (pending) {
       outcome = ownerHealOutcome({ verdict: "edit", candidate: pending.candidate }, home.url);
@@ -3725,10 +3799,16 @@ async function applyOwnerHeal(
               baseRef: home.trunk,
               phase: "owner-heal",
             });
-            const finished = await finishWorker(deps.worker, started.runId, ticket);
+            healRunId = started.runId;
+            const finished = await finishWorker(deps, ticket, "owner-heal", started.runId, "failure");
             if (finished.status === "running") throw new Error("Owner worker has not finished");
             return finished;
           })();
+      if (response && typeof response === "object" && "status" in response) {
+        joined = response as WorkerResult;
+        const reportedRunId = (response as { runId?: unknown }).runId;
+        if (typeof reportedRunId === "string" && reportedRunId) healRunId = reportedRunId;
+      }
       outcome = ownerHealOutcome(response, home.url);
       if (outcome.verdict === "edit") {
         if (!base || !/^[a-f0-9]{40}$/.test(base)) {
@@ -3748,10 +3828,32 @@ async function applyOwnerHeal(
       }
     }
   } catch {
+    await observeWorker(deps, {
+      ticket: ticket.identifier,
+      phase: "heal",
+      runId: healRunId,
+      result: joined,
+      status: "finished",
+      heal: { key, choice: "unparsed", counted: false, ...(reason.trim() ? { cause: reason.trim().slice(0, 200) } : {}) },
+    });
     if (!deps.pageControl) deps.pageControl = { stop: false, healed: [] };
     deps.pageControl.stop = true;
     return "unparsed";
   }
+  await observeWorker(deps, {
+    ticket: ticket.identifier,
+    phase: "heal",
+    runId: healRunId,
+    result: joined,
+    status: "finished",
+    heal: {
+      key,
+      choice: outcome.verdict,
+      counted: outcome.verdict === "edit",
+      ...(reason.trim() ? { cause: reason.trim().slice(0, 200) } : {}),
+      ...(outcome.verdict === "edit" ? { owner: outcome.candidate.branch } : {}),
+    },
+  });
   if (outcome.verdict === "edit") {
     if (!base || !/^[a-f0-9]{40}$/.test(base)) {
       throw new Error("Owner trunk identity is unavailable");
@@ -3988,7 +4090,7 @@ async function spendFix(
       repoUrl: home.url,
       baseRef: home.trunk,
     });
-    text = (await finishWorker(deps.worker, started.runId, ticket)).text;
+    text = (await finishWorker(deps, ticket, "fix", started.runId, "always")).text;
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
     const paused = pauseLand(

@@ -13,6 +13,7 @@ import { handoffText, type HandoffDraft, type JourneyProof } from "./packet.ts";
 import { gitAskpassPath } from "./credentials.ts";
 import { auditEligibility, candidateFetchEnvironment, ciFixLimit, deliver, deliveryExitCode, formatTicketProgress, repoCheckoutDir, runTicket, ship, shipSweep, sortByPack, sweep, needsNextPage, stageCommandFailure, type LoopDeps, type StageVerifyInput } from "./loop.ts";
 import { classifyQualityCause } from "./quality-cause.ts";
+import type { RunObservation } from "./trace.ts";
 
 const pack: ProjectPack = {
   schemaVersion: 2,
@@ -973,6 +974,72 @@ describe("loop", () => {
     assert.equal(result.outcome, "landed");
     assert.equal(n, 3);
     assert.equal(needsNextPage([result]), false);
+  });
+
+  it("records a worker receipt without the worker text", async () => {
+    const seen: RunObservation[] = [];
+    const env = harness("no handoff here");
+    env.deps.trace = { async record(observation) { seen.push(observation); } };
+    env.deps.worker.join = async () => ({
+      status: "finished",
+      branch: "delivery/api-1",
+      head: "abc",
+      vendor: "cursor",
+      vendorRunId: "bc-01a267e5-f7b5-7250-8b14-f0bc9dcbd337",
+      text: "secret worker text that must stay off the receipt",
+    });
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "verdict");
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]?.phase, "ground");
+    assert.equal(seen[0]?.ticket, "API-1");
+    assert.equal(seen[0]?.vendorRunId, "bc-01a267e5-f7b5-7250-8b14-f0bc9dcbd337");
+    assert.equal(JSON.stringify(seen[0]).includes("secret worker text"), false);
+  });
+
+  it("keeps the ticket moving when the receipt sink throws", async () => {
+    const env = harness("no handoff here");
+    env.deps.trace = { async record() { throw new Error("sink down"); } };
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "verdict");
+  });
+
+  it("records a heal edit with the cause, the owner, and that the file changed", async () => {
+    const seen: RunObservation[] = [];
+    const env = harness(BUILDABLE, { quality: "failure" });
+    env.deps.trace = { async record(observation) { seen.push(observation); } };
+    env.deps.ciFixMax = 1;
+    env.deps.pack = { ...pack, branchTemplate: "cursor/{issue}-{repo}" };
+    env.deps.lookupHead = (_url, branch) => (branch === "cursor/api-1-api" ? "abc1234" : null);
+    env.deps.worker.join = async () => ({
+      status: "finished",
+      branch: "cursor/api-1-api",
+      head: "abc",
+      vendor: "cursor",
+      vendorRunId: "bc-01a267e5-f7b5-7250-8b14-f0bc9dcbd337",
+      text: "",
+    });
+    const start = env.deps.worker.start.bind(env.deps.worker);
+    env.deps.worker.start = async (input) => {
+      const started = await start(input);
+      env.deps.worker.join = async () => ({
+        status: "finished",
+        branch: "cursor/api-1-api",
+        head: "abc",
+        vendor: "cursor",
+        vendorRunId: "bc-01a267e5-f7b5-7250-8b14-f0bc9dcbd337",
+        text: input.prompt.includes("Fix that owner") ? quotedEdit(input.prompt) : BUILDABLE,
+      });
+      return started;
+    };
+    const result = await runTicket(env.deps, ticket());
+    const heal = seen.find((observation) => observation.phase === "heal");
+    assert.equal(result.outcome, "land-blocked");
+    assert.equal(heal?.heal?.counted, true);
+    assert.equal(heal?.heal?.owner, "api/src/owner.ts");
+    assert.equal(heal?.heal?.ownerChange, "changed");
+    assert.equal((heal?.heal?.cause ?? "").length > 11, true);
+    assert.equal(JSON.stringify(heal).includes("Fix that owner"), false);
   });
 
   it("hands a still-pending quality check to the next page", async () => {

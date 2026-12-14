@@ -253,6 +253,10 @@ export type WorkerResult = {
   branches?: { repoUrl: string; branch: string }[];
   /** The model the run actually used, when the worker reports it. */
   model?: string;
+  /** Worker-reported vendor, such as `cursor`. Absent when the status file omits it. */
+  vendor?: string;
+  /** Vendor run id, such as a Cursor `bc-` id. Absent when the status file omits it. */
+  vendorRunId?: string;
   text: string;
 };
 

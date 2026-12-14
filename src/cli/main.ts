@@ -606,8 +606,7 @@ function dispatchOrRun(mode: string, argv: string[]): void {
       const worker = workerFor(pack, side?.tokens, side?.forge);
       const started = await worker.start(input);
       const joined = await worker.join(started.runId);
-      if (joined.status === "failed") throw new Error(joined.text || "owner edit failed");
-      return joined.text;
+      return { ...joined, runId: started.runId };
     };
     const run = action === "sweep"
       ? shipSweep(deps)

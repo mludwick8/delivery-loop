@@ -258,6 +258,8 @@ function statusOf(error: unknown): number | undefined {
 export function workerResultFromStatusBody(body: unknown): WorkerResult | null {
   const record = resultRecord(body);
   if (!record || typeof record.status !== "string") return null;
+  const vendor = typeof record.vendor === "string" ? record.vendor : undefined;
+  const vendorRunId = typeof record.vendorRunId === "string" ? record.vendorRunId : undefined;
   return {
     status: record.status as WorkerResult["status"],
     ...(record.failure === "terminal" || record.failure === "uncertain" ? { failure: record.failure } : {}),
@@ -265,6 +267,8 @@ export function workerResultFromStatusBody(body: unknown): WorkerResult | null {
     head: typeof record.head === "string" ? record.head : undefined,
     branches: parseBranches(record.branches),
     ...(typeof record.model === "string" && record.model.trim() ? { model: record.model.trim() } : {}),
+    ...(vendor ? { vendor } : {}),
+    ...(vendorRunId ? { vendorRunId } : {}),
     text: typeof record.text === "string" ? record.text : "",
   };
 }

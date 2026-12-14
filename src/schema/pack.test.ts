@@ -40,6 +40,12 @@ describe("pack requirements", () => {
     assert.throws(() => loadPack(write(base.replace("promotionStages: []\n", ""))), /promotionStages/);
     assert.throws(() => loadPack(write(base.replace("  complete: Dev Complete\n", ""))), /status.complete/);
     assert.deepEqual(loadPack(write(base)).eligibility, { mode: "none" });
+    assert.deepEqual(loadPack(write(base)).trace, { kind: "none" });
+    const http = `${base}trace:\n  kind: http\n  urlEnv: DELIVERY_LOOP_TRACE_URL\n`;
+    assert.deepEqual(loadPack(write(http)).trace, { kind: "http", urlEnv: "DELIVERY_LOOP_TRACE_URL" });
+    assert.throws(() => loadPack(write(`${base}trace:\n  kind: file\n`)), /trace.kind/);
+    assert.throws(() => loadPack(write(`${base}trace:\n  kind: http\n  urlEnv: not a name\n`)), /trace.urlEnv/);
+    assert.throws(() => loadPack(write(`${base}trace:\n  kind: none\n  urlEnv: DELIVERY_LOOP_TRACE_URL\n`)), /trace none/);
     const commandPack = loadPack(write(base.replace("mode: none", "mode: command\n  command: node scripts/policy.mjs")));
     assert.deepEqual(commandPack.eligibility, { mode: "command", command: "node scripts/policy.mjs" });
     assert.throws(() => loadPack(write(base.replace("mode: none", "mode: command"))), /eligibility/);

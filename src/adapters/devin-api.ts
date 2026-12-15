@@ -312,8 +312,9 @@ export function devinApi(input: {
     /** One numbered repair message per operation; a lost response is never replayed. */
     async sendRepairOnce(input: { operationId: string; binding: string; message: string; attempt: number; maxAttempts: number;
       journal: ReturnType<typeof workerJournal>; assertReady: () => Promise<void> }): Promise<{ sent: boolean }> {
+      // The v3 message endpoint accepts 1-2083 characters; bound before reserving.
       if (!/^[A-Za-z0-9_-]{1,90}$/.test(input.operationId) || !input.message.trim() ||
-          Buffer.byteLength(input.message) > 64 * 1024 || !Number.isInteger(input.maxAttempts) ||
+          [...input.message].length > 2083 || !Number.isInteger(input.maxAttempts) ||
           input.maxAttempts < 1 || input.maxAttempts > 3 || !Number.isInteger(input.attempt) ||
           input.attempt < 1 || input.attempt > input.maxAttempts || typeof input.assertReady !== "function") {
         throw new Error("Invalid Devin repair request");

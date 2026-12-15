@@ -814,3 +814,49 @@ it("reuses a journaled end_turn finalization after restart", async () => {
     assert.equal(accepted, 2);
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
+
+it("repairs a rejected candidate once and accepts the changed output", async () => {
+  const directory = realpathSync(mkdtempSync(join(tmpdir(), "devin-repair-")));
+  let repairs = 0;
+  const acceptances: string[] = [];
+  const api = devinApi({ baseUrl: "https://devin.example", organization: "org-1", token: "test", timeoutMs: 1000,
+    fetch: async (url, init) => {
+      if ((init?.method ?? "GET") === "POST" && String(url).endsWith("/messages")) {
+        repairs++;
+        assert.deepEqual(JSON.parse(String(init?.body)).message, "fix the failing check");
+        return Response.json({ session_id: "session-1", status: "running", status_detail: "working",
+          child_session_ids: [], security_profile: { selection: "profile", profile_id: "p" },
+          acus_consumed: 0.1, structured_output: { text: "candidate" } });
+      }
+      return Response.json({ session_id: "session-1", status: "running", status_detail: "finished",
+        child_session_ids: [], security_profile: { selection: "profile", profile_id: "p" },
+        acus_consumed: 0.1, structured_output: { text: "candidate", repair: repairs } });
+    } });
+  const input = { prompt: "build", repoUrl: "https://github.com/acme/repo", baseRef: "main", phase: "build" as const,
+    criteriaRevision: "r1", identifier: "TEST-1", onDispatch: async () => {} };
+  const deadline = Date.now() + 60_000;
+  const make = () => devinWorker({ api, journal: workerJournal(directory), newId: () => "op-1",
+    maxRuntimeMs: 120_000, maxCandidateRepairs: 1, ...finality(() => ({ text: "candidate" })),
+    prepare: async () => ({ request: { prompt: input.prompt, repo: "acme/repo", profileId: "p", maxAcu: 1, schema: {} },
+      binding: { repoUrl: input.repoUrl, baseRef: input.baseRef, baseSha: "a".repeat(40),
+        revision: input.criteriaRevision, identifier: input.identifier, phase: input.phase,
+        actor: "runner", deadline, profileId: "p", providerRepo: "acme/repo", maxAcu: 1, maxRuntimeMs: 120_000 } }),
+    accept: async ({ session }) => {
+      acceptances.push(JSON.stringify(session.structuredOutput));
+      if (acceptances.length === 1)
+        return { status: "failed", failure: "repair", text: "Candidate quality failed with exit 2.",
+          repair: "fix the failing check" };
+      return { status: "finished", text: "accepted" };
+    } });
+  try {
+    const run = await make().start(input);
+    const context = { criteriaRevision: input.criteriaRevision, identifier: input.identifier };
+    const first = await make().join(run.runId, context);
+    assert.equal(first.status, "running");
+    assert.equal(repairs, 1);
+    const second = await make().join(run.runId, context);
+    assert.equal(second.status, "finished");
+    assert.equal(acceptances.length, 2);
+    assert.notEqual(acceptances[0], acceptances[1], "the repaired output is a new acceptance");
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});

@@ -106,12 +106,33 @@ function runnerFor(turns: TurnsOption): DevinTurnRunner {
   throw new Error("Devin worker requires a native turn runner");
 }
 
+/**
+ * A candidate the client verified and rejected for a repairable reason, with the
+ * bounded instruction the session needs. The client never runs the repair; the
+ * adapter owns the session conversation and the journal.
+ */
+export type CandidateRepair = {
+  status: "failed";
+  failure: "repair";
+  text: string;
+  repair: string;
+};
+
+type CandidateAcceptance = WorkerResult | CandidateRepair;
+
+const REPAIR_MESSAGE_MAX_CHARS = 2083;
+
+function repairMessage(value: string): string {
+  if (typeof value !== "string" || !value.trim()) throw new Error("Devin repair instruction required");
+  return [...value.trim()].slice(0, REPAIR_MESSAGE_MAX_CHARS).join("");
+}
+
 /** Transport adapter. The client owns admission and independent result validation. */
 export function devinWorker(options: {
   api: ReturnType<typeof devinApi>;
   journal: ReturnType<typeof workerJournal>;
   prepare(input: WorkerStart, operationId: string): Promise<{ request: DevinCreateRequest; binding: Binding }>;
-  accept(input: { operationId: string; binding: Binding; session: DevinSession }): Promise<WorkerResult>;
+  accept(input: { operationId: string; binding: Binding; session: DevinSession }): Promise<CandidateAcceptance>;
   /** Read-only revalidation of the original candidate, current policy and proof before reuse. */
   recoverAccepted?(input: { operationId: string; binding: Binding; session: DevinSession; receipt: WorkerReceipt }): Promise<WorkerResult>;
   /** Native ACP turn transport used to obtain explicit end_turn finality. */
@@ -119,12 +140,31 @@ export function devinWorker(options: {
   /** Finality-only prompt. Its text and any required structured-output call are ignored. */
   finalize: FinalizeOption;
   maxRuntimeMs: number;
+  /** Bounded repair turns for a rejected candidate. Zero keeps the terminal behaviour. */
+  maxCandidateRepairs?: number;
+  /** Client readiness check before a repair message is sent. */
+  repairReady?: () => Promise<void>;
   nowMs?: () => number;
   newId?: () => string;
 }): WorkerAdapter {
   if (!Number.isSafeInteger(options.maxRuntimeMs) || options.maxRuntimeMs <= 0 || options.maxRuntimeMs > DELIVERY_LEASE_TTL_MS) {
     throw new Error("Devin worker runtime must fit within the delivery lease");
   }
+  const maxCandidateRepairs = options.maxCandidateRepairs ?? 0;
+  if (!Number.isInteger(maxCandidateRepairs) || maxCandidateRepairs < 0 || maxCandidateRepairs > 3) {
+    throw new Error("Devin candidate repair bound must be an integer from 0 to 3");
+  }
+  const boundRepairs = (operationId: string): number => {
+    let count = 0;
+    for (let attempt = 1; attempt <= maxCandidateRepairs; attempt++) {
+      let entry;
+      try { entry = options.journal.lookup(`${operationId}-repair-${attempt}`); }
+      catch { break; }
+      if (entry.state !== "bound") break;
+      count = attempt;
+    }
+    return count;
+  };
   const runTurn = runnerFor(options.turns);
   const staticPrompt = typeof options.finalize === "function"
     ? null
@@ -387,11 +427,15 @@ export function devinWorker(options: {
           return nowMs() < binding.deadline ? accepted
             : { status: "failed", failure: "uncertain", text: "Devin grounding exceeded its deadline; reconcile the session" };
         }
+        // Each repaired output is a new acceptance, keyed by the repair message
+        // that produced it, so the journal never replays an older verdict.
+        const repairs = boundRepairs(id);
+        const acceptanceKey = repairs === 0 ? acceptanceId : `${acceptanceId}-repair-${repairs}`;
         const fingerprint = createHash("sha256").update(canonicalJson({ binding: saved.binding,
           session: finalSession.id, output: finalSession.structuredOutput })).digest("hex");
-        const reserved = options.journal.reserve(acceptanceId, fingerprint, saved.binding);
+        const reserved = options.journal.reserve(acceptanceKey, fingerprint, saved.binding);
         if (reserved.state === "bound") {
-          const accepted = options.journal.lookup(acceptanceId);
+          const accepted = options.journal.lookup(acceptanceKey);
           if (accepted.state !== "bound" || accepted.remoteId !== finalSession.id || !accepted.receipt || !options.recoverAccepted) {
             return { status: "failed", failure: "uncertain", text: "Devin candidate acceptance requires reconciliation" };
           }
@@ -412,12 +456,27 @@ export function devinWorker(options: {
           if (nowMs() >= binding.deadline) {
             return { status: "failed", failure: "uncertain", text: "Devin candidate exceeded its deadline; reconcile the session" };
           }
-          options.journal.bind(acceptanceId, fingerprint, finalSession.id, accepted);
+          options.journal.bind(acceptanceKey, fingerprint, finalSession.id, accepted);
           return accepted;
+        }
+        if (accepted.status === "failed" && accepted.failure === "repair") {
+          const attempt = repairs + 1;
+          if (attempt > maxCandidateRepairs)
+            return { status: "failed", failure: "terminal", text: accepted.text };
+          await options.api.sendRepairOnce({
+            operationId: id,
+            binding: saved.binding,
+            message: repairMessage(accepted.repair),
+            attempt,
+            maxAttempts: maxCandidateRepairs,
+            journal: options.journal,
+            assertReady: options.repairReady ?? (async () => {}),
+          });
+          return { status: "running", text: "" };
         }
         if (accepted.status === "failed" && accepted.failure === "terminal") {
           const text = truncateUtf8(accepted.text, WORKER_JOURNAL_MAX_TERMINAL_BYTES);
-          options.journal.bindTerminal(acceptanceId, fingerprint, finalSession.id, text);
+          options.journal.bindTerminal(acceptanceKey, fingerprint, finalSession.id, text);
           return text === accepted.text ? accepted : { ...accepted, text };
         }
         return { status: "failed", failure: "uncertain", text: "Devin candidate acceptance is not settled" };

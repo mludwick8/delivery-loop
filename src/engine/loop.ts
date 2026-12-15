@@ -408,6 +408,14 @@ function workerContract(worker: WorkerAdapter, phase?: string): WorkerRuntimeCon
   });
 }
 
+/**
+ * A runner-published worker returns a patch; it cannot push a fix itself.
+ * Red candidate checks therefore use the runner's same-branch repair path.
+ */
+function runnerPublished(deps: LoopDeps): boolean {
+  return workerContract(deps.worker).publication === "runner";
+}
+
 function requireActiveTicketLock(deps: LoopDeps, ticket: Ticket, phase?: string): void {
   const held = activeTicketLock.getStore();
   if (
@@ -746,6 +754,31 @@ function conflictPrompt(
     `Checkout \`${pr.branch}\` in \`${pr.repo.name}\`. Rebase it onto \`${pr.repo.trunk}\` and resolve every conflict.`,
     `Commit and push that same branch. Do not open a pull request. Do not merge. Do not push \`${pr.repo.trunk}\`.`,
     "Keep the branch's own commits. Do not replace the branch with a copy of trunk.",
+  ].filter((part) => part.length > 0).join("\n\n");
+}
+
+function qualityFixPrompt(
+  ticket: Ticket,
+  orderText: string,
+  deps: LoopDeps,
+  pr: OpenPull,
+  attempt: number,
+  max: number,
+  reason: string,
+): string {
+  const cwd = deps.cwd ?? process.cwd();
+  const docs = listedDocs(cwd, deps.pack.prompts?.build);
+  return [
+    universalConduct(),
+    ...docs,
+    `Fix the failing candidate check on \`${pr.repo.name}\` branch \`${pr.branch}\` for ${ticket.identifier}.`,
+    `Attempt ${attempt} of ${max}.`,
+    reason,
+    orderText,
+    `Checkout \`${pr.branch}\` in \`${pr.repo.name}\`. Fix the failure. Commit and push that same branch.`,
+    `Do not open a pull request. Do not merge. Do not push \`${pr.repo.trunk}\`.`,
+    "Stay inside the work order allowlist.",
+    "If this branch is ahead of trunk, do not replace it with the older trunk copy. Push the fix forward on this branch.",
   ].filter((part) => part.length > 0).join("\n\n");
 }
 
@@ -4029,6 +4062,15 @@ async function spendFix(
   budget: "pause" | "runner" = "pause",
 ): Promise<{ fixes: number; headSha: string; hypothesis: string | null } | TicketResult> {
   if (fixes >= fixMax) {
+    if (budget === "runner" && deps.pack.landingStrategy === "pull-request" && runnerPublished(deps)) {
+      const paused = pauseLand(
+        ticket.identifier,
+        current.url,
+        `Still blocked after ${fixMax} attempts on \`${current.branch}\`. The next page resumes this branch.`,
+      );
+      await deps.tracker.comment(ticket.identifier, paused.detail);
+      return paused;
+    }
     if (budget === "runner") {
       const healed = await applyOwnerHeal(
         deps,
@@ -4064,6 +4106,9 @@ async function spendFix(
       prompt,
       repoUrl: home.url,
       baseRef: home.trunk,
+      // A red PR is repaired on its own branch. The worker must not infer the
+      // branch from prompt text, and the runner publishes back to this ref.
+      targetBranch: current.branch,
     });
     text = (await finishWorker(deps, ticket, "fix", started.runId, "always")).text;
   } catch (error) {
@@ -4309,6 +4354,10 @@ async function landPull(
   let unknown = 0;
   let conflictFixes = 0;
   let conflictHypothesis: string | null = null;
+  let qualityFixes = 0;
+  let qualityHypothesis: string | null = null;
+  let designFixes = 0;
+  let designHypothesis: string | null = null;
   const sleep = deps.sleep ?? ((ms: number) => new Promise((resolve) => setTimeout(resolve, ms)));
   const tries = { waits: 0, login: false };
   const rechecked = new Set<string>();
@@ -4322,16 +4371,43 @@ async function landPull(
         continue;
       }
       const repair = await repairContext(deps, ticket, current);
-      const paused = await healNo(
-        deps,
-        ticket,
-        current,
-        qualityKey,
-        `Quality returned no on \`${current.repo.name}\` branch \`${current.branch}\`.\n${quality.detail}${repair}`,
-        sleep,
-        tries,
-      );
-      if (paused) return paused;
+      const limit = ciFixLimit(deps);
+      if (runnerPublished(deps) && deps.pack.landingStrategy === "pull-request") {
+        const spent = await spendFix(
+          deps,
+          ticket,
+          current,
+          qualityFixes,
+          limit,
+          qualityFixPrompt(
+            ticket,
+            orderText,
+            deps,
+            current,
+            qualityFixes + 1,
+            limit,
+            `Quality returned no on \`${current.repo.name}\` branch \`${current.branch}\`.\n${quality.detail}${repair}`,
+          ),
+          qualityHypothesis,
+        );
+        if ("outcome" in spent) return spent;
+        qualityFixes = spent.fixes;
+        qualityHypothesis = spent.hypothesis;
+        if (spent.headSha !== current.headSha) {
+          current = { ...current, headSha: spent.headSha };
+        }
+      } else {
+        const paused = await healNo(
+          deps,
+          ticket,
+          current,
+          qualityKey,
+          `Quality returned no on \`${current.repo.name}\` branch \`${current.branch}\`.\n${quality.detail}${repair}`,
+          sleep,
+          tries,
+        );
+        if (paused) return paused;
+      }
       continue;
     }
     const design = await readDesignCheck(deps, ticket, current);
@@ -4363,16 +4439,43 @@ async function landPull(
         if (earlyDesign) return earlyDesign;
       } else {
         const repair = await repairContext(deps, ticket, current);
-        const paused = await healNo(
-          deps,
-          ticket,
-          current,
-          `heal:quality:${current.repo.name}:design-check`,
-          `Design check returned no on \`${current.repo.name}\` branch \`${current.branch}\`.\n${design.detail}${repair}`,
-          sleep,
-          tries,
-        );
-        if (paused) return paused;
+        const limit = ciFixLimit(deps);
+        if (runnerPublished(deps) && deps.pack.landingStrategy === "pull-request") {
+          const spent = await spendFix(
+            deps,
+            ticket,
+            current,
+            designFixes,
+            limit,
+            qualityFixPrompt(
+              ticket,
+              orderText,
+              deps,
+              current,
+              designFixes + 1,
+              limit,
+              `Design check returned no on \`${current.repo.name}\` branch \`${current.branch}\`.\n${design.detail}${repair}`,
+            ),
+            designHypothesis,
+          );
+          if ("outcome" in spent) return spent;
+          designFixes = spent.fixes;
+          designHypothesis = spent.hypothesis;
+          if (spent.headSha !== current.headSha) {
+            current = { ...current, headSha: spent.headSha };
+          }
+        } else {
+          const paused = await healNo(
+            deps,
+            ticket,
+            current,
+            `heal:quality:${current.repo.name}:design-check`,
+            `Design check returned no on \`${current.repo.name}\` branch \`${current.branch}\`.\n${design.detail}${repair}`,
+            sleep,
+            tries,
+          );
+          if (paused) return paused;
+        }
         continue;
       }
     }

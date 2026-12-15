@@ -1083,6 +1083,29 @@ describe("loop", () => {
     assert.equal(env.merged(), false);
   });
 
+  it("repairs a red pull request on the same branch when the worker returns a patch", async () => {
+    const env = harness(BUILDABLE, { quality: "failure" });
+    env.deps.ciFixMax = 1;
+    env.deps.pack = { ...pack, branchTemplate: "cursor/{issue}-{repo}" };
+    env.deps.lookupHead = (_url, branch) => (branch === "cursor/api-1-api" ? "abc1234" : null);
+    env.deps.worker.contractFor = () => ({
+      lease: "none",
+      publication: "runner",
+      scope: "fake",
+    });
+    const starts: { prompt: string; phase?: string; targetBranch?: string }[] = [];
+    env.deps.worker.start = async (input) => {
+      starts.push(input);
+      return { runId: "run-1" };
+    };
+    const result = await runTicket(env.deps, ticket());
+    const fix = starts.find((input) => input.phase === "repair");
+    assert.ok(fix);
+    assert.match(fix.prompt, /Fix the failing candidate check/);
+    assert.equal(fix.targetBranch, "cursor/api-1-api");
+    assert.equal(result.outcome, "land-blocked");
+  });
+
   it("merges after a quality fix pushes a new head", async () => {
     const env = harness(BUILDABLE);
     env.deps.ciFixMax = 2;

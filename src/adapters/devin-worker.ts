@@ -284,6 +284,34 @@ export function devinWorker(options: {
     }
   };
 
+  const repairStarted = (operationId: string): boolean => {
+    try {
+      return options.journal.lookup(`${operationId}-started`).state === "bound";
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") return false;
+      throw error;
+    }
+  };
+
+  const markRepairStarted = (operationId: string, operationBinding: string, sessionId: string): void => {
+    const id = `${operationId}-started`;
+    const fingerprint = createHash("sha256").update(canonicalJson({
+      kind: "devin-repair-started", binding: operationBinding, session: sessionId,
+    })).digest("hex");
+    options.journal.reserve(id, fingerprint, operationBinding);
+    if (!repairStarted(operationId)) options.journal.bind(id, fingerprint, sessionId);
+  };
+
+  const finalizedOutput = (operationId: string): string | null => {
+    try {
+      const saved = options.journal.lookup(finalityId(operationId));
+      return saved.state === "bound" && saved.output !== undefined ? saved.output : null;
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") return null;
+      throw error;
+    }
+  };
+
   return {
     kind: "devin",
     contractFor: () => ({
@@ -328,7 +356,12 @@ export function devinWorker(options: {
       if (binding.maxRuntimeMs !== options.maxRuntimeMs) {
         return { status: "failed", failure: "uncertain", text: "Devin operation budget changed; reconcile the session" };
       }
-      const acceptanceId = `${id}-accept`;
+      // A repair message starts a new candidate generation. Its finality and
+      // acceptance are journaled separately, so a previous completion is never
+      // mistaken for the repaired output.
+      const repairs = boundRepairs(id);
+      const generation = repairs === 0 ? id : `${id}-repair-${repairs}`;
+      const acceptanceId = `${generation}-accept`;
       let prior;
       if (binding.phase !== "ground") {
         try { prior = options.journal.lookup(acceptanceId); }
@@ -346,7 +379,7 @@ export function devinWorker(options: {
       if (nowMs() >= binding.deadline && !canRecover) {
         return { status: "failed", failure: "uncertain", text: "Devin operation deadline expired; reconcile the session" };
       }
-      const finalization = finalizationState(id);
+      const finalization = finalizationState(generation);
       if (finalization === "legacy") {
         return { status: "failed", failure: "uncertain", text: "Devin legacy finalization requires reconciliation" };
       }
@@ -363,7 +396,7 @@ export function devinWorker(options: {
         // The finalization journal already proved this binding. Reuse its
         // handoff without another provider read or finality turn.
         const finalized = await finalizeSession({
-          operationId: id,
+          operationId: generation,
           binding,
           operationBinding: saved.binding,
           session: {
@@ -398,8 +431,21 @@ export function devinWorker(options: {
           session.detail === "inactivity" &&
           session.structuredOutput !== null;
         if (active || completedWhileInactive) {
+          if (repairs > 0) {
+            // A queued message can leave the session reporting its previous
+            // completion. Only a changed structured output is a new candidate.
+            const previous = finalizedOutput(repairs === 1 ? id : `${id}-repair-${repairs - 1}`);
+            const current = session.structuredOutput === null ? null : canonicalJson(session.structuredOutput);
+            if (previous !== null && current === previous) {
+              if (repairStarted(generation)) {
+                return { status: "failed", failure: "terminal",
+                  text: "Devin repair finished without changing its structured output" };
+              }
+              return { status: "running", text: "" };
+            }
+          }
           const finalized = await finalizeSession({
-            operationId: id,
+            operationId: generation,
             binding,
             operationBinding: saved.binding,
             session,
@@ -408,6 +454,7 @@ export function devinWorker(options: {
           if (!finalized.ok) return finalized.result;
           finalSession = finalized.session;
         } else {
+          if (repairs > 0) markRepairStarted(generation, saved.binding, session.id);
           if (["new", "claimed", "resuming", "running"].includes(session.status)) {
             // Running status details are provider progress hints, not completion
             // authority. A missing or unfamiliar detail must not fail the lease.
@@ -427,15 +474,11 @@ export function devinWorker(options: {
           return nowMs() < binding.deadline ? accepted
             : { status: "failed", failure: "uncertain", text: "Devin grounding exceeded its deadline; reconcile the session" };
         }
-        // Each repaired output is a new acceptance, keyed by the repair message
-        // that produced it, so the journal never replays an older verdict.
-        const repairs = boundRepairs(id);
-        const acceptanceKey = repairs === 0 ? acceptanceId : `${acceptanceId}-repair-${repairs}`;
         const fingerprint = createHash("sha256").update(canonicalJson({ binding: saved.binding,
           session: finalSession.id, output: finalSession.structuredOutput })).digest("hex");
-        const reserved = options.journal.reserve(acceptanceKey, fingerprint, saved.binding);
+        const reserved = options.journal.reserve(acceptanceId, fingerprint, saved.binding);
         if (reserved.state === "bound") {
-          const accepted = options.journal.lookup(acceptanceKey);
+          const accepted = options.journal.lookup(acceptanceId);
           if (accepted.state !== "bound" || accepted.remoteId !== finalSession.id || !accepted.receipt || !options.recoverAccepted) {
             return { status: "failed", failure: "uncertain", text: "Devin candidate acceptance requires reconciliation" };
           }
@@ -456,13 +499,16 @@ export function devinWorker(options: {
           if (nowMs() >= binding.deadline) {
             return { status: "failed", failure: "uncertain", text: "Devin candidate exceeded its deadline; reconcile the session" };
           }
-          options.journal.bind(acceptanceKey, fingerprint, finalSession.id, accepted);
+          options.journal.bind(acceptanceId, fingerprint, finalSession.id, accepted);
           return accepted;
         }
         if (accepted.status === "failed" && accepted.failure === "repair") {
           const attempt = repairs + 1;
-          if (attempt > maxCandidateRepairs)
-            return { status: "failed", failure: "terminal", text: accepted.text };
+          if (attempt > maxCandidateRepairs) {
+            const text = truncateUtf8(accepted.text, WORKER_JOURNAL_MAX_TERMINAL_BYTES);
+            options.journal.bindTerminal(acceptanceId, fingerprint, finalSession.id, text);
+            return { status: "failed", failure: "terminal", text };
+          }
           await options.api.sendRepairOnce({
             operationId: id,
             binding: saved.binding,
@@ -476,7 +522,7 @@ export function devinWorker(options: {
         }
         if (accepted.status === "failed" && accepted.failure === "terminal") {
           const text = truncateUtf8(accepted.text, WORKER_JOURNAL_MAX_TERMINAL_BYTES);
-          options.journal.bindTerminal(acceptanceKey, fingerprint, finalSession.id, text);
+          options.journal.bindTerminal(acceptanceId, fingerprint, finalSession.id, text);
           return text === accepted.text ? accepted : { ...accepted, text };
         }
         return { status: "failed", failure: "uncertain", text: "Devin candidate acceptance is not settled" };

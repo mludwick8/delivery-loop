@@ -470,31 +470,6 @@ async function startWorker(
   return started;
 }
 
-async function finishWorker(
-  worker: WorkerAdapter,
-  runId: string,
-  ticket?: Ticket,
-): Promise<WorkerResult> {
-  let joined;
-  try {
-    joined = await worker.join(
-      runId,
-      ticket
-        ? { criteriaRevision: ticket.criteriaRevision, identifier: ticket.identifier }
-        : undefined,
-    );
-  } catch (error) {
-    throw new WorkerUncertainError(
-      error instanceof Error ? error.message : String(error),
-    );
-  }
-  if (joined.status === "failed") {
-    if (joined.failure === "uncertain") throw new WorkerUncertainError(joined.text);
-    throw new Error(joined.text || "worker failed");
-  }
-  return joined;
-}
-
 async function noteLiveRun(
   deps: LoopDeps,
   ticket: Ticket,
@@ -1182,7 +1157,6 @@ async function executeTicket(deps: LoopDeps, ticket: Ticket): Promise<TicketResu
       if (joined.status === "finished" && joined.text.trim() && journeyProofReceiptState(deps, ticket)?.attempted) {
         await rememberJourneyReceipt(deps, ticket, joined.text);
       }
-    }
     }
   }
   await writeMarker(deps, ticket, "delivery-lease", leaseMarkerBody(now, "ground", "pending"));
@@ -4361,7 +4335,7 @@ async function landPull(
       continue;
     }
     const design = await readDesignCheck(deps, ticket, current);
-    // GitHub does not run pull_request workflows while the pull request conflicts.
+    // A pull request host does not schedule pull_request workflows while the pull request conflicts.
     let conflictHidesChecks = false;
     if (qualityRunUnscheduled(quality.detail) || design?.state === "missing") {
       const peek = await deps.forge.mergeability({

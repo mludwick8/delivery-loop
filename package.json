@@ -1,6 +1,6 @@
 {
   "name": "@delivery-loop/cli",
-  "version": "2.7.9",
+  "version": "2.8.0",
   "description": "Autonomous ticket loop. Conduct rules, a durable runner, and swappable coding agents.",
   "type": "module",
   "bin": {
@@ -28,11 +28,8 @@
     "test": "tsx --test src/engine/*.test.ts src/cli/*.test.ts src/adapters/*.test.ts src/schema/*.test.ts src/connectors/*.test.ts src/hosts/*.test.ts"
   },
   "dependencies": {
-<<<<<<< HEAD
-    "@cognition-ai/sdk": "^0.0.1-beta.9",
-=======
     "@aws-sdk/client-s3": "^3.1189.0",
->>>>>>> 497c641 (Put a worker receipt in the bucket the install names. (#128))
+    "@cognition-ai/sdk": "^0.0.1-beta.9",
     "@cursor/sdk": "^1.0.26",
     "tsx": "^4.21.0",
     "yaml": "^2.8.0"

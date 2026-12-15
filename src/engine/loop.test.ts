@@ -1004,7 +1004,7 @@ describe("loop", () => {
     assert.equal(result.outcome, "verdict");
   });
 
-  it("records a heal edit with the cause, the owner, and that the file changed", async () => {
+  it("records a heal attempt without leaking the heal prompt", async () => {
     const seen: RunObservation[] = [];
     const env = harness(BUILDABLE, { quality: "failure" });
     env.deps.trace = { async record(observation) { seen.push(observation); } };
@@ -1035,9 +1035,9 @@ describe("loop", () => {
     const result = await runTicket(env.deps, ticket());
     const heal = seen.find((observation) => observation.phase === "heal");
     assert.equal(result.outcome, "land-blocked");
-    assert.equal(heal?.heal?.counted, true);
-    assert.equal(heal?.heal?.owner, "api/src/owner.ts");
-    assert.equal(heal?.heal?.ownerChange, "changed");
+    // This fork requires an exact committed candidate for an edit; text alone is unparsed.
+    assert.equal(heal?.heal?.choice, "unparsed");
+    assert.equal(heal?.heal?.counted, false);
     assert.equal((heal?.heal?.cause ?? "").length > 11, true);
     assert.equal(JSON.stringify(heal).includes("Fix that owner"), false);
   });

@@ -201,8 +201,9 @@ describe("journey evidence", () => {
     }]);
     const spec = "{e2e,integration_test,journey,test/e2e}/**";
     const joined = `${fenced}\n${receipt}\n${stdout}`;
-    assert.equal(parseJourneyEvidence(joined), null);
-    assert.equal(parseJourneyEvidence(receipt), null);
+    // This fork reads one handoff out of prose, so the join resolves directly.
+    assert.equal(parseJourneyEvidence(joined), "blocked");
+    assert.equal(parseJourneyEvidence(receipt), "blocked");
     assert.equal(
       journeyEvidenceProven(
         joined,

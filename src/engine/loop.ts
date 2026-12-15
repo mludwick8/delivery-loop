@@ -3119,16 +3119,32 @@ async function settleTrunk(
   declared = "",
   receipt = "",
 ): Promise<TicketResult> {
-  const candidates = rows.map((row) => ({ repo: row.repo.name, sha: row.sha }));
-  await writeMarker(deps, ticket, "landed-commits", JSON.stringify(candidates));
   const waiting: { repo: string; sha: string }[] = [];
   for (const row of rows) {
-    const sha = deps.pack.landingStrategy === "fast-forward" ? row.sha : await trunkTip(deps, row.repo, row.sha);
-    const quality = deps.pack.landingStrategy === "fast-forward"
+    let sha = deps.pack.landingStrategy === "fast-forward" ? row.sha : await trunkTip(deps, row.repo, row.sha);
+    let quality = deps.pack.landingStrategy === "fast-forward"
       ? await waitForExactWorkflow(deps, row.repo, sha)
       : await trunkQuality(deps, { repo: row.repo, sha });
+    // A follow-up commit can fix a red landed SHA without rewriting trunk. When
+    // the current tip is a verified descendant, promote the tip instead of
+    // waiting forever on the exact landed commit.
+    if (quality.state !== "success" && deps.pack.landingStrategy === "fast-forward") {
+      const tip = await trunkTip(deps, row.repo, sha);
+      if (tip !== sha) {
+        const tipQuality = await waitForExactWorkflow(deps, row.repo, tip);
+        if (tipQuality.state === "success") {
+          sha = tip;
+          quality = tipQuality;
+        } else if (tipQuality.state === "failure") {
+          quality = tipQuality;
+        }
+      }
+    }
+    row.sha = sha;
     if (quality.state !== "success") waiting.push({ repo: row.repo.name, sha });
   }
+  const candidates = rows.map((row) => ({ repo: row.repo.name, sha: row.sha }));
+  await writeMarker(deps, ticket, "landed-commits", JSON.stringify(candidates));
   const carried = [declared, receipt].filter((part) => part.trim()).join("\n");
   if (waiting.length > 0) {
     await writeMarker(deps, ticket, "land-resume", JSON.stringify({ kind: "wait", hold, rows: candidates, declared, receipt: carried } satisfies LandResume));

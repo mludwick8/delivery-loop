@@ -1851,6 +1851,21 @@ describe("loop", () => {
     assert.equal(env.state(), pack.status.complete);
   });
 
+  it("waits on the current trunk tip while its workflow is pending", async () => {
+    const env = harness(BUILDABLE);
+    env.deps.pack = { ...pack, landingStrategy: "fast-forward" };
+    await seedLandResume(env, false, [{ repo: "api", sha: "oldred" }]);
+    env.deps.lookupHead = () => "pendingtip";
+    env.deps.forge.compare = async () => "ahead";
+    env.deps.forge.quality = async (input) => input.headSha === "pendingtip"
+      ? { state: "pending", detail: "queued" }
+      : { state: "failure", detail: "old red" };
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "trunk-waiting");
+    const marker = JSON.parse(env.deliveryState().markers.find((item) => item.kind === "land-resume")!.body) as { rows: { repo: string; sha: string }[] };
+    assert.deepEqual(marker.rows, [{ repo: "api", sha: "pendingtip" }]);
+  });
+
   it("writes completion when the recorded trunk commit is green", async () => {
     const env = harness(BUILDABLE);
     let starts = 0;

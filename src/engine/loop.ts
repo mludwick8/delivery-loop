@@ -1095,15 +1095,21 @@ async function executeTicket(deps: LoopDeps, ticket: Ticket): Promise<TicketResu
           runId: lease.cursorRunId,
           status: "running",
         });
-    const joined = await deps.worker.join(resumeId, {
-      criteriaRevision: ticket.criteriaRevision,
-      identifier: ticket.identifier,
-    });
-    if (joined.status === "running") {
-      return { identifier: ticket.identifier, outcome: "worker-running", detail: lease.cursorRunId };
-    }
-    if (joined.status === "finished" && joined.text.trim() && journeyProofReceiptState(deps, ticket)?.attempted) {
-      await rememberJourneyReceipt(deps, ticket, joined.text);
+    if (resumeId === null) {
+      // A durable lease can outlive the runner-local worker route. That is a
+      // stale lease, not a crash: fall through and start a new operation.
+      noteEngine(deps, "worker route is gone; starting a new operation");
+    } else {
+      const joined = await deps.worker.join(resumeId, {
+        criteriaRevision: ticket.criteriaRevision,
+        identifier: ticket.identifier,
+      });
+      if (joined.status === "running") {
+        return { identifier: ticket.identifier, outcome: "worker-running", detail: lease.cursorRunId };
+      }
+      if (joined.status === "finished" && joined.text.trim() && journeyProofReceiptState(deps, ticket)?.attempted) {
+        await rememberJourneyReceipt(deps, ticket, joined.text);
+      }
     }
   }
   await writeMarker(deps, ticket, "delivery-lease", leaseMarkerBody(now, "ground", "pending"));

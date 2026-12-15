@@ -1624,6 +1624,30 @@ describe("loop", () => {
     assert.equal(env.comments.some((body) => body.includes("DELIVERY_LEASE")), false);
   });
 
+  it("starts a new operation when a durable lease has no local worker route", async () => {
+    const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
+    const future = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
+      ...env.deliveryState(),
+      markers: [{
+        kind: "delivery-lease",
+        body: JSON.stringify({ schemaVersion: 2, expiresAt: future, ghaRunId: "999", cursorAgentId: null, cursorRunId: "gone", cursorPhase: "ground" }),
+        createdAt: new Date(0).toISOString(),
+      }],
+    });
+    env.deps.githubRunActive = () => false;
+    let starts = 0;
+    const start = env.deps.worker.start;
+    env.deps.worker.start = async (input) => {
+      starts += 1;
+      return start(input);
+    };
+    env.deps.worker.resumeRun = () => null;
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "verdict");
+    assert.equal(starts, 1);
+  });
+
   it("rejoins its own live run's worker instead of treating the lease as foreign", async () => {
     const env = harness(handoffText((draft) => { draft.verdict = "NEEDS DIAGNOSIS"; }));
     const previousRun = process.env.GITHUB_RUN_ID;

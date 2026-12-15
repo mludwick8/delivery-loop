@@ -278,8 +278,8 @@ export type WorkerAdapter = {
   contractFor(input: WorkerStart): WorkerRuntimeContract;
   start(input: WorkerStart): Promise<{ runId: string }>;
   join(runId: string, context?: { criteriaRevision: string; identifier?: string }): Promise<WorkerResult>;
-  /** Rebuild a join token from a persisted lease identifier when the adapter needs one. */
-  resumeRun?(leaseId: string): string;
+  /** Rebuild a join token from a persisted lease identifier when the adapter needs one. Null means the local route is gone. */
+  resumeRun?(leaseId: string): string | null;
 };
 
 

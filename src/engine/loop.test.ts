@@ -1831,6 +1831,26 @@ describe("loop", () => {
     assert.equal(env.state(), pack.status.complete);
   });
 
+  it("accepts a green trunk tip for a stale fast-forward land resume", async () => {
+    const env = harness(BUILDABLE);
+    env.deps.pack = { ...pack, landingStrategy: "fast-forward" };
+    let starts = 0;
+    env.deps.worker.start = async () => {
+      starts += 1;
+      return { runId: "run-1" };
+    };
+    await seedLandResume(env, false, [{ repo: "api", sha: "oldred" }]);
+    env.deps.lookupHead = () => "green";
+    env.deps.forge.compare = async () => "ahead";
+    env.deps.forge.quality = async (input) => input.headSha === "green"
+      ? { state: "success", detail: "quality success" }
+      : { state: "failure", detail: "old red" };
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "landed");
+    assert.equal(starts, 0);
+    assert.equal(env.state(), pack.status.complete);
+  });
+
   it("writes completion when the recorded trunk commit is green", async () => {
     const env = harness(BUILDABLE);
     let starts = 0;

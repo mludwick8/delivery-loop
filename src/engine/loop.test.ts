@@ -3987,6 +3987,45 @@ describe("loop", () => {
     assert.equal(env.state(), pack.status.complete);
   });
 
+  it("resumes an open pull request recorded without a branch template", async () => {
+    const env = harness(BUILDABLE);
+    const branch = "delivery-loop/worker/op-1";
+    await seedWorkOrder(env, audit("api"));
+    const state = await env.deps.tracker.stateStore.readDeliveryState("API-1");
+    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
+      ...state,
+      markers: [
+        ...state.markers,
+        {
+          kind: "land-pulls",
+          body: JSON.stringify([{
+            repo: "api",
+            branch,
+            number: 4,
+            url: "https://github.com/acme/api/pull/4",
+            headSha: OPEN_SHA,
+          }]),
+          createdAt: new Date(0).toISOString(),
+        },
+      ],
+    });
+    let starts = 0;
+    env.deps.worker.start = async () => {
+      starts += 1;
+      return { runId: "run-1" };
+    };
+    env.deps.forge.listPullRequests = async (input) =>
+      input.head === branch
+        ? [listedPull({ number: 4, branch, base: input.base, state: "open", headSha: OPEN_SHA })]
+        : [];
+    env.deps.forge.mergeability = async () => ({ state: "clean", headSha: OPEN_SHA });
+    env.deps.forge.squashMerge = async () => MERGED_SHA;
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(starts, 0);
+    assert.equal(result.outcome, "landed");
+    assert.equal(env.state(), pack.status.complete);
+  });
+
   it("resumes an open pull request when the saved journey is still blocked", async () => {
     const env = harness(BUILDABLE);
     surfaceBoard(env);

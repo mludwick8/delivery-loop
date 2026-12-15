@@ -242,7 +242,7 @@ async function readDeliveryState(deps: LoopDeps, ticket: Ticket): Promise<Delive
   }
   const staleWorkOrder = Boolean(workOrder && savedRevision !== ticket.criteriaRevision);
   const markers = staleWorkOrder
-    ? stored.markers.filter((marker) => !["work-order", "land-resume", "landed-commits", "proof-receipt", "active-promotion-stage"].includes(marker.kind))
+    ? stored.markers.filter((marker) => !["work-order", "land-resume", "land-pulls", "landed-commits", "proof-receipt", "active-promotion-stage"].includes(marker.kind))
     : stored.markers;
   const stageReceipts = stored.stageReceipts.filter((receipt) => receipt.criteriaRevision === ticket.criteriaRevision);
   const changed = staleWorkOrder || stageReceipts.length !== stored.stageReceipts.length;
@@ -1555,6 +1555,17 @@ async function runHeldTicket(
       branch: landing.branch,
       created: pr.created,
     });
+  }
+  if (opened.length > 0) {
+    await writeMarker(deps, ticket, "land-pulls", JSON.stringify(
+      opened.map((row) => ({
+        repo: row.repo.name,
+        branch: row.branch,
+        number: row.number,
+        url: row.url,
+        headSha: row.headSha,
+      })),
+    ));
   }
   if (opened.length === 0) {
     await writeMarker(deps, ticket, "land-resume", JSON.stringify({ kind: "empty", hold: false, rows: empty, declared: ground.text, receipt: builtReceipt } satisfies LandResume));
@@ -3569,12 +3580,38 @@ async function findTicketPulls(
   ticket: Ticket,
 ): Promise<{ merged: FoundPull[]; open: FoundPull[] } | null> {
   const list = deps.forge.listPullRequests;
+  if (!list) return null;
   const template = deps.pack.branchTemplate;
-  if (!list || !template) return null;
+  const targets: { repo: RepoSpec; branch: string }[] = [];
+  if (template) {
+    for (const repo of deps.pack.repos) {
+      targets.push({ repo, branch: renderBranch(template, ticket.identifier, repo.name) });
+    }
+  } else {
+    // A runner-published worker names its own branch. The opened PRs are
+    // recorded so a later job can resume them without a branch template.
+    const state = await readDeliveryState(deps, ticket);
+    const marker = state.markers.find((item) => item.kind === "land-pulls")?.body;
+    if (!marker) return null;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(marker);
+    } catch {
+      return null;
+    }
+    if (!Array.isArray(parsed)) return null;
+    for (const raw of parsed) {
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+      const row = raw as Record<string, unknown>;
+      const repo = deps.pack.repos.find((item) => item.name === row.repo);
+      if (!repo || typeof row.branch !== "string" || !row.branch) return null;
+      targets.push({ repo, branch: row.branch });
+    }
+  }
+  if (targets.length === 0) return null;
   const merged: FoundPull[] = [];
   const open: FoundPull[] = [];
-  for (const repo of deps.pack.repos) {
-    const branch = renderBranch(template, ticket.identifier, repo.name);
+  for (const { repo, branch } of targets) {
     const rows = await list({ repoUrl: repo.url, head: branch, base: repo.trunk });
     const mine = rows.filter((row) => row.branch === branch && row.base === repo.trunk);
     const mergedRow = mine.find((row) => row.state === "merged" && row.mergedSha);
@@ -3582,7 +3619,7 @@ async function findTicketPulls(
     if (mergedRow?.mergedSha) merged.push({ ...mergedRow, repo });
     if (openRow) open.push({ ...openRow, repo });
   }
-  if (merged.length === 0) return null;
+  if (merged.length === 0 && open.length === 0) return null;
   const named = recordedLandRepos(deps, ticket);
   if (named) {
     for (const name of named) {

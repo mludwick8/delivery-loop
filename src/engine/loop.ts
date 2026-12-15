@@ -3131,13 +3131,11 @@ async function settleTrunk(
     if (quality.state !== "success" && deps.pack.landingStrategy === "fast-forward") {
       const tip = await trunkTip(deps, row.repo, sha);
       if (tip !== sha) {
-        const tipQuality = await waitForExactWorkflow(deps, row.repo, tip);
-        if (tipQuality.state === "success") {
-          sha = tip;
-          quality = tipQuality;
-        } else if (tipQuality.state === "failure") {
-          quality = tipQuality;
-        }
+        // Wait on the tip even while its workflow is pending. Keeping the old
+        // red SHA would make every page re-check a commit that can never turn
+        // green, instead of the commit that carries the fix.
+        sha = tip;
+        quality = await waitForExactWorkflow(deps, row.repo, tip);
       }
     }
     row.sha = sha;

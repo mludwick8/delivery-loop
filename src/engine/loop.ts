@@ -3773,8 +3773,9 @@ function healAlready(deps: LoopDeps, ticket: Ticket, key: string): boolean {
  * A second call for the same key does not start a worker.
  * The page stops so the next page checks out the edited trunk.
  * Earlier attempts do not take the ticket out of the loop.
+ * A pending candidate is reusable only on the trunk it was built from.
  */
-async function applyOwnerHeal(
+export async function applyOwnerHeal(
   deps: LoopDeps,
   ticket: Ticket,
   key: string,
@@ -3820,12 +3821,16 @@ async function applyOwnerHeal(
   if (pending && (pending.key !== key || pending.revision !== ticket.criteriaRevision)) {
     throw new Error("Pending owner repair belongs to different requirements or a different failure");
   }
-  const base = pending?.base ?? lookup(home.url, home.trunk);
+  const trunk = lookup(home.url, home.trunk);
+  const reusablePending = pending !== undefined &&
+    (trunk === pending.base || trunk === pending.candidate.head);
+  if (pending && !reusablePending) await removeMarker(deps, ticket, "owner-repair-pending");
+  const base = pending && reusablePending ? pending.base : trunk;
   let outcome: OwnerHealOutcome;
   let healRunId = "heal";
   let joined: WorkerResult | undefined;
   try {
-    if (pending) {
+    if (pending && reusablePending) {
       outcome = ownerHealOutcome({ verdict: "edit", candidate: pending.candidate }, home.url);
     } else {
       const response = deps.ownerHeal
@@ -3903,7 +3908,17 @@ async function applyOwnerHeal(
     if (!base || !/^[a-f0-9]{40}$/.test(base)) {
       throw new Error("Owner trunk identity is unavailable");
     }
-    await landOwnerRepair(deps, ticket, outcome.candidate, base, deadline, reason);
+    try {
+      await landOwnerRepair(deps, ticket, outcome.candidate, base, deadline, reason);
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message === "Owner trunk moved; candidate must be rebuilt before landing"
+      ) {
+        await removeMarker(deps, ticket, "owner-repair-pending");
+      }
+      throw error;
+    }
   }
   const recorded = await readDeliveryState(deps, ticket);
   await writeDeliveryState(deps, ticket, {

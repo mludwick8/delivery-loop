@@ -3934,9 +3934,6 @@ export async function landOwnerRepair(
 ): Promise<void> {
   const home = agentHome(deps.pack);
   ownerHealOutcome({ verdict: "edit", candidate }, home.url);
-  if (deps.pack.landingStrategy !== "fast-forward") {
-    throw new Error("Owner repair cannot bypass the configured pull-request landing route");
-  }
   if (!/^[a-f0-9]{40}$/.test(base) || !Number.isFinite(deadline) || deadline <= Date.now()) {
     throw new Error("Invalid owner repair base or deadline");
   }
@@ -3985,27 +3982,35 @@ export async function landOwnerRepair(
   if (lookup(repo.url, repo.trunk) !== trunk) {
     throw new Error("Owner trunk moved during quality");
   }
-  if (trunk !== candidate.head) {
-    const compared = await deps.forge.compare({ repoUrl: repo.url, base, head: candidate.head });
-    if (compared !== "ahead" || !deps.forge.directLand) {
-      throw new Error("Owner candidate cannot be fast-forwarded");
+  let landedSha: string;
+  if (deps.pack.landingStrategy === "fast-forward") {
+    if (trunk !== candidate.head) {
+      const compared = await deps.forge.compare({ repoUrl: repo.url, base, head: candidate.head });
+      if (compared !== "ahead" || !deps.forge.directLand) {
+        throw new Error("Owner candidate cannot be fast-forwarded");
+      }
+      const direct = await deps.forge.directLand({
+        repoUrl: repo.url,
+        branch: candidate.branch,
+        base: repo.trunk,
+        expectedHeadSha: candidate.head,
+        expectedBaseSha: base,
+      });
+      if (direct !== candidate.head) throw new Error("Owner landing returned a different code identity");
     }
-    const landed = await deps.forge.directLand({
-      repoUrl: repo.url,
-      branch: candidate.branch,
-      base: repo.trunk,
-      expectedHeadSha: candidate.head,
-      expectedBaseSha: base,
-    });
-    if (landed !== candidate.head) throw new Error("Owner landing returned a different code identity");
-  }
-  await checkpoint();
-  if (lookup(repo.url, repo.trunk) !== candidate.head) {
-    throw new Error("Owner repair is not on the actual trunk");
+    await checkpoint();
+    if (lookup(repo.url, repo.trunk) !== candidate.head) {
+      throw new Error("Owner repair is not on the actual trunk");
+    }
+    landedSha = candidate.head;
+  } else {
+    landedSha = trunk === candidate.head
+      ? candidate.head
+      : await landOwnerRepairPullRequest(deps, ticket, repo, candidate, trunk, deadline, checkpoint);
   }
   const state = await readDeliveryState(deps, ticket);
   const replaceRows = (rows: { repo: string; sha: string }[]) =>
-    rows.map((row) => (row.repo === repo.name ? { ...row, sha: candidate.head } : row));
+    rows.map((row) => (row.repo === repo.name ? { ...row, sha: landedSha } : row));
   const markers = state.markers
     .filter((marker) => marker.kind !== "owner-repair-pending")
     .map((marker) => {
@@ -4033,6 +4038,127 @@ export async function landOwnerRepair(
       noteEngine(deps, "owner repair branch cleanup failed");
     }
   }
+}
+
+/**
+ * One owner repair through the pull-request route. The check is read on the
+ * exact candidate head and the squash merge lands that same head, so the merged
+ * commit is what the trunk holds afterwards. A host that rewrites the branch
+ * leaves this candidate behind instead of merging a head that cold quality
+ * never saw.
+ */
+async function landOwnerRepairPullRequest(
+  deps: LoopDeps,
+  ticket: Ticket,
+  repo: RepoSpec,
+  candidate: OwnerRepairCandidate,
+  trunk: string,
+  deadline: number,
+  checkpoint: () => Promise<void>,
+): Promise<string> {
+  const opened = await deps.forge.openPullRequest({
+    repoUrl: repo.url,
+    title: `${ticket.identifier}: owner repair`,
+    body: `Owner repair for ${ticket.identifier} on \`${candidate.branch}\`.`,
+    head: candidate.branch,
+    base: repo.trunk,
+  });
+  const quality = await waitForOwnerPullCheck(deps, repo, candidate, opened.created, deadline);
+  if (quality.state !== "success") {
+    throw new Error(`${repo.name}: owner repair check ${quality.state} on ${candidate.head}: ${quality.detail}`);
+  }
+  await checkpoint();
+  const lookup = deps.lookupHead ?? lookupRemoteHead;
+  if (lookup(repo.url, repo.trunk) !== trunk) {
+    throw new Error("Owner trunk moved before the repair merged");
+  }
+  const merged = await deps.forge.squashMerge({
+    repoUrl: repo.url,
+    number: opened.number,
+    branch: candidate.branch,
+    base: repo.trunk,
+    headSha: candidate.head,
+  });
+  if (!merged?.trim()) throw new Error("Owner repair merge did not return a commit");
+  if (lookup(repo.url, repo.trunk) !== merged) {
+    throw new Error("Owner repair merge is not the actual trunk");
+  }
+  return merged;
+}
+
+/**
+ * The pull-request check on the exact owner candidate. Workflow name, poll
+ * count, interval and page reserve match a landed commit. A missing run is
+ * requested once the same budget a normal land waits; a request that moves the
+ * branch abandons this candidate.
+ */
+async function waitForOwnerPullCheck(
+  deps: LoopDeps,
+  repo: RepoSpec,
+  candidate: OwnerRepairCandidate,
+  created: boolean,
+  deadline: number,
+): Promise<QualityWait> {
+  if (deps.pack.check === "command") {
+    const cwd = repoCheckoutDir(deps.cwd ?? process.cwd(), repo, deps.pack);
+    const run = deps.runCommand ?? defaultRunCommand;
+    const result = run(deps.pack.qualityCommand, cwd, commandEnvironment(deps.pack));
+    return result.status === 0
+      ? { state: "success", detail: deps.pack.qualityCommand }
+      : { state: "failure", detail: `${deps.pack.qualityCommand} exited ${result.status ?? "null"}` };
+  }
+  const polls = deps.maxQualityPolls ?? 60;
+  const sleep = deps.sleep ?? ((ms: number) => {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    setTimeout(resolve, ms);
+    return promise;
+  });
+  const noRunMs = deps.qualityNoRunMs ?? QUALITY_NO_RUN_MS;
+  let noRunSince: number | null = null;
+  let requested = false;
+  for (let index = 0; index < polls; index += 1) {
+    const probe = await deps.forge.quality({
+      repoUrl: repo.url,
+      headSha: candidate.head,
+      workflow: deps.pack.qualityWorkflow,
+    });
+    if (probe.state === "success" || probe.state === "failure") {
+      return { state: probe.state, detail: probe.detail };
+    }
+    const now = deps.nowMs ?? Date.now();
+    if (now >= deadline) return { state: "pending", detail: "owner repair deadline exhausted" };
+    if (qualityRunUnscheduled(probe.detail)) {
+      if (noRunSince === null) noRunSince = now;
+      const due = unscheduledQualityDue({
+        detail: probe.detail,
+        committedAt: created ? undefined : probe.committedAt,
+        observedAtMs: noRunSince,
+        nowMs: now,
+        noRunMs,
+      });
+      if (due && !requested) {
+        requested = true;
+        const next = await deps.forge.requestQualityRun({
+          repoUrl: repo.url,
+          branch: candidate.branch,
+          headSha: candidate.head,
+          message: RERUN_QUALITY_MESSAGE,
+        });
+        if (next && next !== candidate.head) {
+          throw new Error("Published owner candidate moved");
+        }
+        return { state: "unscheduled", detail: probe.detail };
+      }
+    } else {
+      noRunSince = null;
+    }
+    const remainingMs = pageBudgetRemainingMs({ nowMs: now, startedAtMs: deps.pageStartedAtMs ?? null });
+    if (shouldStopForPageReserve({ remainingMs }) || index === polls - 1) {
+      return { state: "pending", detail: probe.detail };
+    }
+    await sleep(deps.qualityPollMs ?? QUALITY_POLL_MS);
+  }
+  return { state: "pending", detail: "workflow has no result for exact owner head" };
 }
 
 function pauseLand(identifier: string, url: string, reason: string, tail = "The sweep continues with the next ticket."): TicketResult {

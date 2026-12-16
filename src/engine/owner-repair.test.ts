@@ -22,7 +22,10 @@ it("owns exact-SHA cold quality, landing and native release handoff for differen
       "deadline",
       "no-change",
       "foreign-repo",
-      "pull-request-only",
+      "pull-request",
+      "pull-request-already-landed",
+      "pull-request-no-run",
+      "pull-request-quality-fails",
     ]) {
       const directory = mkdtempSync(join(tmpdir(), "owner-repair-contract-"));
       const git = (...args: string[]) => {
@@ -124,14 +127,26 @@ it("owns exact-SHA cold quality, landing and native release handoff for differen
         };
         let quality = 0,
           lands = 0,
+          pulls = 0,
+          merges = 0,
+          requests = 0,
           writes = 0;
+        const mergeSha = "f".repeat(40);
+        const pullRequestRoute =
+          mode === "pull-request" ||
+          mode === "pull-request-no-run" ||
+          mode === "pull-request-quality-fails" ||
+          mode === "pull-request-already-landed";
         let trunk =
-          mode === "already-landed" ? head : mode === "trunk-moved" ? "c".repeat(40) : base;
+          mode === "already-landed" || mode === "pull-request-already-landed"
+            ? head
+            : mode === "trunk-moved" ? "c".repeat(40) : base;
         const originalState = structuredClone(state);
         const deps: LoopDeps = {
           pack,
           cwd: directory,
           report() {},
+          ...(mode === "pull-request-no-run" ? { qualityNoRunMs: 0 } : {}),
           tracker: {
             kind: "github",
             async listIntake() {
@@ -176,6 +191,7 @@ it("owns exact-SHA cold quality, landing and native release handoff for differen
               return "ahead";
             },
             async directLand(input) {
+              assert(!pullRequestRoute, "Pull-request landing must not fast-forward");
               assert.equal(quality, 1);
               assert.equal(input.expectedHeadSha, head);
               assert.equal(input.expectedBaseSha, base);
@@ -184,21 +200,54 @@ it("owns exact-SHA cold quality, landing and native release handoff for differen
               trunk = head;
               return head;
             },
-            async openPullRequest() {
-              assert.fail();
+            async openPullRequest(input) {
+              assert(pullRequestRoute, "Only the pull-request route opens a repair pull request");
+              assert.equal(input.repoUrl, repo.url);
+              assert.equal(input.head, "owner-repair");
+              assert.equal(input.base, "main");
+              pulls++;
+              return {
+                number: 7,
+                url: `${repo.url}/pull/7`,
+                headSha: head,
+                branch: "owner-repair",
+                created: true,
+              };
             },
-            async quality() {
-              assert.fail();
+            async quality(input) {
+              assert.equal(quality, 1);
+              assert.equal(pulls, 1, "The check is read after the pull request opens");
+              assert.equal(input.repoUrl, repo.url);
+              assert.equal(input.headSha, head, "The check is read on the exact candidate head");
+              assert.equal(input.workflow, pack.qualityWorkflow);
+              if (mode === "pull-request-no-run") {
+                return { state: "pending" as const, detail: "no quality run for this head" };
+              }
+              return mode === "pull-request-quality-fails"
+                ? { state: "failure" as const, detail: "owner repair check returned no" }
+                : { state: "success" as const, detail: "owner repair check" };
             },
-            async requestQualityRun() {
+            async requestQualityRun(input) {
+              assert.equal(input.repoUrl, repo.url);
+              assert.equal(input.branch, "owner-repair");
+              assert.equal(input.headSha, head);
+              requests++;
               return null;
             },
             async mergeability() {
               assert.fail();
             },
             async updateBranch() {},
-            async squashMerge() {
-              assert.fail();
+            async squashMerge(input) {
+              assert(pullRequestRoute, "Only the pull-request route merges a repair pull request");
+              assert.equal(input.repoUrl, repo.url);
+              assert.equal(input.number, 7);
+              assert.equal(input.branch, "owner-repair");
+              assert.equal(input.base, "main");
+              assert.equal(input.headSha, head, "The merge is pinned to the candidate head");
+              merges++;
+              trunk = mergeSha;
+              return mergeSha;
             },
             async dispatch() {},
           },
@@ -225,7 +274,7 @@ it("owns exact-SHA cold quality, landing and native release handoff for differen
             return { status: mode === "quality-fails" ? 1 : 0, stdout: "", stderr: "" };
           },
         };
-        if (mode === "pull-request-only") pack.landingStrategy = "pull-request";
+        if (pullRequestRoute) pack.landingStrategy = "pull-request";
         const candidate = {
           repoUrl: mode === "foreign-repo" ? "https://github.com/other/repo" : repo.url,
           branch: "owner-repair",
@@ -239,10 +288,17 @@ it("owns exact-SHA cold quality, landing and native release handoff for differen
             base,
             Date.now() + (mode === "deadline" ? -1 : 60_000),
           );
-        if (mode === "passed" || mode === "already-landed") {
+        if (
+          mode === "passed" ||
+          mode === "already-landed" ||
+          mode === "pull-request" ||
+          mode === "pull-request-already-landed"
+        ) {
           await run();
           assert.equal(quality, 1);
           assert.equal(lands, mode === "passed" ? 1 : 0);
+          assert.equal(pulls, mode === "pull-request" ? 1 : 0);
+          assert.equal(merges, mode === "pull-request" ? 1 : 0);
           assert.equal(writes, 1);
           const landed = JSON.parse(
             state.markers.find((marker) => marker.kind === "landed-commits")!.body,
@@ -250,8 +306,11 @@ it("owns exact-SHA cold quality, landing and native release handoff for differen
           const resume = JSON.parse(
             state.markers.find((marker) => marker.kind === "land-resume")!.body,
           );
-          assert.deepEqual(landed, [{ repo: client, sha: head }, rows[1]]);
+          const landedSha = mode === "pull-request" ? mergeSha : head;
+          assert.deepEqual(landed, [{ repo: client, sha: landedSha }, rows[1]]);
           assert.deepEqual(resume.rows, landed);
+          assert.equal(resume.kind, "wait");
+          assert.equal(resume.declared, "Original acceptance");
           assert.equal(resume.receipt, "Original receipt");
           assert(!state.markers.some((marker) => marker.kind === "owner-repair-pending"));
           assert.deepEqual(state.stageReceipts, originalState.stageReceipts);
@@ -262,6 +321,12 @@ it("owns exact-SHA cold quality, landing and native release handoff for differen
         } else {
           await assert.rejects(run);
           assert.equal(lands, 0);
+          assert.equal(merges, 0);
+          assert.equal(requests, mode === "pull-request-no-run" ? 1 : 0);
+          assert.equal(
+            pulls,
+            mode === "pull-request-no-run" || mode === "pull-request-quality-fails" ? 1 : 0,
+          );
           assert.equal(writes, 0);
           assert.deepEqual(state, originalState);
         }

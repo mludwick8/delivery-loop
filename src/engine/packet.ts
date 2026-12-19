@@ -169,6 +169,46 @@ function jsonValue(text: string): unknown {
   }
 }
 
+/** First JSON object or array, even when later text follows a pretty-printed value. */
+function firstJsonValue(text: string): unknown {
+  const src = text.trimStart();
+  if (!src.startsWith("{") && !src.startsWith("[")) return null;
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inString) {
+      if (escape) {
+        escape = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escape = true;
+        continue;
+      }
+      if (ch === "\"") inString = false;
+      continue;
+    }
+    if (ch === "\"") {
+      inString = true;
+      continue;
+    }
+    if (ch === "{" || ch === "[") depth += 1;
+    else if (ch === "}" || ch === "]") {
+      depth -= 1;
+      if (depth === 0) {
+        try {
+          return JSON.parse(src.slice(0, i + 1));
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 function priorRequest(value: unknown): PriorRequest | null {
   const row = record(value);
   if (!row || !knownKeys(row, ["kind", "identifier"])) return null;
@@ -648,6 +688,7 @@ function journeyEvidenceIn(text: string): JourneyEvidence | null {
     if (kind) kinds.push(kind);
   };
   take(handoffFromValue(jsonValue(text))?.journeyEvidence ?? null);
+  take(handoffFromValue(firstJsonValue(text))?.journeyEvidence ?? null);
   for (const line of text.split("\n")) {
     take(handoffFromValue(jsonValue(line))?.journeyEvidence ?? null);
   }

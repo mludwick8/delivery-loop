@@ -203,6 +203,31 @@ describe("journey evidence", () => {
     assert.equal(journeyEvidenceProven(declared, declared, () => false, spec), false);
   });
 
+  it("keeps blocked journey evidence when a pretty-printed ground is joined to a build receipt", () => {
+    const declared = JSON.stringify(JSON.parse(handoff((d) => {
+      d.journeyEvidence = "blocked";
+      d.journeyProofs = [];
+    })), null, 2);
+    const receipt = "The route test is on the commit.\nJourney proof is not recorded.";
+    const stdout = JSON.stringify([{
+      kind: "route-test",
+      repo: "api",
+      path: "test/e2e/storefront-name-save.spec.ts",
+    }]);
+    const spec = "{e2e,integration_test,journey,test/e2e}/**";
+    assert.equal(parseJourneyEvidence(declared), "blocked");
+    assert.equal(
+      journeyEvidenceProven(
+        declared,
+        `${receipt}\n${stdout}`,
+        (repo, path) => repo === "api" && path === "test/e2e/storefront-name-save.spec.ts",
+        spec,
+      ),
+      true,
+    );
+    assert.equal(journeyEvidenceProven(declared, `${receipt}\n${stdout}`, () => false, spec), false);
+  });
+
   it("reads journey evidence from each fence when a receipt repeats the ground", () => {
     const body = JSON.stringify(JSON.parse(handoff((d) => {
       d.journeyEvidence = "blocked";

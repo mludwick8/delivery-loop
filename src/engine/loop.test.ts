@@ -522,6 +522,7 @@ describe("loop", () => {
     assert.match(prompt, /criteria is the acceptance matrix/);
     assert.match(prompt, /reuse those ids and that text/);
     assert.match(prompt, /journeyEvidence/);
+    assert.match(prompt, /Classify journeyEvidence from the outcome a person finishes in the code/);
     assert.match(prompt, /A criterion is an outcome a person finishes on that journey/);
     assert.match(prompt, /Showing that the reported symptom is gone is not that proof/);
     assert.match(prompt, /Land repos: api/);
@@ -1420,7 +1421,60 @@ describe("loop", () => {
     assert.match(build, /journeyProofs/);
     assert.match(build, /kind: recording/);
     assert.match(build, /non-mutating view or test data/);
+    assert.match(build, /Raise not-applicable to recorded or blocked/);
+    assert.match(build, /Do not lower recorded or blocked/);
     assert.doesNotMatch(build, /real booking/);
+  });
+
+  it("stays off complete when the build raises a skipped journey and the proof is missing", async () => {
+    const ground = BUILDABLE;
+    const raised = revise(BUILDABLE, (draft) => { draft.journeyEvidence = "recorded"; });
+    const env = harness(ground);
+    let joins = 0;
+    env.deps.worker.join = async () => {
+      joins += 1;
+      return { status: "finished", branch: "delivery/api-1", head: "abc", text: joins === 1 ? ground : raised };
+    };
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "journey-missing");
+    assert.equal(env.merged(), true);
+    assert.equal(env.state(), "Todo");
+  });
+
+  it("marks completion when the build raises a skipped journey and the recording URL is in the receipt", async () => {
+    const url = "https://example.test/artifacts/signup.mp4";
+    const ground = BUILDABLE;
+    const raised = revise(BUILDABLE, (draft) => {
+      draft.journeyEvidence = "recorded";
+      draft.journeyProofs = [{ kind: "recording", url }];
+    });
+    const env = harness(ground);
+    let joins = 0;
+    env.deps.worker.join = async () => {
+      joins += 1;
+      return { status: "finished", branch: "delivery/api-1", head: "abc", text: joins === 1 ? ground : `${raised}\n${url}` };
+    };
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "landed");
+    assert.equal(env.state(), "Dev Complete");
+  });
+
+  it("still requires proof when the build lowers a recorded journey to not-applicable", async () => {
+    const url = "https://example.test/artifacts/signup.mp4";
+    const ground = revise(BUILDABLE, (draft) => {
+      draft.journeyEvidence = "recorded";
+      draft.journeyProofs = [{ kind: "recording", url }];
+    });
+    const lowered = revise(BUILDABLE, (draft) => { draft.journeyEvidence = "not-applicable"; });
+    const env = harness(ground);
+    let joins = 0;
+    env.deps.worker.join = async () => {
+      joins += 1;
+      return { status: "finished", branch: "delivery/api-1", head: "abc", text: joins === 1 ? ground : lowered };
+    };
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "journey-missing");
+    assert.equal(env.state(), "Todo");
   });
 
   it("heals missing post-land journey proof once and does not start a second build", async () => {

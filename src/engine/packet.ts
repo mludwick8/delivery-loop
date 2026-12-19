@@ -543,7 +543,7 @@ export function parseJourneyEvidence(text: string): JourneyEvidence | null {
 
 /** `recorded` and `blocked` both wait on real proof. `not-applicable` does not. */
 export function journeyRequiresProof(text: string): boolean {
-  const kind = parseJourneyEvidence(text);
+  const kind = journeyEvidenceIn(text);
   return kind === "recorded" || kind === "blocked";
 }
 
@@ -638,16 +638,25 @@ export function parseJourneyProofs(text: string, journeySpec?: string): JourneyP
 /**
  * Journey evidence in one text.
  * A ground and a receipt are joined before the proof check. Each part can
- * carry its own fenced handoff, so the join has more than one fence and is
- * not one record. The evidence is the first of those handoffs that names it.
+ * carry its own handoff, so the join is not one record. `recorded` and
+ * `blocked` outrank `not-applicable`, so a later walk cannot be skipped by
+ * an earlier skip, and a later skip cannot drop a walk already named.
  */
 function journeyEvidenceIn(text: string): JourneyEvidence | null {
-  const direct = parseJourneyEvidence(text);
-  if (direct) return direct;
-  for (const match of text.matchAll(/```(?:json)?[ \t]*\n([\s\S]*?)\n```/g)) {
-    const kind = parseJourneyEvidence(match[1] ?? "");
-    if (kind) return kind;
+  const kinds: JourneyEvidence[] = [];
+  const take = (kind: JourneyEvidence | null) => {
+    if (kind) kinds.push(kind);
+  };
+  take(handoffFromValue(jsonValue(text))?.journeyEvidence ?? null);
+  for (const line of text.split("\n")) {
+    take(handoffFromValue(jsonValue(line))?.journeyEvidence ?? null);
   }
+  for (const match of text.matchAll(/```(?:json)?[ \t]*\n([\s\S]*?)\n```/g)) {
+    take(readHandoff(match[1] ?? "")?.journeyEvidence ?? null);
+  }
+  if (kinds.includes("recorded")) return "recorded";
+  if (kinds.includes("blocked")) return "blocked";
+  if (kinds.includes("not-applicable")) return "not-applicable";
   return null;
 }
 
@@ -661,7 +670,7 @@ export function journeyEvidenceProven(
   fileOnCommit: (repo: string, path: string) => boolean,
   journeySpec?: string,
 ): boolean {
-  const evidence = journeyEvidenceIn(declared) ?? journeyEvidenceIn(receipt);
+  const evidence = journeyEvidenceIn(`${declared}\n${receipt}`);
   if (evidence === "not-applicable") return true;
   if (evidence !== "recorded" && evidence !== "blocked") return false;
   const proofs = parseJourneyProofs(`${declared}\n${receipt}`, journeySpec);

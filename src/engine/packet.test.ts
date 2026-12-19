@@ -148,6 +148,22 @@ describe("journey evidence", () => {
     assert.equal(journeyEvidenceProven(declared, "walked the journey", () => false), false);
   });
 
+  it("keeps the stronger journey evidence when ground and the build receipt disagree", () => {
+    const skip = handoff((d) => { d.journeyEvidence = "not-applicable"; });
+    const raised = handoff((d) => {
+      d.journeyEvidence = "recorded";
+      d.journeyProofs = [{ kind: "recording", url: "https://example.test/walk.png" }];
+    });
+    const blocked = handoff((d) => { d.journeyEvidence = "blocked"; });
+    assert.equal(journeyRequiresProof(`${skip}\n${raised}`), true);
+    assert.equal(journeyRequiresProof(`${raised}\n${skip}`), true);
+    assert.equal(journeyRequiresProof(`${skip}\n${blocked}`), true);
+    assert.equal(journeyEvidenceProven(skip, raised, () => false), true);
+    assert.equal(journeyEvidenceProven(skip, blocked, () => false), false);
+    assert.equal(journeyEvidenceProven(raised, skip, () => false), false);
+    assert.equal(journeyEvidenceProven(`${skip}\n${raised}`, raised, () => false), true);
+  });
+
   it("accepts a route test only when the file is on the commit", () => {
     const declared = handoff((d) => {
       d.journeyEvidence = "recorded";

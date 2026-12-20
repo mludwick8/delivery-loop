@@ -3840,13 +3840,15 @@ export async function applyOwnerHeal(
     criteriaRevision: ticket.criteriaRevision,
     reason,
   });
+  const failure = failureContext ? `${reason}\n\n${failureContext}` : reason;
   const prompt = ownerHealPrompt({
-    reason: failureContext ? `${reason}\n\n${failureContext}` : reason,
+    reason: failure,
     tokenEnv: deps.pack.commitActorTokenEnv,
     issue: ticket.identifier,
     releaseTags: releaseTagsForHeal(),
     previousCause: prior?.cause,
     previousOwner: prior?.owner,
+    repoNames: deps.pack.repos.map((repo) => repo.name),
   });
   const eligibility = await checkEligibility(deps, ticket);
   if (eligibility.outcome !== "eligible") throw new EligibilityGateError(eligibility);
@@ -3901,7 +3903,7 @@ export async function applyOwnerHeal(
     stopHealPage(deps);
     return "unparsed";
   }
-  const choice = healChoice(text, reason, deps.pack.repos.map((repo) => repo.name));
+  const choice = healChoice(text, failure, deps.pack.repos.map((repo) => repo.name));
   if (!choice) {
     await observeWorker(deps, {
       ticket: ticket.identifier,

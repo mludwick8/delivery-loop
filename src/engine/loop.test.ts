@@ -4155,6 +4155,25 @@ describe("loop", () => {
     assert.equal(checks, 2);
   });
 
+  it("accepts a cause quoted from the client failure report", async () => {
+    const env = harness(BUILDABLE, { quality: "failure" });
+    const report = "Element /titles did not render the season column.";
+    env.deps.ownerHealContext = async () => `## Verifier failure report\n${report}`;
+    env.deps.ownerHeal = async () => JSON.stringify({
+      heal: "edit",
+      cause: report,
+      owner: "api/src/owner.ts",
+    });
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "land-blocked");
+    assert.match(result.detail, /procedure owner was edited/);
+    const heals = env.deliveryState().markers.filter((marker) => marker.kind === "owner-heal");
+    assert.equal(heals.length, 1);
+    const body = JSON.parse(heals[0]?.body ?? "{}") as { cause: string; owner: string };
+    assert.equal(body.cause, report);
+    assert.equal(body.owner, "api/src/owner.ts");
+  });
+
   it("does not write a second marker when the same cause and owner are repeated", async () => {
     const env = harness(BUILDABLE);
     const key = "heal:quality:api:quality failure";

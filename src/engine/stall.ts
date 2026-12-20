@@ -235,6 +235,7 @@ export function ownerHealPrompt(input: {
   releaseTags?: readonly string[];
   previousCause?: string | null;
   previousOwner?: string | null;
+  repoNames?: readonly string[];
 }): string {
   const token = input.tokenEnv?.trim();
   const branch = input.issue?.trim() ? `engine-heal/${input.issue.trim()}` : "engine-heal/<ticket>";
@@ -255,9 +256,14 @@ export function ownerHealPrompt(input: {
       ? `Push the runner package with the token in \`${token}\`. Do not use GITHUB_TOKEN. An installation token must not merge that package.`
       : "Push the runner package with the commit-actor token. Do not use GITHUB_TOKEN. An installation token must not merge that package.",
   ].join(" ");
+  const names = (input.repoNames ?? []).map((name) => name.trim()).filter(Boolean);
+  const named = names.length > 0
+    ? `Name the owner as \`<repo>/<path>\`, where \`<repo>\` is exactly one of: ${names.map((name) => `\`${name}\``).join(", ")}, or \`runner\` for this package.`
+    : "";
   const decide = [
     `End with one JSON object ${HEAL_DECISION_JSON}. One fence is accepted. Any other text is not a decision.`,
     HEAL_EDIT_RULE,
+    named,
     "wait and login stay as they are, with no cause and no owner.",
     "edit lands that trunk, unless the owner is the package that executes this loop. That edit opens the engine-heal pull request and does not merge to main.",
     "A cause that is not a line from this failure, or an owner that is not one repo and path, is not a decision.",

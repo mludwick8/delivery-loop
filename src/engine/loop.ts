@@ -3855,7 +3855,9 @@ export async function applyOwnerHeal(
   let joined: WorkerResult | null = null;
   let healRunId = "heal";
   let candidate: OwnerRepairCandidate | null = null;
-  let base = "";
+  // Read the base before the worker starts. A trunk that moves during the heal
+  // must not make the candidate's diff look like it removed other commits.
+  let base = (deps.lookupHead ?? lookupRemoteHead)(home.url, home.trunk) ?? "";
   try {
     if (deps.ownerHeal) {
       const produced = await deps.ownerHeal({
@@ -3887,7 +3889,6 @@ export async function applyOwnerHeal(
       text = joined.text;
       candidate = ownerCandidate(joined, home.url);
     }
-    base = (deps.lookupHead ?? lookupRemoteHead)(home.url, home.trunk) ?? "";
   } catch {
     await observeWorker(deps, {
       ticket: ticket.identifier,

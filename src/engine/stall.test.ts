@@ -137,6 +137,13 @@ describe("stall", () => {
     );
   });
 
+  it("names the repos an owner path may use", () => {
+    const prompt = ownerHealPrompt({ reason: "quality failure", repoNames: ["api", "web"] });
+    assert.match(prompt, /`<repo>\/<path>`/);
+    assert.match(prompt, /`api`, `web`/);
+    assert.equal(ownerHealPrompt({ reason: "quality failure" }).includes("<repo>/<path>"), true);
+  });
+
   it("quotes the stored cause and owner and matches the conduct heal bullet", () => {
     const prompt = ownerHealPrompt({
       reason: "quality failure",

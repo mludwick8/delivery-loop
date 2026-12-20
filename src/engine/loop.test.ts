@@ -522,6 +522,7 @@ describe("loop", () => {
     assert.match(prompt, /criteria is the acceptance matrix/);
     assert.match(prompt, /reuse those ids and that text/);
     assert.match(prompt, /journeyEvidence/);
+    assert.match(prompt, /Classify journeyEvidence from the outcome a person finishes in the code/);
     assert.match(prompt, /A criterion is an outcome a person finishes on that journey/);
     assert.match(prompt, /Showing that the reported symptom is gone is not that proof/);
     assert.match(prompt, /Land repos: api/);
@@ -864,6 +865,100 @@ describe("loop", () => {
       ["API-2:skipped-graph", "API-1:landed", "API-2:landed"],
     );
     assert.ok(reads >= 2);
+  });
+
+  it("does not start another sweep worker after a queried diagnosis", async () => {
+    const env = harness(handoffText((draft) => {
+      draft.verdict = "NEEDS DIAGNOSIS";
+      draft.evidence = "queried";
+    }));
+    let starts = 0;
+    const start = env.deps.worker.start.bind(env.deps.worker);
+    env.deps.worker.start = async (input) => {
+      starts += 1;
+      return start(input);
+    };
+    const first = await sweep(env.deps);
+    assert.deepEqual(first.map((row) => row.outcome), ["verdict"]);
+    assert.equal(starts, 1);
+    assert.equal(env.comments.length, 1);
+    const second = await sweep(env.deps);
+    assert.deepEqual(second.map((row) => `${row.outcome}:${row.detail}`), ["skipped-settled:diagnosis-queried"]);
+    assert.equal(starts, 1);
+    assert.equal(env.comments.length, 1);
+    const delivered = await runTicket(env.deps, ticket());
+    assert.equal(delivered.outcome, "verdict");
+    assert.equal(starts, 2);
+  });
+
+  it("starts the sweep again when the diagnosis did not read a live system", async () => {
+    const env = harness(handoffText((draft) => {
+      draft.verdict = "NEEDS DIAGNOSIS";
+      draft.evidence = null;
+    }));
+    let starts = 0;
+    const start = env.deps.worker.start.bind(env.deps.worker);
+    env.deps.worker.start = async (input) => {
+      starts += 1;
+      return start(input);
+    };
+    await sweep(env.deps);
+    await sweep(env.deps);
+    assert.equal(starts, 2);
+  });
+
+  it("starts the sweep again when the ticket text changes after a queried diagnosis", async () => {
+    const env = harness(handoffText((draft) => {
+      draft.verdict = "NEEDS DIAGNOSIS";
+      draft.evidence = "queried";
+    }));
+    let starts = 0;
+    const start = env.deps.worker.start.bind(env.deps.worker);
+    env.deps.worker.start = async (input) => {
+      starts += 1;
+      return start(input);
+    };
+    await sweep(env.deps);
+    const revision = "b".repeat(64);
+    env.deps.tracker.listIntake = async () => [ticket({ criteriaRevision: revision })];
+    env.deps.tracker.get = async (id) => ticket({ identifier: id, criteriaRevision: revision });
+    const again = await sweep(env.deps);
+    assert.equal(starts, 2);
+    assert.deepEqual(again.map((row) => row.outcome), ["verdict"]);
+  });
+
+  it("copies a duplicate card onto the owner before canceling it", async () => {
+    const env = harness(handoffText((draft) => { draft.ringJoin = "QUI-1900"; }));
+    const notes: { id: string; body: string }[] = [];
+    env.deps.tracker.comment = async (id, body) => {
+      notes.push({ id, body });
+      env.comments.push(body);
+    };
+    const card = ticket({ title: "Payment failed", body: "stripe:in_1 stack" });
+    const result = await runTicket(env.deps, card);
+    assert.equal(result.detail, "DUPLICATE");
+    assert.equal(env.state(), "Canceled");
+    const kept = notes.filter((row) => row.id === "QUI-1900");
+    assert.equal(kept.length, 1);
+    assert.match(kept[0]?.body ?? "", /^Evidence kept from API-1\./);
+    assert.match(kept[0]?.body ?? "", /stripe:in_1 stack/);
+    assert.match(kept[0]?.body ?? "", /Payment failed/);
+    env.deps.tracker.get = async (id) => ticket({
+      identifier: id,
+      comments: notes.filter((row) => row.id === id).map((row) => ({ body: row.body })),
+    });
+    await runTicket(env.deps, card);
+    assert.equal(notes.filter((row) => row.id === "QUI-1900").length, 1);
+  });
+
+  it("leaves the duplicate open when the owner note fails", async () => {
+    const env = harness(handoffText((draft) => { draft.ringJoin = "QUI-1900"; }));
+    env.deps.tracker.comment = async (id, body) => {
+      if (id === "QUI-1900") throw new Error("linear down");
+      env.comments.push(body);
+    };
+    await assert.rejects(() => runTicket(env.deps, ticket()), /linear down/);
+    assert.equal(env.state(), "Todo");
   });
 
   it("puts universal conduct ahead of the install build doc", async () => {
@@ -1420,7 +1515,60 @@ describe("loop", () => {
     assert.match(build, /journeyProofs/);
     assert.match(build, /kind: recording/);
     assert.match(build, /non-mutating view or test data/);
+    assert.match(build, /Raise not-applicable to recorded or blocked/);
+    assert.match(build, /Do not lower recorded or blocked/);
     assert.doesNotMatch(build, /real booking/);
+  });
+
+  it("stays off complete when the build raises a skipped journey and the proof is missing", async () => {
+    const ground = BUILDABLE;
+    const raised = revise(BUILDABLE, (draft) => { draft.journeyEvidence = "recorded"; });
+    const env = harness(ground);
+    let joins = 0;
+    env.deps.worker.join = async () => {
+      joins += 1;
+      return { status: "finished", branch: "delivery/api-1", head: "abc", text: joins === 1 ? ground : raised };
+    };
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "journey-missing");
+    assert.equal(env.merged(), true);
+    assert.equal(env.state(), "Todo");
+  });
+
+  it("marks completion when the build raises a skipped journey and the recording URL is in the receipt", async () => {
+    const url = "https://example.test/artifacts/signup.mp4";
+    const ground = BUILDABLE;
+    const raised = revise(BUILDABLE, (draft) => {
+      draft.journeyEvidence = "recorded";
+      draft.journeyProofs = [{ kind: "recording", url }];
+    });
+    const env = harness(ground);
+    let joins = 0;
+    env.deps.worker.join = async () => {
+      joins += 1;
+      return { status: "finished", branch: "delivery/api-1", head: "abc", text: joins === 1 ? ground : `${raised}\n${url}` };
+    };
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "landed");
+    assert.equal(env.state(), "Dev Complete");
+  });
+
+  it("still requires proof when the build lowers a recorded journey to not-applicable", async () => {
+    const url = "https://example.test/artifacts/signup.mp4";
+    const ground = revise(BUILDABLE, (draft) => {
+      draft.journeyEvidence = "recorded";
+      draft.journeyProofs = [{ kind: "recording", url }];
+    });
+    const lowered = revise(BUILDABLE, (draft) => { draft.journeyEvidence = "not-applicable"; });
+    const env = harness(ground);
+    let joins = 0;
+    env.deps.worker.join = async () => {
+      joins += 1;
+      return { status: "finished", branch: "delivery/api-1", head: "abc", text: joins === 1 ? ground : lowered };
+    };
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "journey-missing");
+    assert.equal(env.state(), "Todo");
   });
 
   it("heals missing post-land journey proof once and does not start a second build", async () => {

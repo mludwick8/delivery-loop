@@ -169,6 +169,46 @@ function jsonValue(text: string): unknown {
   }
 }
 
+/** First JSON object or array, even when later text follows a pretty-printed value. */
+function firstJsonValue(text: string): unknown {
+  const src = text.trimStart();
+  if (!src.startsWith("{") && !src.startsWith("[")) return null;
+  let depth = 0;
+  let inString = false;
+  let escape = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inString) {
+      if (escape) {
+        escape = false;
+        continue;
+      }
+      if (ch === "\\") {
+        escape = true;
+        continue;
+      }
+      if (ch === "\"") inString = false;
+      continue;
+    }
+    if (ch === "\"") {
+      inString = true;
+      continue;
+    }
+    if (ch === "{" || ch === "[") depth += 1;
+    else if (ch === "}" || ch === "]") {
+      depth -= 1;
+      if (depth === 0) {
+        try {
+          return JSON.parse(src.slice(0, i + 1));
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 function priorRequest(value: unknown): PriorRequest | null {
   const row = record(value);
   if (!row || !knownKeys(row, ["kind", "identifier"])) return null;
@@ -506,6 +546,11 @@ export function verdictForGround(identifier: string, text: string): Verdict | nu
   return parseVerdict(text);
 }
 
+/** Plain text. An audit heading is removed by the install janitor. */
+export function joinedEvidenceNote(identifier: string, title: string, body: string, handoff: string): string {
+  return [`Evidence kept from ${identifier.trim()}.`, "", title.trim(), "", body.trim(), "", publishedHandoff(handoff).trim()].join("\n");
+}
+
 export function parseWorkOrder(text: string): WorkOrder | null {
   return readHandoff(text)?.workOrder ?? null;
 }
@@ -543,7 +588,7 @@ export function parseJourneyEvidence(text: string): JourneyEvidence | null {
 
 /** `recorded` and `blocked` both wait on real proof. `not-applicable` does not. */
 export function journeyRequiresProof(text: string): boolean {
-  const kind = parseJourneyEvidence(text);
+  const kind = journeyEvidenceIn(text);
   return kind === "recorded" || kind === "blocked";
 }
 
@@ -555,6 +600,33 @@ export function citedCommitShas(text: string): string[] {
 /** The handoff says a live system was read. */
 export function citesQuery(text: string): boolean {
   return readHandoff(text)?.evidence === "queried";
+}
+
+export const INTAKE_ANSWER_KIND = "intake-answer";
+
+/**
+ * A queried diagnosis is a finished answer. A missing read is an unfinished attempt.
+ * The sweep uses that split so a disagreement does not start another worker.
+ */
+export function diagnosisSettled(text: string): boolean {
+  const handoff = readHandoff(text);
+  return handoff?.verdict === "NEEDS DIAGNOSIS" && handoff.evidence === "queried";
+}
+
+export function intakeAnswerBody(criteriaRevision: string): string {
+  return JSON.stringify({ criteriaRevision, kind: "diagnosis-queried" });
+}
+
+export function intakeAnswerCurrent(body: string, criteriaRevision: string): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return false;
+  }
+  if (parsed === null || typeof parsed !== "object") return false;
+  const row = parsed as { criteriaRevision?: unknown; kind?: unknown };
+  return row.criteriaRevision === criteriaRevision && row.kind === "diagnosis-queried";
 }
 
 /**
@@ -638,16 +710,26 @@ export function parseJourneyProofs(text: string, journeySpec?: string): JourneyP
 /**
  * Journey evidence in one text.
  * A ground and a receipt are joined before the proof check. Each part can
- * carry its own fenced handoff, so the join has more than one fence and is
- * not one record. The evidence is the first of those handoffs that names it.
+ * carry its own handoff, so the join is not one record. `recorded` and
+ * `blocked` outrank `not-applicable`, so a later walk cannot be skipped by
+ * an earlier skip, and a later skip cannot drop a walk already named.
  */
 function journeyEvidenceIn(text: string): JourneyEvidence | null {
-  const direct = parseJourneyEvidence(text);
-  if (direct) return direct;
-  for (const match of text.matchAll(/```(?:json)?[ \t]*\n([\s\S]*?)\n```/g)) {
-    const kind = parseJourneyEvidence(match[1] ?? "");
-    if (kind) return kind;
+  const kinds: JourneyEvidence[] = [];
+  const take = (kind: JourneyEvidence | null) => {
+    if (kind) kinds.push(kind);
+  };
+  take(handoffFromValue(jsonValue(text))?.journeyEvidence ?? null);
+  take(handoffFromValue(firstJsonValue(text))?.journeyEvidence ?? null);
+  for (const line of text.split("\n")) {
+    take(handoffFromValue(jsonValue(line))?.journeyEvidence ?? null);
   }
+  for (const match of text.matchAll(/```(?:json)?[ \t]*\n([\s\S]*?)\n```/g)) {
+    take(readHandoff(match[1] ?? "")?.journeyEvidence ?? null);
+  }
+  if (kinds.includes("recorded")) return "recorded";
+  if (kinds.includes("blocked")) return "blocked";
+  if (kinds.includes("not-applicable")) return "not-applicable";
   return null;
 }
 
@@ -661,7 +743,7 @@ export function journeyEvidenceProven(
   fileOnCommit: (repo: string, path: string) => boolean,
   journeySpec?: string,
 ): boolean {
-  const evidence = journeyEvidenceIn(declared) ?? journeyEvidenceIn(receipt);
+  const evidence = journeyEvidenceIn(`${declared}\n${receipt}`);
   if (evidence === "not-applicable") return true;
   if (evidence !== "recorded" && evidence !== "blocked") return false;
   const proofs = parseJourneyProofs(`${declared}\n${receipt}`, journeySpec);

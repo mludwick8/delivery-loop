@@ -47,6 +47,10 @@ import {
 import { confirmLandBranches, lookupRemoteHead, renderBranch } from "./land-branches.js";
 import {
   citedCommitShas,
+  diagnosisSettled,
+  INTAKE_ANSWER_KIND,
+  intakeAnswerBody,
+  intakeAnswerCurrent,
   invariantExists,
   investigationBlocksBuild,
   journeyEvidenceBlocksBuild,
@@ -56,6 +60,8 @@ import {
   parseJourneyEvidence,
   parseJourneyProofs,
   publishedHandoff,
+  foreignRingJoin,
+  joinedEvidenceNote,
   parseStructuredJourneyProof,
   parseOutsideGrant,
   parsePriorRequest,
@@ -241,15 +247,38 @@ async function readDeliveryState(deps: LoopDeps, ticket: Ticket): Promise<Delive
     }
   }
   const staleWorkOrder = Boolean(workOrder && savedRevision !== ticket.criteriaRevision);
-  const markers = staleWorkOrder
-    ? stored.markers.filter((marker) => !["work-order", "land-resume", "land-pulls", "landed-commits", "proof-receipt", "active-promotion-stage"].includes(marker.kind))
+  const intakeAnswer = stored.markers.find((marker) => marker.kind === INTAKE_ANSWER_KIND);
+  const staleIntake = Boolean(intakeAnswer && !intakeAnswerCurrent(intakeAnswer.body, ticket.criteriaRevision));
+  const dropKinds = new Set<string>();
+  if (staleWorkOrder) {
+    for (const kind of ["work-order", "land-resume", "land-pulls", "landed-commits", "proof-receipt", "active-promotion-stage"]) {
+      dropKinds.add(kind);
+    }
+  }
+  if (staleIntake) dropKinds.add(INTAKE_ANSWER_KIND);
+  const markers = dropKinds.size > 0
+    ? stored.markers.filter((marker) => !dropKinds.has(marker.kind))
     : stored.markers;
   const stageReceipts = stored.stageReceipts.filter((receipt) => receipt.criteriaRevision === ticket.criteriaRevision);
-  const changed = staleWorkOrder || stageReceipts.length !== stored.stageReceipts.length;
+  const changed = staleWorkOrder || staleIntake || stageReceipts.length !== stored.stageReceipts.length;
   const state: DeliveryState = changed ? { ...stored, markers, stageReceipts } : stored;
   if (changed) await deps.tracker.stateStore.writeDeliveryState(ticket.identifier, state);
   states.set(ticket.identifier, state);
   return state;
+}
+
+async function keepJoinedEvidence(deps: LoopDeps, ticket: Ticket, ownerId: string, handoff: string): Promise<void> {
+  const owner = await deps.tracker.get(ownerId);
+  const note = joinedEvidenceNote(ticket.identifier, ticket.title, ticket.body, handoff);
+  const marker = note.split("\n", 1)[0] ?? "";
+  if (owner.comments.some((comment) => comment.body.includes(marker))) return;
+  await deps.tracker.comment(ownerId, note);
+}
+
+async function diagnosisAnswerHeld(deps: LoopDeps, ticket: Ticket): Promise<boolean> {
+  const state = await readDeliveryState(deps, ticket);
+  const marker = state.markers.find((item) => item.kind === INTAKE_ANSWER_KIND);
+  return Boolean(marker && intakeAnswerCurrent(marker.body, ticket.criteriaRevision));
 }
 
 async function writeDeliveryState(deps: LoopDeps, ticket: Ticket, state: DeliveryState): Promise<void> {
@@ -310,6 +339,7 @@ export type TicketResult = {
     | "skipped-graph"
     | "skipped-lease"
     | "skipped-page"
+    | "skipped-settled"
     | "verdict"
     | "missing-connector"
     | "missing-credential"
@@ -612,10 +642,11 @@ function groundPrompt(ticket: Ticket, deps: LoopDeps): string {
     "A cited query is the start of the investigation. While two records disagree, the verdict stays NEEDS DIAGNOSIS. A code change waits until a probe shows the outside system did what we asked and this repository's code did something else.",
     "evidence not-applicable means nothing is already wrong. not-applicable is unfinished when a live system was read. A cited query without a killed alternative stays in intake.",
     "Every BUILDABLE handoff sets journeyEvidence to recorded, not-applicable, or blocked.",
+    "Classify journeyEvidence from the outcome a person finishes in the code, not from whether the ticket named a screen.",
     "A criterion is an outcome a person finishes on that journey. The proof performs that outcome. Showing that the reported symptom is gone is not that proof.",
     "not-applicable means the done-state is not a journey a person walks.",
     `recorded means journeyProofs names the proof. A web proof is { kind: recording, url } for an https recording or screenshot (png, jpg, jpeg, webp, gif, mp4, webm, mov, or an /artifacts/ URL). A mobile proof is { kind: route-test, repo, path } on the exact landed commit whose path matches \`${deps.pack.journeySpec?.trim() || DEFAULT_JOURNEY_SPEC}\`. A sentence is not proof. A PostHog replay or embedded link on posthog.com counts. A presigned link that expires does not. A spec outside that pattern stays in intake. If the route test is not on the landed commit, the engine checks configured delivery-stage refs (or the repo trunk when refs are not configured); promotion receipts remain bound to the exact landed SHAs and criteria revision.`,
-    "blocked means this run did not produce the proof. The build still verifies it, and the ticket stays off complete until the proof is real. A missing journeyEvidence stays in intake. not-applicable is the only value that skips the walk.",
+    "blocked means this run did not produce the proof. The build still verifies it, and the ticket stays off complete until the proof is real. A missing journeyEvidence stays in intake. not-applicable is the only value that skips the walk. The build re-checks the change and may raise not-applicable. It does not lower recorded or blocked.",
     `Enabled connectors: ${deps.pack.connectors.join(", ") || "(none)"}`,
     landRepoLine(deps.pack),
     designPromptLines(ticket, deps),
@@ -639,6 +670,9 @@ function designPromptLines(ticket: Ticket, deps: LoopDeps): string {
 
 function journeyWalkText(spec: string): string {
   return [
+    "After the change, set journeyEvidence again from the outcome a person finishes.",
+    "The ground value does not lock that field. Raise not-applicable to recorded or blocked when the change is a journey a person walks. Do not lower recorded or blocked to not-applicable.",
+    "End with one JSON handoff that names journeyEvidence and journeyProofs.",
     "When journeyEvidence is recorded or blocked, this build walk is the verification.",
     "A criterion is an outcome a person finishes on that journey. The proof performs that outcome. Showing that the reported symptom is gone is not that proof.",
     "Use the computer on this agent. Open the running build that contains this change.",
@@ -1246,6 +1280,9 @@ async function runHeldTicket(
       `**Verdict:** ${verdict ?? "MISSING"}\n\n${publishedHandoff(ground.text)}`,
     );
     if (verdict) {
+      if (diagnosisSettled(ground.text)) {
+        await writeMarker(deps, ticket, INTAKE_ANSWER_KIND, intakeAnswerBody(ticket.criteriaRevision));
+      }
       const commits =
         verdict === "ALREADY SHIPPED"
           ? trunkTicketCommits(deps, ticket.identifier, ground.text)
@@ -1289,6 +1326,8 @@ async function runHeldTicket(
           ground.text,
         );
       }
+      const owner = verdict === "DUPLICATE" ? foreignRingJoin(ground.text, ticket.identifier) : null;
+      if (owner) await keepJoinedEvidence(deps, ticket, owner, ground.text);
       if (parked) await deps.tracker.setState(ticket.identifier, parked, ticket.criteriaRevision);
     }
     return {
@@ -4872,6 +4911,10 @@ async function sweepTickets(deps: LoopDeps): Promise<TicketResult[]> {
       blocked.add(result.identifier);
       return;
     }
+    if (result.outcome === "skipped-settled") {
+      settled.add(result.identifier);
+      return;
+    }
     settled.add(result.identifier);
     if (result.outcome === "landed" || result.outcome === "verdict") {
       blocked.clear();
@@ -4944,6 +4987,16 @@ async function sweepTickets(deps: LoopDeps): Promise<TicketResult[]> {
             identifier: ticket.identifier,
             outcome: "skipped-graph",
             detail: graph.reasons.join("; "),
+          };
+          noteDone(deps, result);
+          settle(result, moved);
+          continue;
+        }
+        if (await diagnosisAnswerHeld(deps, ticket)) {
+          const result: TicketResult = {
+            identifier: ticket.identifier,
+            outcome: "skipped-settled",
+            detail: "diagnosis-queried",
           };
           noteDone(deps, result);
           settle(result, moved);

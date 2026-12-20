@@ -603,22 +603,6 @@ ${approval}`;
     assert.throws(() => loadPack(write(base.replace("promotionStages: []", deliver))), /approval is only valid on a ship stage/);
   });
 
-  it("keeps heal caps and leaves an absent cap at the runner default", () => {
-    const pack = loadPack(
-      write(`${base}
-heal:
-  maxAttempts: 4
-  caps:
-    quality-red: 2
-    ship-failed: 1
-`),
-    );
-    assert.equal(pack.heal?.maxAttempts, 4);
-    assert.equal(pack.heal?.caps?.["quality-red"], 2);
-    assert.equal(pack.heal?.caps?.["ship-failed"], 1);
-    assert.equal(loadPack(write(base)).heal, undefined);
-  });
-
   it("keeps the design block and defaults the Figma token env name", () => {
     const pack = loadPack(
       write(`${base}

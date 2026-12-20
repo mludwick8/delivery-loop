@@ -23,10 +23,14 @@ import {
   parseWorkOrder,
   publishedHandoff,
   citesQuery,
+  diagnosisSettled,
+  intakeAnswerBody,
+  intakeAnswerCurrent,
   investigationBlocksBuild,
   priorRequestBlocksBuild,
   parkStateForVerdict,
   foreignRingJoin,
+  joinedEvidenceNote,
   readHandoff,
   verdictForGround,
   type HandoffDraft,
@@ -148,6 +152,22 @@ describe("journey evidence", () => {
     assert.equal(journeyEvidenceProven(declared, "walked the journey", () => false), false);
   });
 
+  it("keeps the stronger journey evidence when ground and the build receipt disagree", () => {
+    const skip = handoff((d) => { d.journeyEvidence = "not-applicable"; });
+    const raised = handoff((d) => {
+      d.journeyEvidence = "recorded";
+      d.journeyProofs = [{ kind: "recording", url: "https://example.test/walk.png" }];
+    });
+    const blocked = handoff((d) => { d.journeyEvidence = "blocked"; });
+    assert.equal(journeyRequiresProof(`${skip}\n${raised}`), true);
+    assert.equal(journeyRequiresProof(`${raised}\n${skip}`), true);
+    assert.equal(journeyRequiresProof(`${skip}\n${blocked}`), true);
+    assert.equal(journeyEvidenceProven(skip, raised, () => false), true);
+    assert.equal(journeyEvidenceProven(skip, blocked, () => false), false);
+    assert.equal(journeyEvidenceProven(raised, skip, () => false), false);
+    assert.equal(journeyEvidenceProven(`${skip}\n${raised}`, raised, () => false), true);
+  });
+
   it("accepts a route test only when the file is on the commit", () => {
     const declared = handoff((d) => {
       d.journeyEvidence = "recorded";
@@ -185,6 +205,31 @@ describe("journey evidence", () => {
       true,
     );
     assert.equal(journeyEvidenceProven(declared, declared, () => false, spec), false);
+  });
+
+  it("keeps blocked journey evidence when a pretty-printed ground is joined to a build receipt", () => {
+    const declared = JSON.stringify(JSON.parse(handoff((d) => {
+      d.journeyEvidence = "blocked";
+      d.journeyProofs = [];
+    })), null, 2);
+    const receipt = "The route test is on the commit.\nJourney proof is not recorded.";
+    const stdout = JSON.stringify([{
+      kind: "route-test",
+      repo: "api",
+      path: "test/e2e/storefront-name-save.spec.ts",
+    }]);
+    const spec = "{e2e,integration_test,journey,test/e2e}/**";
+    assert.equal(parseJourneyEvidence(declared), "blocked");
+    assert.equal(
+      journeyEvidenceProven(
+        declared,
+        `${receipt}\n${stdout}`,
+        (repo, path) => repo === "api" && path === "test/e2e/storefront-name-save.spec.ts",
+        spec,
+      ),
+      true,
+    );
+    assert.equal(journeyEvidenceProven(declared, `${receipt}\n${stdout}`, () => false, spec), false);
   });
 
   it("reads journey evidence from each fence when a receipt repeats the ground", () => {
@@ -279,6 +324,11 @@ describe("journey evidence", () => {
       }),
       "Canceled",
     );
+    const note = joinedEvidenceNote("QUI-1901", "Payment failed", "stripe:in_1 stack", text);
+    assert.match(note, /^Evidence kept from QUI-1901\./);
+    assert.match(note, /Payment failed/);
+    assert.match(note, /stripe:in_1 stack/);
+    assert.match(note, /\*\*RING join:\*\* QUI-1900/);
   });
 
   it("parks on the install hold name and stops when that name is missing", () => {
@@ -411,6 +461,24 @@ describe("work order", () => {
     assert.equal(invariantExists("# none\n", "billing/commission-resolution", root, headings), true);
     assert.equal(invariantExists("# none\n", "billing/other", root, headings), false);
     assert.equal(invariantExists("# none\n", "billing/commission-resolution", root, []), false);
+  });
+
+  it("treats a queried diagnosis as a finished answer for this criteria revision", () => {
+    const queried = handoff((draft) => {
+      draft.verdict = "NEEDS DIAGNOSIS";
+      draft.evidence = "queried";
+    });
+    const unread = handoff((draft) => {
+      draft.verdict = "NEEDS DIAGNOSIS";
+      draft.evidence = null;
+    });
+    assert.equal(diagnosisSettled(queried), true);
+    assert.equal(diagnosisSettled(unread), false);
+    assert.equal(diagnosisSettled(handoff()), false);
+    const revision = "a".repeat(64);
+    const body = intakeAnswerBody(revision);
+    assert.equal(intakeAnswerCurrent(body, revision), true);
+    assert.equal(intakeAnswerCurrent(body, "b".repeat(64)), false);
   });
 });
 

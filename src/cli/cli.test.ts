@@ -331,7 +331,7 @@ describe("page chain", () => {
     const exhausted = join(dir, "exhausted");
     recordPageChain([{ identifier: "QUI-1", outcome: "land-blocked", detail: "next page" }], paused);
     recordPageChain([{ identifier: "QUI-1", outcome: "landed", detail: "done" }], finished);
-    recordPageChain([{ identifier: "QUI-1", outcome: "heal-exhausted", detail: "quality-red" }], exhausted);
+    recordPageChain([{ identifier: "QUI-1", outcome: "worker-failed", detail: "quality-red" }], exhausted);
     assert.equal(readFileSync(paused, "utf8"), "chain=true\n");
     assert.equal(existsSync(finished), false);
     assert.equal(existsSync(exhausted), false);

@@ -1,15 +1,21 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import {
-  DEFAULT_HEAL_CAP,
-  exhaustedFailureType,
-  healExhaustedNotice,
+  classifyOwnerDiff,
+  differentFailureLine,
+  editCounts,
   failureTypeForHealKey,
-  healCapFor,
-  healVerdict,
+  healChoice,
+  HEAL_DECISION_JSON,
+  HEAL_EDIT_RULE,
+  ownerHealPrompt,
+  recordedDiagnosis,
   shipNoSignature,
   stallOwner,
+  UNCHANGED_APPROACH,
 } from "./stall.ts";
 
 describe("stall", () => {
@@ -30,7 +36,7 @@ describe("stall", () => {
     assert.equal(stallOwner({ kind: "quality", cause: "environment", healsAlready: 1 }), "install");
   });
 
-  it("maps owner-edit keys to failure caps", () => {
+  it("maps a heal key to the type stored on the marker", () => {
     assert.equal(failureTypeForHealKey("heal:quality:api:red"), "quality-red");
     assert.equal(failureTypeForHealKey("heal:merge:conflict"), "merge-conflict");
     assert.equal(failureTypeForHealKey("heal:promote:stage-one"), "promote-failed");
@@ -41,27 +47,6 @@ describe("stall", () => {
     assert.equal(failureTypeForHealKey("custom:key"), "other");
   });
 
-  it("keeps configured caps and label-based exhaustion", () => {
-    assert.equal(healCapFor(undefined, "ship-failed"), DEFAULT_HEAL_CAP);
-    assert.equal(healCapFor({ maxAttempts: 5 }, "ship-failed"), 5);
-    assert.equal(healCapFor({ maxAttempts: 5, caps: { "ship-failed": 1 } }, "ship-failed"), 1);
-    assert.equal(healCapFor({ caps: { "quality-red": 0 } }, "quality-red"), 0);
-    assert.equal(exhaustedFailureType({ labels: ["heal-exhausted", "merge-conflict"] }), "merge-conflict");
-    assert.equal(exhaustedFailureType({ labels: ["heal-exhausted"] }), "heal-exhausted");
-    assert.equal(exhaustedFailureType({ labels: [] }), null);
-    assert.equal(exhaustedFailureType({
-      markers: [{ kind: "heal-exhausted", body: "promote-failed" }],
-    }), "promote-failed");
-    assert.equal(
-      healExhaustedNotice(
-        "promote-failed",
-        "qws-gha-workspace cannot read qws/verify/development. Terraform change for infra (not applied): diff",
-      ),
-      "**Stopped.** promote-failed reached its heal cap. qws-gha-workspace cannot read qws/verify/development. Another page will not start.",
-    );
-  });
-
-
   it("treats a different failure of the same command as a new no", () => {
     const social = shipNoSignature("waiting for build\nmissing required attribute socialMedia");
     const other = shipNoSignature("missing required attribute exportCompliance");
@@ -71,10 +56,106 @@ describe("stall", () => {
     assert.equal(shipNoSignature(""), "");
     assert.equal(shipNoSignature("ok"), "ok");
     assert.equal(shipNoSignature("error token abcdefghijklmnopqrstuvwxyz123456"), "error token");
-    assert.equal(healVerdict("{\"heal\":\"wait\"}"), "wait");
-    assert.equal(healVerdict("{\"heal\":\"login\"}"), "login");
-    assert.equal(healVerdict("{\"heal\":\"edit\"}"), "edit");
-    assert.equal(healVerdict("**Verdict:** BUILDABLE"), null);
-    assert.equal(healVerdict("```json\n{\"heal\":\"wait\"}\n```"), "wait");
+    const failure = "Quality returned no on `api` branch `delivery/api-1`.\nquality failure";
+    const repos = ["api"];
+    assert.deepEqual(healChoice("{\"heal\":\"wait\"}", failure, repos), { heal: "wait" });
+    assert.deepEqual(healChoice("{\"heal\":\"login\"}", failure, repos), { heal: "login" });
+    assert.equal(healChoice("{\"heal\":\"edit\"}", failure, repos), null);
+    assert.equal(healChoice("{\"heal\":\"edit\",\"approach\":\"fix the owner\"}", failure, repos), null);
+    assert.equal(healChoice("{\"heal\":\"edit\",\"cause\":\"not in the failure text\",\"owner\":\"api/src/owner.ts\"}", failure, repos), null);
+    assert.equal(healChoice("{\"heal\":\"edit\",\"cause\":\"too short\",\"owner\":\"api/src/owner.ts\"}", failure, repos), null);
+    assert.deepEqual(
+      healChoice("{\"heal\":\"edit\",\"cause\":\" quality   failure \",\"owner\":\"api/src/owner.ts\"}", failure, repos),
+      { heal: "edit", cause: "quality failure", owner: "api/src/owner.ts" },
+    );
+    assert.equal(healChoice("{\"heal\":\"edit\",\"cause\":\"quality failure\",\"owner\":\"other/src/owner.ts\"}", failure, repos), null);
+    assert.equal(healChoice("{\"heal\":\"edit\",\"cause\":\"quality failure\",\"owner\":\"api/../owner.ts\"}", failure, repos), null);
+    assert.deepEqual(
+      healChoice("{\"heal\":\"edit\",\"cause\":\"quality failure\",\"owner\":\"runner/src/engine/stall.ts\"}", failure, repos),
+      { heal: "edit", cause: "quality failure", owner: "runner/src/engine/stall.ts" },
+    );
+    assert.equal(healChoice("**Verdict:** BUILDABLE", failure, repos), null);
+    assert.deepEqual(healChoice("```json\n{\"heal\":\"wait\"}\n```", failure, repos), { heal: "wait" });
+    assert.equal(differentFailureLine("quality failure", "Quality failure"), false);
+    assert.equal(differentFailureLine("quality failure on the branch", "quality failure"), false);
+    assert.equal(differentFailureLine("quality failure", "Quality returned no on `api` branch `delivery/api-1`."), true);
+    assert.equal(editCounts(null, { cause: "quality failure", owner: "api/src/owner.ts" }, "changed"), true);
+    assert.equal(editCounts(null, { cause: "quality failure", owner: "api/src/owner.ts" }, "missing"), false);
+    assert.equal(
+      editCounts(
+        { cause: "quality failure", owner: "api/src/owner.ts" },
+        { cause: "quality   failure", owner: "api/src/owner.ts" },
+        "changed",
+      ),
+      false,
+    );
+    assert.equal(
+      editCounts(
+        { cause: "quality failure", owner: "api/src/owner.ts" },
+        { cause: "Quality returned no on `api` branch `delivery/api-1`.", owner: "api/src/owner.ts" },
+        "changed",
+      ),
+      true,
+    );
+    assert.equal(
+      editCounts(
+        { cause: "quality failure", owner: "api/src/owner.ts" },
+        { cause: "quality failure", owner: "api/src/other.ts" },
+        "changed",
+      ),
+      true,
+    );
+    const markers = [
+      { kind: "owner-heal", body: JSON.stringify({ key: "heal:quality:api:red", cause: "quality failure", owner: "api/src/owner.ts" }) },
+      { kind: "owner-heal", body: JSON.stringify({ key: "other", cause: "quality failure", owner: "api/src/other.ts" }) },
+      { kind: "owner-heal", body: JSON.stringify({ key: "heal:quality:api:red", type: "quality-red", reason: "no" }) },
+    ];
+    assert.equal(recordedDiagnosis(markers, "heal:quality:api:red"), null);
+    assert.deepEqual(recordedDiagnosis(markers, "other"), { cause: "quality failure", owner: "api/src/other.ts" });
+    assert.deepEqual(recordedDiagnosis(markers.slice(0, 1), "heal:quality:api:red"), { cause: "quality failure", owner: "api/src/owner.ts" });
+    assert.equal(classifyOwnerDiff({ path: "src/owner.ts", patch: null, existedOnParent: true, changedPaths: ["src/owner.test.ts"] }), "test-only");
+    assert.equal(classifyOwnerDiff({ path: "src/owner.test.ts", patch: "+real\n", existedOnParent: true, changedPaths: ["src/owner.test.ts"] }), "test-only");
+    assert.equal(classifyOwnerDiff({ path: "src/owner.ts", patch: null, existedOnParent: true, changedPaths: [] }), "missing");
+    assert.equal(classifyOwnerDiff({ path: "src/new.ts", patch: "+real\n", existedOnParent: false, changedPaths: ["src/new.ts"] }), "new-file");
+    assert.equal(
+      classifyOwnerDiff({
+        path: "src/owner.ts",
+        patch: "--- a/src/owner.ts\n+++ b/src/owner.ts\n@@ -1 +1 @@\n+// note\n+\n+ * kept\n+-- sql\n",
+        existedOnParent: true,
+        changedPaths: ["src/owner.ts"],
+      }),
+      "comment-only",
+    );
+    assert.equal(
+      classifyOwnerDiff({
+        path: "src/owner.ts",
+        patch: "--- a/src/owner.ts\n+++ b/src/owner.ts\n@@ -1 +1 @@\n-old\n+return the owner\n",
+        existedOnParent: true,
+        changedPaths: ["src/owner.ts"],
+      }),
+      "changed",
+    );
+  });
+
+  it("quotes the stored cause and owner and matches the conduct heal bullet", () => {
+    const prompt = ownerHealPrompt({
+      reason: "quality failure",
+      previousCause: "quality failure",
+      previousOwner: "api/src/owner.ts",
+    });
+    assert.match(prompt, /The previous edit quoted "quality failure" in `api\/src\/owner.ts`/);
+    assert.equal(prompt.includes(HEAL_EDIT_RULE), true);
+    assert.equal(prompt.includes(HEAL_DECISION_JSON), true);
+    assert.equal(prompt.includes("approach"), false);
+    assert.equal(
+      UNCHANGED_APPROACH,
+      "The edit did not quote a new line from this failure and change the file that owns it, so the check is not run again. The next page heals again.",
+    );
+    const first = ownerHealPrompt({ reason: "quality failure" });
+    assert.equal(first.includes("previous edit"), false);
+    const skill = readFileSync(join(import.meta.dirname, "../../conduct/conduct/SKILL.md"), "utf8");
+    assert.equal(skill.includes(HEAL_EDIT_RULE), true);
+    assert.equal(skill.includes(HEAL_DECISION_JSON), true);
+    assert.equal(skill.includes("approach"), false);
   });
 });

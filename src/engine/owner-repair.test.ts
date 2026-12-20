@@ -22,7 +22,12 @@ it("owns exact-SHA cold quality, landing and native release handoff for differen
       "deadline",
       "no-change",
       "foreign-repo",
-      "pull-request-only",
+      "pull-request",
+      "pull-request-behind",
+      "pull-request-resolved-head",
+      "pull-request-already-merged",
+      "pull-request-quality-fails",
+      "pull-request-branch-missing",
     ]) {
       const directory = mkdtempSync(join(tmpdir(), "owner-repair-contract-"));
       const git = (...args: string[]) => {
@@ -48,6 +53,12 @@ it("owns exact-SHA cold quality, landing and native release handoff for differen
         git("add", "owner.txt");
         git("commit", "-m", "Repair owner");
         const head = git("rev-parse", "HEAD");
+        if (mode === "pull-request-resolved-head") {
+          writeFileSync(join(directory, "owner.txt"), "after a branch update\n");
+          git("add", "owner.txt");
+          git("commit", "-m", "Move the repair branch");
+        }
+        const resolvedHead = git("rev-parse", "HEAD");
         git("checkout", "main");
         if (mode === "already-landed") git("merge", "--ff-only", "owner-repair");
         mkdirSync(join(directory, "node_modules"));
@@ -124,14 +135,31 @@ it("owns exact-SHA cold quality, landing and native release handoff for differen
         };
         let quality = 0,
           lands = 0,
+          pulls = 0,
+          merges = 0,
+          updates = 0,
+          lists = 0,
+          mergeChecks = 0,
           writes = 0;
+        const mergeSha = "f".repeat(40);
+        const updatedHead = "1".repeat(40);
+        const pullRequestRoute =
+          mode === "pull-request" ||
+          mode === "pull-request-behind" ||
+          mode === "pull-request-resolved-head" ||
+          mode === "pull-request-already-merged" ||
+          mode === "pull-request-quality-fails" ||
+          mode === "pull-request-branch-missing";
         let trunk =
           mode === "already-landed" ? head : mode === "trunk-moved" ? "c".repeat(40) : base;
+        let branchHead = mode === "pull-request-resolved-head" ? resolvedHead : head;
         const originalState = structuredClone(state);
         const deps: LoopDeps = {
           pack,
           cwd: directory,
           report() {},
+          ...(mode === "pull-request-quality-fails" ? { ciFixMax: 0 } : {}),
+          async sleep() {},
           tracker: {
             kind: "github",
             async listIntake() {
@@ -162,7 +190,11 @@ it("owns exact-SHA cold quality, landing and native release handoff for differen
           },
           worker: {
             kind: "http",
-            contractFor: () => ({ lease: "none", publication: "worker", scope: "test" }),
+            contractFor: () => ({
+              lease: "none",
+              publication: mode === "pull-request-quality-fails" ? "runner" : "worker",
+              scope: "test",
+            }),
             async start() {
               assert.fail("Landing must not start another model");
             },
@@ -176,6 +208,7 @@ it("owns exact-SHA cold quality, landing and native release handoff for differen
               return "ahead";
             },
             async directLand(input) {
+              assert(!pullRequestRoute, "Pull-request landing must not fast-forward");
               assert.equal(quality, 1);
               assert.equal(input.expectedHeadSha, head);
               assert.equal(input.expectedBaseSha, base);
@@ -184,28 +217,109 @@ it("owns exact-SHA cold quality, landing and native release handoff for differen
               trunk = head;
               return head;
             },
-            async openPullRequest() {
-              assert.fail();
+            async openPullRequest(input) {
+              assert(pullRequestRoute, "Only the pull-request route opens a repair pull request");
+              assert.notEqual(
+                mode,
+                "pull-request-already-merged",
+                "An already merged repair must not open another pull request",
+              );
+              assert.equal(input.repoUrl, repo.url);
+              assert.equal(input.title, "TEST-1: owner repair");
+              assert.equal(input.body, "Owner repair for TEST-1 on `owner-repair`.");
+              assert.equal(input.head, "owner-repair");
+              assert.equal(input.base, "main");
+              pulls++;
+              return {
+                number: 7,
+                url: `${repo.url}/pull/7`,
+                headSha: branchHead,
+                branch: "owner-repair",
+                created: true,
+              };
             },
-            async quality() {
-              assert.fail();
+            async quality(input) {
+              assert(pullRequestRoute, "Only the pull-request route reads a pull-request check");
+              assert.equal(quality, 1, "Cold quality runs before the pull-request check");
+              assert.equal(pulls, 1, "The check is read after the pull request opens");
+              assert.equal(input.repoUrl, repo.url);
+              const allowedHeads =
+                mode === "pull-request-behind" ? [head, updatedHead] : [branchHead];
+              assert(
+                allowedHeads.includes(input.headSha),
+                "The check is read on the resolved branch head",
+              );
+              assert.equal(input.workflow, pack.qualityWorkflow);
+              return mode === "pull-request-quality-fails"
+                ? { state: "failure" as const, detail: "owner repair check returned no" }
+                : { state: "success" as const, detail: "owner repair check" };
             },
             async requestQualityRun() {
-              return null;
+              assert.fail("A known pull-request check must not request another run");
             },
-            async mergeability() {
-              assert.fail();
+            async listPullRequests(input) {
+              assert(pullRequestRoute, "Only the pull-request route lists repair pull requests");
+              assert.equal(input.repoUrl, repo.url);
+              assert.equal(input.head, "owner-repair");
+              assert.equal(input.base, "main");
+              lists++;
+              return mode === "pull-request-already-merged"
+                ? [
+                    {
+                      number: 7,
+                      url: `${repo.url}/pull/7`,
+                      headSha: head,
+                      branch: "owner-repair",
+                      base: "main",
+                      state: "merged" as const,
+                      mergedSha: mergeSha,
+                    },
+                  ]
+                : [];
             },
-            async updateBranch() {},
-            async squashMerge() {
-              assert.fail();
+            async mergeability(input) {
+              assert(pullRequestRoute, "Only the pull-request route reads mergeability");
+              assert.equal(input.repoUrl, repo.url);
+              assert.equal(input.number, 7);
+              mergeChecks++;
+              if (mode === "pull-request-behind" && branchHead === head) {
+                return { state: "behind" as const, headSha: head };
+              }
+              return { state: "clean" as const, headSha: branchHead };
+            },
+            async updateBranch(input) {
+              assert.equal(mode, "pull-request-behind");
+              assert.equal(input.repoUrl, repo.url);
+              assert.equal(input.number, 7);
+              assert.equal(input.expectedHeadSha, head);
+              updates++;
+              branchHead = updatedHead;
+            },
+            async squashMerge(input) {
+              assert(pullRequestRoute, "Only the pull-request route merges a repair pull request");
+              assert.notEqual(
+                mode,
+                "pull-request-already-merged",
+                "An already merged repair must not merge again",
+              );
+              assert.equal(input.repoUrl, repo.url);
+              assert.equal(input.number, 7);
+              assert.equal(input.branch, "owner-repair");
+              assert.equal(input.base, "main");
+              assert.equal(input.headSha, branchHead, "The merge is pinned to the pull request head");
+              merges++;
+              trunk = mergeSha;
+              return mergeSha;
             },
             async dispatch() {},
           },
           lookupHead(_url, branch) {
-            return branch === "main" ? trunk : mode === "candidate-moved" ? "e".repeat(40) : head;
+            if (branch === "main") return trunk;
+            if (mode === "pull-request-branch-missing") return null;
+            return mode === "candidate-moved" ? "e".repeat(40) : branchHead;
           },
-          async validateOwnerRepair() {
+          async validateOwnerRepair(input) {
+            if (pullRequestRoute) assert.equal(input.candidate.head, branchHead);
             if (mode === "policy-denied") throw Error("Client policy denied repair");
           },
           runCommand(_command, cwd, env, timeout) {
@@ -219,13 +333,13 @@ it("owns exact-SHA cold quality, landing and native release handoff for differen
             assert(timeout && timeout <= 600_000);
             assert.equal(
               spawnSync("git", ["rev-parse", "HEAD"], { cwd, encoding: "utf8" }).stdout.trim(),
-              head,
+              branchHead,
             );
             if (mode === "dirty-quality") writeFileSync(join(cwd, "uncommitted.txt"), "unsafe");
             return { status: mode === "quality-fails" ? 1 : 0, stdout: "", stderr: "" };
           },
         };
-        if (mode === "pull-request-only") pack.landingStrategy = "pull-request";
+        if (pullRequestRoute) pack.landingStrategy = "pull-request";
         const candidate = {
           repoUrl: mode === "foreign-repo" ? "https://github.com/other/repo" : repo.url,
           branch: "owner-repair",
@@ -238,11 +352,43 @@ it("owns exact-SHA cold quality, landing and native release handoff for differen
             candidate,
             base,
             Date.now() + (mode === "deadline" ? -1 : 60_000),
+            "quality returned no",
           );
-        if (mode === "passed" || mode === "already-landed") {
+        const success =
+          mode === "passed" ||
+          mode === "already-landed" ||
+          mode === "pull-request" ||
+          mode === "pull-request-behind" ||
+          mode === "pull-request-resolved-head" ||
+          mode === "pull-request-already-merged";
+        if (success) {
           await run();
-          assert.equal(quality, 1);
+          assert.equal(quality, mode === "pull-request-already-merged" ? 0 : 1);
           assert.equal(lands, mode === "passed" ? 1 : 0);
+          assert.equal(
+            pulls,
+            mode === "pull-request" ||
+              mode === "pull-request-behind" ||
+              mode === "pull-request-resolved-head"
+              ? 1
+              : 0,
+          );
+          assert.equal(
+            merges,
+            mode === "pull-request" ||
+              mode === "pull-request-behind" ||
+              mode === "pull-request-resolved-head"
+              ? 1
+              : 0,
+          );
+          assert.equal(updates, mode === "pull-request-behind" ? 1 : 0);
+          assert.equal(lists, pullRequestRoute ? 1 : 0);
+          assert.equal(
+            mergeChecks,
+            mode === "pull-request-behind"
+              ? 3
+              : mode === "pull-request" || mode === "pull-request-resolved-head" ? 1 : 0,
+          );
           assert.equal(writes, 1);
           const landed = JSON.parse(
             state.markers.find((marker) => marker.kind === "landed-commits")!.body,
@@ -250,8 +396,17 @@ it("owns exact-SHA cold quality, landing and native release handoff for differen
           const resume = JSON.parse(
             state.markers.find((marker) => marker.kind === "land-resume")!.body,
           );
-          assert.deepEqual(landed, [{ repo: client, sha: head }, rows[1]]);
+          const landedSha =
+            mode === "pull-request" ||
+            mode === "pull-request-behind" ||
+            mode === "pull-request-resolved-head" ||
+            mode === "pull-request-already-merged"
+              ? mergeSha
+              : head;
+          assert.deepEqual(landed, [{ repo: client, sha: landedSha }, rows[1]]);
           assert.deepEqual(resume.rows, landed);
+          assert.equal(resume.kind, "wait");
+          assert.equal(resume.declared, "Original acceptance");
           assert.equal(resume.receipt, "Original receipt");
           assert(!state.markers.some((marker) => marker.kind === "owner-repair-pending"));
           assert.deepEqual(state.stageReceipts, originalState.stageReceipts);
@@ -260,8 +415,25 @@ it("owns exact-SHA cold quality, landing and native release handoff for differen
             originalState.markers.find((marker) => marker.kind === "owner-heal"),
           );
         } else {
-          await assert.rejects(run);
+          if (mode === "pull-request-branch-missing") {
+            await assert.rejects(run, /Owner repair branch `owner-repair` is missing from/);
+          } else {
+            await assert.rejects(run);
+          }
           assert.equal(lands, 0);
+          assert.equal(merges, 0);
+          assert.equal(updates, 0);
+          assert.equal(mergeChecks, 0);
+          assert.equal(lists, mode === "pull-request-quality-fails" ? 1 : 0);
+          assert.equal(pulls, mode === "pull-request-quality-fails" ? 1 : 0);
+          assert.equal(
+            quality,
+            mode === "quality-fails" ||
+              mode === "dirty-quality" ||
+              mode === "pull-request-quality-fails"
+              ? 1
+              : 0,
+          );
           assert.equal(writes, 0);
           assert.deepEqual(state, originalState);
         }

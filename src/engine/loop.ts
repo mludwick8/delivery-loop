@@ -81,17 +81,28 @@ import {
 } from "./quality-cause.js";
 import { startServices, type ServiceRuntime } from "./services.ts";
 import {
+  classifyOwnerDiff,
+  editCounts,
   failureTypeForHealKey,
-  HealExhaustedError,
-  healVerdict,
-  ownerHealOutcome,
+  healChoice,
+  HEAL_DECISION_JSON,
   ownerHealPrompt,
+  parseHealOwner,
+  recordedDiagnosis,
   shipNoSignature,
+  UNCHANGED_APPROACH,
+  type HealDiagnosis,
   type HealVerdict,
-  type OwnerHealOutcome,
-  type OwnerRepairCandidate,
+  type OwnerChangeKind,
 } from "./stall.js";
 import { buildRunObservation, recordTrace, traceSink, type RunObservation, type TraceSink } from "./trace.js";
+
+/** A committed owner edit the runner is about to land. Text alone never proves that the owner changed. */
+export type OwnerRepairCandidate = {
+  repoUrl: string;
+  branch: string;
+  head: string;
+};
 
 export type LoopDeps = {
   pack: ProjectPack;
@@ -139,7 +150,7 @@ export type LoopDeps = {
     identifier: string;
     criteriaRevision: string;
     deadline: number;
-  }) => Promise<OwnerHealOutcome | WorkerResult | string | void>;
+  }) => Promise<WorkerResult | string | void>;
   /** Client policy that must allow the exact owner repair before landing. */
   validateOwnerRepair?: (input: {
     identifier: string;
@@ -148,6 +159,11 @@ export type LoopDeps = {
     candidate: OwnerRepairCandidate;
     base: string;
   }) => Promise<void>;
+  /**
+   * Whether the named owner file changed on the landed commit.
+   * Tests pass this. The default reads git and returns `missing` when it cannot.
+   */
+  ownerChange?: (input: { owner: string; ticket: string }) => Promise<OwnerChangeKind> | OwnerChangeKind;
   /** Client-owned failure evidence for an owner-heal prompt. */
   ownerHealContext?: (input: {
     identifier: string;
@@ -356,7 +372,6 @@ export type TicketResult = {
     | "worker-failed"
     | "worker-running"
     | "worker-uncertain"
-    | "heal-exhausted"
     | "blocked"
     | "already-complete"
     | "policy-error";
@@ -1144,15 +1159,6 @@ export async function runTicket(deps: LoopDeps, ticket: Ticket): Promise<TicketR
       noteDone(deps, result);
       return result;
     }
-    if (error instanceof HealExhaustedError) {
-      const result: TicketResult = {
-        identifier: ticket.identifier,
-        outcome: "heal-exhausted",
-        detail: error.failureType,
-      };
-      noteDone(deps, result);
-      return result;
-    }
     throw error;
   }
 }
@@ -1639,13 +1645,6 @@ async function settleLand(
   try {
     return await landPull(deps, ticket, pr, orderText);
   } catch (error) {
-    if (error instanceof HealExhaustedError) {
-      return {
-        identifier: ticket.identifier,
-        outcome: "heal-exhausted",
-        detail: error.failureType,
-      };
-    }
     const paused = pauseLand(
       ticket.identifier,
       pr.url,
@@ -3293,22 +3292,35 @@ async function settleTrunk(
   }
   if (order) {
   let stages = await runPromotionStages(deps, ticket, "deliver", candidates, order.criteria);
-  // Read a failed delivery stage again before editing its owner. A timeout or
-  // missing prerequisite already spent its budget or is not an owner defect.
+  // Read a failed delivery stage again before editing its owner. A timeout already
+  // spent its budget, a missing prerequisite is not an owner defect, and a
+  // recorded diagnosis already answered this exact failure.
   if (stages.outcome !== "complete" && stages.problems.every((problem) => problem.timedOut !== true && problem.outcome !== "prerequisite")) {
-    stages = await runPromotionStages(deps, ticket, "deliver", candidates, order.criteria);
+    const known = await Promise.all(stages.problems.map((problem) => recordedStepDiagnosis(deps, ticket, promoteHealKey(problem))));
+    if (known.some((diagnosis) => !diagnosis)) {
+      stages = await runPromotionStages(deps, ticket, "deliver", candidates, order.criteria);
+    }
   }
   if (stages.outcome !== "complete") {
     await writeMarker(deps, ticket, "land-resume", JSON.stringify({ kind: "wait", hold, rows: candidates, declared, receipt: carried } satisfies LandResume));
     let resumed = false;
+    let unchanged = false;
     for (const problem of stages.problems) {
       if (problem.outcome === "prerequisite") continue;
-      const signature = shipNoSignature(problem.reason) || problem.reason;
-      const verdict = await applyOwnerHeal(deps, ticket, `heal:promote:${problem.stage.id}:${signature}`, stageProblemText(problem));
+      const verdict = await applyOwnerHeal(deps, ticket, promoteHealKey(problem), stageProblemText(problem));
       if (verdict === "edit") resumed = true;
+      if (verdict === "unchanged") unchanged = true;
       if (problem.outcome === "blocked" || problem.outcome === "parked") {
         await deps.tracker.comment(ticket.identifier, `Promotion stage ${problem.stage.id} is blocked: ${problem.reason}`);
       }
+    }
+    if (unchanged && !resumed) {
+      await deps.tracker.comment(ticket.identifier, UNCHANGED_APPROACH);
+      return {
+        identifier: ticket.identifier,
+        outcome: "land-blocked",
+        detail: UNCHANGED_APPROACH,
+      };
     }
     if (resumed) {
       return {
@@ -3811,18 +3823,17 @@ function healAlready(deps: LoopDeps, ticket: Ticket, key: string): boolean {
  * One edit of the owner of a step that returned no.
  * A second call for the same key does not start a worker.
  * The page stops so the next page checks out the edited trunk.
- * Earlier attempts do not take the ticket out of the loop.
- * A pending candidate is reusable only on the trunk it was built from.
+ * An edit that does not quote a new failure line and change that file is not a new attempt.
  */
 export async function applyOwnerHeal(
   deps: LoopDeps,
   ticket: Ticket,
   key: string,
   reason: string,
-): Promise<HealVerdict | "unparsed"> {
+): Promise<HealVerdict | "unparsed" | "unchanged"> {
   if (healAlready(deps, ticket, key)) return "wait";
+  const prior = await recordedStepDiagnosis(deps, ticket, key);
   const type = failureTypeForHealKey(key);
-  const state = await readDeliveryState(deps, ticket);
   const home = agentHome(deps.pack);
   const failureContext = await deps.ownerHealContext?.({
     identifier: ticket.identifier,
@@ -3834,148 +3845,268 @@ export async function applyOwnerHeal(
     tokenEnv: deps.pack.commitActorTokenEnv,
     issue: ticket.identifier,
     releaseTags: releaseTagsForHeal(),
+    previousCause: prior?.cause,
+    previousOwner: prior?.owner,
   });
   const eligibility = await checkEligibility(deps, ticket);
   if (eligibility.outcome !== "eligible") throw new EligibilityGateError(eligibility);
   const deadline = Date.now() + 3_600_000;
-  const attempt = `${type}:${Date.now()}:${ticket.criteriaRevision}`;
-  await writeDeliveryState(deps, ticket, {
-    ...state,
-    markers: [...state.markers, {
-      kind: "owner-heal",
-      body: JSON.stringify({ key, type, reason, attempt, status: "started" }),
-      createdAt: new Date(deps.nowMs ?? Date.now()).toISOString(),
-    }],
-  });
-  const lookup = deps.lookupHead ?? lookupRemoteHead;
-  const pendingMarker = state.markers.find((marker) => marker.kind === "owner-repair-pending");
-  const pending = pendingMarker
-    ? (JSON.parse(pendingMarker.body) as {
-        key: string;
-        revision: string;
-        base: string;
-        candidate: OwnerRepairCandidate;
-      })
-    : undefined;
-  if (pending && (pending.key !== key || pending.revision !== ticket.criteriaRevision)) {
-    throw new Error("Pending owner repair belongs to different requirements or a different failure");
-  }
-  const trunk = lookup(home.url, home.trunk);
-  const reusablePending = pending !== undefined &&
-    (trunk === pending.base || trunk === pending.candidate.head);
-  if (pending && !reusablePending) await removeMarker(deps, ticket, "owner-repair-pending");
-  const base = pending && reusablePending ? pending.base : trunk;
-  let outcome: OwnerHealOutcome;
+  let text = "";
+  let joined: WorkerResult | null = null;
   let healRunId = "heal";
-  let joined: WorkerResult | undefined;
+  let candidate: OwnerRepairCandidate | null = null;
+  let base = "";
   try {
-    if (pending && reusablePending) {
-      outcome = ownerHealOutcome({ verdict: "edit", candidate: pending.candidate }, home.url);
+    if (deps.ownerHeal) {
+      const produced = await deps.ownerHeal({
+        prompt,
+        repoUrl: home.url,
+        baseRef: home.trunk,
+        identifier: ticket.identifier,
+        criteriaRevision: ticket.criteriaRevision,
+        deadline,
+      });
+      if (produced && typeof produced === "object" && typeof produced.text === "string" && typeof produced.status === "string") {
+        joined = produced;
+        text = produced.text;
+        const producedRunId = (produced as { runId?: unknown }).runId;
+        if (typeof producedRunId === "string" && producedRunId) healRunId = producedRunId;
+        candidate = ownerCandidate(produced, home.url);
+      } else {
+        text = typeof produced === "string" ? produced : "";
+      }
     } else {
-      const response = deps.ownerHeal
-        ? await deps.ownerHeal({
-            prompt,
-            repoUrl: home.url,
-            baseRef: home.trunk,
-            identifier: ticket.identifier,
-            criteriaRevision: ticket.criteriaRevision,
-            deadline,
-          })
-        : await (async () => {
-            const started = await startWorker(deps, ticket, "owner-heal", {
-              prompt,
-              repoUrl: home.url,
-              baseRef: home.trunk,
-              phase: "owner-heal",
-            });
-            healRunId = started.runId;
-            const finished = await finishWorker(deps, ticket, "owner-heal", started.runId, "failure");
-            if (finished.status === "running") throw new Error("Owner worker has not finished");
-            return finished;
-          })();
-      if (response && typeof response === "object" && "status" in response) {
-        joined = response as WorkerResult;
-        const reportedRunId = (response as { runId?: unknown }).runId;
-        if (typeof reportedRunId === "string" && reportedRunId) healRunId = reportedRunId;
-      }
-      outcome = ownerHealOutcome(response, home.url);
-      if (outcome.verdict === "edit") {
-        if (!base || !/^[a-f0-9]{40}$/.test(base)) {
-          throw new Error("Owner trunk identity is unavailable");
-        }
-        await writeMarker(
-          deps,
-          ticket,
-          "owner-repair-pending",
-          JSON.stringify({
-            key,
-            revision: ticket.criteriaRevision,
-            base,
-            candidate: outcome.candidate,
-          }),
-        );
-      }
+      const started = await startWorker(deps, ticket, "owner-heal", {
+        prompt,
+        repoUrl: home.url,
+        baseRef: home.trunk,
+        phase: "owner-heal",
+      });
+      healRunId = started.runId;
+      joined = await finishWorker(deps, ticket, "owner-heal", started.runId, "failure");
+      text = joined.text;
+      candidate = ownerCandidate(joined, home.url);
     }
+    base = (deps.lookupHead ?? lookupRemoteHead)(home.url, home.trunk) ?? "";
   } catch {
     await observeWorker(deps, {
       ticket: ticket.identifier,
       phase: "heal",
       runId: healRunId,
-      result: joined,
+      result: joined ?? undefined,
       status: "finished",
-      heal: { key, choice: "unparsed", counted: false, ...(reason.trim() ? { cause: reason.trim().slice(0, 200) } : {}) },
+      heal: { key, choice: "unparsed", counted: false },
     });
-    if (!deps.pageControl) deps.pageControl = { stop: false, healed: [] };
-    deps.pageControl.stop = true;
+    stopHealPage(deps);
     return "unparsed";
   }
+  const choice = healChoice(text, reason, deps.pack.repos.map((repo) => repo.name));
+  if (!choice) {
+    await observeWorker(deps, {
+      ticket: ticket.identifier,
+      phase: "heal",
+      runId: healRunId,
+      result: joined ?? undefined,
+      status: "finished",
+      heal: { key, choice: "unparsed", counted: false },
+    });
+    stopHealPage(deps);
+    return "unparsed";
+  }
+  let ownerChange: OwnerChangeKind | undefined;
+  if (choice.heal === "edit") {
+    if (deps.ownerChange) {
+      // The worker or the installation lands the edit. The engine only verifies it.
+      ownerChange = await deps.ownerChange({ owner: choice.owner, ticket: ticket.identifier });
+    } else {
+      if (!candidate || !base || !/^[a-f0-9]{40}$/.test(base)) {
+        // Text alone never proves that the owner changed, so the page stops instead of landing.
+        await observeWorker(deps, {
+          ticket: ticket.identifier,
+          phase: "heal",
+          runId: healRunId,
+          result: joined ?? undefined,
+          status: "finished",
+          heal: { key, choice: "unparsed", counted: false, cause: choice.cause, owner: choice.owner },
+        });
+        stopHealPage(deps);
+        return "unparsed";
+      }
+      // Classify the candidate before landing so a bad edit never reaches trunk.
+      ownerChange = candidateOwnerChange(deps, candidate, base, choice.owner);
+      if (editCounts(prior, choice, ownerChange)) {
+        try {
+          await landOwnerRepair(deps, ticket, candidate, base, deadline, reason);
+        } catch (error) {
+          await observeWorker(deps, {
+            ticket: ticket.identifier,
+            phase: "heal",
+            runId: healRunId,
+            result: joined ?? undefined,
+            status: "finished",
+            heal: { key, choice: "unparsed", counted: false, cause: choice.cause, owner: choice.owner },
+          });
+          await deps.tracker.comment(
+            ticket.identifier,
+            `Owner repair did not land: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          stopHealPage(deps);
+          return "unparsed";
+        }
+      }
+    }
+    if (!editCounts(prior, choice, ownerChange)) {
+      await observeWorker(deps, {
+        ticket: ticket.identifier,
+        phase: "heal",
+        runId: healRunId,
+        result: joined ?? undefined,
+        status: "finished",
+        heal: { key, choice: "unchanged", counted: false, cause: choice.cause, owner: choice.owner, ownerChange },
+      });
+      stopHealPage(deps);
+      return "unchanged";
+    }
+  }
+  const counted = choice.heal === "edit";
   await observeWorker(deps, {
     ticket: ticket.identifier,
     phase: "heal",
     runId: healRunId,
-    result: joined,
+    result: joined ?? undefined,
     status: "finished",
     heal: {
       key,
-      choice: outcome.verdict,
-      counted: outcome.verdict === "edit",
-      ...(reason.trim() ? { cause: reason.trim().slice(0, 200) } : {}),
-      ...(outcome.verdict === "edit" ? { owner: outcome.candidate.branch } : {}),
+      choice: choice.heal,
+      counted,
+      ...(choice.heal === "edit" ? { cause: choice.cause, owner: choice.owner, ownerChange } : {}),
     },
   });
-  if (outcome.verdict === "edit") {
-    if (!base || !/^[a-f0-9]{40}$/.test(base)) {
-      throw new Error("Owner trunk identity is unavailable");
-    }
-    try {
-      await landOwnerRepair(deps, ticket, outcome.candidate, base, deadline, reason);
-    } catch (error) {
-      if (
-        error instanceof Error &&
-        error.message === "Owner trunk moved; candidate must be rebuilt before landing"
-      ) {
-        await removeMarker(deps, ticket, "owner-repair-pending");
-      }
-      throw error;
-    }
-  }
+  const diagnosis: HealDiagnosis | null = choice.heal === "edit" ? { cause: choice.cause, owner: choice.owner } : prior;
   const recorded = await readDeliveryState(deps, ticket);
   await writeDeliveryState(deps, ticket, {
     ...recorded,
-    markers: recorded.markers.map((marker) => {
-      if (marker.kind !== "owner-heal") return marker;
-      const body = JSON.parse(marker.body) as { attempt?: string };
-      return body.attempt === attempt
-        ? { ...marker, body: JSON.stringify({ ...body, verdict: outcome.verdict, status: "finished" }) }
-        : marker;
-    }),
+    markers: [...recorded.markers, {
+      kind: "owner-heal",
+      body: JSON.stringify({
+        key,
+        type,
+        reason,
+        ...(diagnosis ? { cause: diagnosis.cause, owner: diagnosis.owner } : {}),
+      }),
+      createdAt: new Date(deps.nowMs ?? Date.now()).toISOString(),
+    }],
   });
-  rememberVerdict(deps, key, outcome.verdict);
-  if (outcome.verdict !== "edit") return outcome.verdict;
+  rememberVerdict(deps, key, choice.heal);
+  if (choice.heal !== "edit") return choice.heal;
   if (!deps.pageControl) deps.pageControl = { stop: false, healed: [] };
   deps.pageControl.healed.push(key);
   deps.pageControl.stop = true;
   return "edit";
+}
+
+/**
+ * A transport may return text, but only an exact committed candidate can
+ * authorize an edit. Text alone never proves that the owner changed.
+ */
+function ownerCandidate(value: unknown, repoUrl: string): OwnerRepairCandidate | null {
+  if (!value || typeof value !== "object") return null;
+  const row = value as Record<string, unknown>;
+  if (row.status !== undefined && row.status !== "finished") return null;
+  const raw = row.candidate ?? { repoUrl, branch: row.branch, head: row.head };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const candidate = raw as Record<string, unknown>;
+  if (candidate.repoUrl !== repoUrl) return null;
+  if (
+    typeof candidate.branch !== "string" ||
+    !/^[\w./-]+$/.test(candidate.branch) ||
+    candidate.branch.startsWith("-") ||
+    candidate.branch.startsWith("refs/") ||
+    candidate.branch.includes("..")
+  ) return null;
+  if (typeof candidate.head !== "string" || !/^[a-f0-9]{40}$/.test(candidate.head)) return null;
+  if (row.head !== undefined && row.head !== candidate.head) return null;
+  if (row.branch !== undefined && row.branch !== candidate.branch) return null;
+  if (Array.isArray(row.branches)) {
+    const reported = row.branches[0] as Record<string, unknown> | undefined;
+    if (row.branches.length !== 1) return null;
+    if (reported?.repoUrl !== repoUrl || reported?.branch !== candidate.branch) return null;
+  }
+  return { repoUrl, branch: candidate.branch, head: candidate.head };
+}
+
+function gitText(dir: string, args: string[]): { status: number; stdout: string } | null {
+  if (!existsSync(join(dir, ".git"))) return null;
+  const run = spawnSync("git", ["-C", dir, ...args], { encoding: "utf8", timeout: 15000 });
+  if (run.error || run.status === null) return null;
+  return { status: run.status, stdout: run.stdout ?? "" };
+}
+
+function gitOk(dir: string, args: string[]): boolean {
+  const run = gitText(dir, args);
+  return run !== null && run.status === 0;
+}
+
+/**
+ * Whether the candidate changed the named owner file. Diffing the committed
+ * branch lets a bad edit stop before it lands. A candidate the runner cannot
+ * read is `missing`, so the edit does not count.
+ */
+function candidateOwnerChange(
+  deps: LoopDeps,
+  candidate: OwnerRepairCandidate,
+  base: string,
+  owner: string,
+): OwnerChangeKind {
+  const parsed = parseHealOwner(owner, deps.pack.repos.map((repo) => repo.name));
+  if (!parsed || parsed.repo === "runner") return "missing";
+  const spec = repoByName(deps.pack, parsed.repo);
+  if (!spec || spec.url !== candidate.repoUrl) return "missing";
+  const dir = repoCheckoutDir(deps.cwd ?? process.cwd(), spec, deps.pack);
+  if (!gitOk(dir, ["fetch", "origin", candidate.branch])) return "missing";
+  const head = `origin/${candidate.branch}`;
+  if (!gitOk(dir, ["rev-parse", "--verify", base]) || !gitOk(dir, ["rev-parse", "--verify", head])) return "missing";
+  const names = gitText(dir, ["diff", "--name-only", base, head]);
+  const patch = gitText(dir, ["diff", "-U0", base, head, "--", parsed.path]);
+  if (!names || !patch || names.status !== 0 || patch.status !== 0) return "missing";
+  const parent = gitText(dir, ["cat-file", "-e", `${base}:${parsed.path}`]);
+  const changedPaths = names.stdout.split("\n").map((line) => line.trim().replace(/^"|"$/g, "")).filter(Boolean);
+  return classifyOwnerDiff({
+    path: parsed.path,
+    patch: patch.stdout,
+    existedOnParent: parent?.status === 0,
+    changedPaths,
+  });
+}
+
+function stopHealPage(deps: LoopDeps): void {
+  if (!deps.pageControl) deps.pageControl = { stop: false, healed: [] };
+  deps.pageControl.stop = true;
+}
+
+async function recordedStepDiagnosis(deps: LoopDeps, ticket: Ticket, key: string): Promise<HealDiagnosis | null> {
+  return recordedDiagnosis((await readDeliveryState(deps, ticket)).markers, key);
+}
+
+function promoteHealKey(problem: { stage: { id: string }; reason: string }): string {
+  const signature = shipNoSignature(problem.reason) || problem.reason;
+  return `heal:promote:${problem.stage.id}:${signature}`;
+}
+
+function unparsedHealDetail(): string {
+  return `Heal did not return ${HEAL_DECISION_JSON}. Nothing was edited. The next page resumes this branch.`;
+}
+
+async function confirmFailedStep(
+  deps: LoopDeps,
+  ticket: Ticket,
+  key: string,
+  seen: Set<string>,
+): Promise<boolean> {
+  if (seen.has(key)) return false;
+  if (await recordedStepDiagnosis(deps, ticket, key)) return false;
+  seen.add(key);
+  return true;
 }
 
 /**
@@ -3992,7 +4123,9 @@ export async function landOwnerRepair(
   reason: string,
 ): Promise<void> {
   const home = agentHome(deps.pack);
-  ownerHealOutcome({ verdict: "edit", candidate }, home.url);
+  if (!ownerCandidate({ status: "finished", candidate }, home.url)) {
+    throw new Error("An edit verdict requires a committed owner candidate");
+  }
   if (!/^[a-f0-9]{40}$/.test(base) || !Number.isFinite(deadline) || deadline <= Date.now()) {
     throw new Error("Invalid owner repair base or deadline");
   }
@@ -4165,13 +4298,15 @@ async function explainQuality(
     const key = `heal:${quality.state}:${signature}`;
     const reason = `Quality returned no on ${pr.url}. ${quality.detail}`;
     const verdict = rememberedVerdict(deps, key) ?? (await applyOwnerHeal(deps, ticket, key, reason));
-    if (verdict === "edit" || verdict === "unparsed") {
+    if (verdict === "edit" || verdict === "unparsed" || verdict === "unchanged") {
       const paused = pauseLand(
         ticket.identifier,
         pr.url,
         verdict === "edit"
           ? "The procedure owner was edited. The next page resumes this branch."
-          : "Heal did not return { \"heal\": \"edit\" | \"wait\" | \"login\" }. Nothing was edited. The next page resumes this branch.",
+          : verdict === "unchanged"
+            ? UNCHANGED_APPROACH
+            : unparsedHealDetail(),
         "",
       );
       await deps.tracker.comment(ticket.identifier, paused.detail);
@@ -4230,9 +4365,11 @@ async function spendFix(
         current.url,
         healed === "edit"
           ? "The procedure owner was edited. The next page resumes this branch."
-          : healed === "unparsed"
-            ? "Heal did not return { \"heal\": \"edit\" | \"wait\" | \"login\" }. Nothing was edited. The next page resumes this branch."
-            : "This page already edited that owner. The next page edits it again.",
+          : healed === "unchanged"
+            ? UNCHANGED_APPROACH
+            : healed === "unparsed"
+              ? unparsedHealDetail()
+              : "This page already edited that owner. The next page edits it again.",
         "",
       );
       await deps.tracker.comment(ticket.identifier, paused.detail);
@@ -4304,11 +4441,11 @@ async function healNo(
   if (!(verdict === "edit" && healAlready(deps, ticket, key))) {
     if (!verdict) {
       const produced = await applyOwnerHeal(deps, ticket, key, reason);
-      if (produced === "unparsed") {
+      if (produced === "unparsed" || produced === "unchanged") {
         const paused = pauseLand(
           ticket.identifier,
           current.url,
-          "Heal did not return { \"heal\": \"edit\" | \"wait\" | \"login\" }. Nothing was edited. The next page resumes this branch.",
+          produced === "unchanged" ? UNCHANGED_APPROACH : unparsedHealDetail(),
           "",
         );
         await deps.tracker.comment(ticket.identifier, paused.detail);

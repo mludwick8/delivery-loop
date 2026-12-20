@@ -4,9 +4,7 @@ import { fileURLToPath } from "node:url";
 
 import type { WorkerResult } from "../adapters/types.ts";
 import type { TraceConfig } from "../schema/pack.ts";
-
-/** Classification of an owner edit, when a client records one. */
-export type OwnerChangeKind = "changed" | "missing" | "new-file" | "comment-only" | "test-only";
+import type { OwnerChangeKind } from "./stall.ts";
 
 /** One finished worker run. The ticket loop does not read this back. */
 export type RunObservation = {

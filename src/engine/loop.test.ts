@@ -51,6 +51,11 @@ function ticket(overrides: Partial<Ticket> = {}): Ticket {
   };
 }
 
+function quotedEdit(prompt: string, owner = "api/src/owner.ts"): string {
+  const reason = (prompt.split("\n\n")[1] ?? "").replace(/\s+/g, " ").trim();
+  return JSON.stringify({ heal: "edit", cause: reason, owner });
+}
+
 function harness(text: string, opts?: { quality?: "success" | "failure" | "pending"; branch?: string }) {
   const comments: string[] = [];
   const labels: string[] = [];
@@ -93,7 +98,7 @@ function harness(text: string, opts?: { quality?: "success" | "failure" | "pendi
       return { runId: "run-1" };
     },
     async join() {
-      const reply = lastPrompt.includes("Fix that owner") ? '{"heal":"edit"}' : text;
+      const reply = lastPrompt.includes("Fix that owner") ? quotedEdit(lastPrompt) : text;
       return { status: "finished", branch: opts?.branch ?? "delivery/api-1", head: "abc", text: reply };
     },
   };
@@ -149,6 +154,9 @@ function harness(text: string, opts?: { quality?: "success" | "failure" | "pendi
       forge,
       invariantsMarkdown: invariants,
       maxQualityPolls: 1,
+      async ownerChange() {
+        return "changed" as const;
+      },
       report() {},
     },
   };
@@ -1099,21 +1107,13 @@ describe("loop", () => {
     assert.equal(result.outcome, "verdict");
   });
 
-  it("records a heal attempt without leaking the heal prompt", async () => {
+  it("records a heal edit with the cause, the owner, and that the file changed", async () => {
     const seen: RunObservation[] = [];
     const env = harness(BUILDABLE, { quality: "failure" });
     env.deps.trace = { async record(observation) { seen.push(observation); } };
     env.deps.ciFixMax = 1;
     env.deps.pack = { ...pack, branchTemplate: "cursor/{issue}-{repo}" };
     env.deps.lookupHead = (_url, branch) => (branch === "cursor/api-1-api" ? "abc1234" : null);
-    env.deps.worker.join = async () => ({
-      status: "finished",
-      branch: "cursor/api-1-api",
-      head: "abc",
-      vendor: "cursor",
-      vendorRunId: "bc-01a267e5-f7b5-7250-8b14-f0bc9dcbd337",
-      text: "",
-    });
     const start = env.deps.worker.start.bind(env.deps.worker);
     env.deps.worker.start = async (input) => {
       const started = await start(input);
@@ -1130,9 +1130,9 @@ describe("loop", () => {
     const result = await runTicket(env.deps, ticket());
     const heal = seen.find((observation) => observation.phase === "heal");
     assert.equal(result.outcome, "land-blocked");
-    // This fork requires an exact committed candidate for an edit; text alone is unparsed.
-    assert.equal(heal?.heal?.choice, "unparsed");
-    assert.equal(heal?.heal?.counted, false);
+    assert.equal(heal?.heal?.counted, true);
+    assert.equal(heal?.heal?.owner, "api/src/owner.ts");
+    assert.equal(heal?.heal?.ownerChange, "changed");
     assert.equal((heal?.heal?.cause ?? "").length > 11, true);
     assert.equal(JSON.stringify(heal).includes("Fix that owner"), false);
   });
@@ -4025,6 +4025,7 @@ describe("loop", () => {
 
   it("fails closed when an owner edit has no committed repair candidate", async () => {
     const env = harness(BUILDABLE);
+    delete env.deps.ownerChange;
     const prompts: string[] = [];
     const start = env.deps.worker.start.bind(env.deps.worker);
     env.deps.worker.start = async (input) => {
@@ -4076,12 +4077,192 @@ describe("loop", () => {
       prompts.push(input.prompt);
       return start(input);
     };
-    env.deps.pack = { ...pack, heal: { caps: { "quality-red": 0 } } };
     env.deps.forge.quality = async () => ({ state: "failure", detail: "quality failure" });
     const result = await runTicket(env.deps, ticket({ labels: ["heal-exhausted", "quality-red"] }));
     assert.equal(result.outcome, "land-blocked");
     assert.equal(needsNextPage([result]), true);
     assert.equal(prompts.filter((prompt) => prompt.includes("Fix that owner")).length, 1);
+  });
+
+  it("does not treat a cause that is not in the failure as a decision", async () => {
+    const env = harness(BUILDABLE);
+    env.deps.forge.quality = async () => ({ state: "failure", detail: "quality failure" });
+    env.deps.ownerHeal = async () => JSON.stringify({
+      heal: "edit",
+      cause: "reworded sentence about the owner",
+      owner: "api/src/owner.ts",
+    });
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "land-blocked");
+    assert.match(result.detail, /Nothing was edited/);
+    assert.equal(needsNextPage([result]), true);
+    assert.equal(env.deliveryState().markers.some((marker) => marker.kind === "owner-heal"), false);
+    assert.equal(env.merged(), false);
+  });
+
+  it("does not write a marker when the quoted cause does not change an existing file", async () => {
+    const diffs = ["new-file", "comment-only", "test-only", "missing"] as const;
+    for (const diff of diffs) {
+      const env = harness(BUILDABLE);
+      let checks = 0;
+      env.deps.forge.quality = async () => {
+        checks += 1;
+        return { state: "failure", detail: "quality failure" };
+      };
+      env.deps.ownerChange = async () => diff;
+      env.deps.ownerHeal = async () => JSON.stringify({
+        heal: "edit",
+        cause: "quality failure",
+        owner: "api/src/owner.ts",
+      });
+      const result = await runTicket(env.deps, ticket());
+      assert.equal(result.outcome, "land-blocked", diff);
+      assert.match(result.detail, /did not quote a new line/);
+      assert.match(result.detail, /check is not run again/);
+      assert.equal(env.deliveryState().markers.some((marker) => marker.kind === "owner-heal"), false, diff);
+      assert.equal(checks, 2, diff);
+      assert.equal(env.merged(), false, diff);
+    }
+  });
+
+  it("stores the first edit cause and owner and pauses for the next page", async () => {
+    const env = harness(BUILDABLE);
+    let checks = 0;
+    env.deps.forge.quality = async () => {
+      checks += 1;
+      return { state: "failure", detail: "quality failure" };
+    };
+    env.deps.ownerHeal = async () => JSON.stringify({
+      heal: "edit",
+      cause: "quality failure",
+      owner: "api/src/owner.ts",
+    });
+    const result = await runTicket(env.deps, ticket({ labels: ["heal-exhausted", "quality-red"] }));
+    assert.equal(result.outcome, "land-blocked");
+    assert.match(result.detail, /procedure owner was edited/);
+    assert.match(result.detail, /next page resumes/);
+    assert.equal(needsNextPage([result]), true);
+    assert.equal(env.deps.pageControl?.stop, true);
+    const heals = env.deliveryState().markers.filter((marker) => marker.kind === "owner-heal");
+    assert.equal(heals.length, 1);
+    const body = JSON.parse(heals[0]?.body ?? "{}") as { key: string; type: string; reason: string; cause: string; owner: string; approach?: string };
+    assert.equal(body.key, "heal:quality:api:quality failure");
+    assert.equal(body.type, "quality-red");
+    assert.equal(body.cause, "quality failure");
+    assert.equal(body.owner, "api/src/owner.ts");
+    assert.equal(body.approach, undefined);
+    assert.match(body.reason, /quality failure/);
+    assert.equal(checks, 2);
+  });
+
+  it("does not write a second marker when the same cause and owner are repeated", async () => {
+    const env = harness(BUILDABLE);
+    const key = "heal:quality:api:quality failure";
+    const state = await env.deps.tracker.stateStore.readDeliveryState("API-1");
+    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
+      ...state,
+      markers: [{
+        kind: "owner-heal",
+        body: JSON.stringify({ key, type: "quality-red", reason: "no", cause: "quality failure", owner: "api/src/owner.ts" }),
+        createdAt: new Date(0).toISOString(),
+      }],
+    });
+    let checks = 0;
+    env.deps.forge.quality = async () => {
+      checks += 1;
+      return { state: "failure", detail: "quality failure" };
+    };
+    env.deps.ownerChange = async () => "changed";
+    const prompts: string[] = [];
+    env.deps.ownerHeal = async ({ prompt }) => {
+      prompts.push(prompt);
+      return JSON.stringify({ heal: "edit", cause: "quality   failure", owner: "api/src/owner.ts" });
+    };
+    const result = await runTicket(env.deps, ticket({ labels: ["heal-exhausted"] }));
+    assert.equal(result.outcome, "land-blocked");
+    assert.match(result.detail, /did not quote a new line/);
+    assert.match(result.detail, /check is not run again/);
+    assert.match(result.detail, /next page heals again/);
+    assert.equal(needsNextPage([result]), true);
+    assert.equal(checks, 2);
+    assert.equal(env.deliveryState().markers.filter((marker) => marker.kind === "owner-heal").length, 1);
+    assert.match(prompts[0] ?? "", /The previous edit quoted "quality failure" in `api\/src\/owner.ts`/);
+    assert.equal(env.merged(), false);
+  });
+
+  it("records a different line from the failure as a new edit when that file changed", async () => {
+    const env = harness(BUILDABLE);
+    const key = "heal:quality:api:quality failure";
+    const state = await env.deps.tracker.stateStore.readDeliveryState("API-1");
+    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
+      ...state,
+      markers: [{
+        kind: "owner-heal",
+        body: JSON.stringify({ key, type: "quality-red", reason: "no", cause: "quality failure", owner: "api/src/owner.ts" }),
+        createdAt: new Date(0).toISOString(),
+      }],
+    });
+    let checks = 0;
+    env.deps.forge.quality = async () => {
+      checks += 1;
+      return { state: "failure", detail: "quality failure" };
+    };
+    env.deps.ownerChange = async () => "changed";
+    env.deps.ownerHeal = async () => JSON.stringify({
+      heal: "edit",
+      cause: "Quality returned no on `api` branch `delivery/api-1`.",
+      owner: "api/src/owner.ts",
+    });
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "land-blocked");
+    assert.match(result.detail, /procedure owner was edited/);
+    assert.equal(needsNextPage([result]), true);
+    assert.equal(checks, 2);
+    const heals = env.deliveryState().markers.filter((marker) => marker.kind === "owner-heal");
+    assert.equal(heals.length, 2);
+    const body = JSON.parse(heals[1]?.body ?? "{}") as { cause: string; owner: string; key: string };
+    assert.equal(body.key, key);
+    assert.equal(body.cause, "Quality returned no on `api` branch `delivery/api-1`.");
+    assert.equal(body.owner, "api/src/owner.ts");
+  });
+
+  it("records a different existing file as a new edit when that file changed", async () => {
+    const env = harness(BUILDABLE);
+    const key = "heal:quality:api:quality failure";
+    const state = await env.deps.tracker.stateStore.readDeliveryState("API-1");
+    await env.deps.tracker.stateStore.writeDeliveryState("API-1", {
+      ...state,
+      markers: [{
+        kind: "owner-heal",
+        body: JSON.stringify({ key, type: "quality-red", reason: "no", cause: "quality failure", owner: "api/src/owner.ts" }),
+        createdAt: new Date(0).toISOString(),
+      }],
+    });
+    let checks = 0;
+    const seen: string[] = [];
+    env.deps.forge.quality = async () => {
+      checks += 1;
+      return { state: "failure", detail: "quality failure" };
+    };
+    env.deps.ownerChange = async ({ owner }) => {
+      seen.push(owner);
+      return "changed";
+    };
+    env.deps.ownerHeal = async () => JSON.stringify({
+      heal: "edit",
+      cause: "quality failure",
+      owner: "api/src/other.ts",
+    });
+    const result = await runTicket(env.deps, ticket());
+    assert.equal(result.outcome, "land-blocked");
+    assert.match(result.detail, /procedure owner was edited/);
+    assert.equal(checks, 2);
+    assert.deepEqual(seen, ["api/src/other.ts"]);
+    const heals = env.deliveryState().markers.filter((marker) => marker.kind === "owner-heal");
+    assert.equal(heals.length, 2);
+    const body = JSON.parse(heals[1]?.body ?? "{}") as { cause: string; owner: string };
+    assert.equal(body.cause, "quality failure");
+    assert.equal(body.owner, "api/src/other.ts");
   });
 
   it("keeps the stage command error in the failure", () => {

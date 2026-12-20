@@ -1,8 +1,6 @@
-import assert from "node:assert/strict";
-
 import { engineHealBumpInstruction } from "./engine-heal.ts";
 import { readJsonRecord } from "./packet.js";
-import type { QualityCause } from "./quality-cause.js";
+import { sameHypothesis, type QualityCause } from "./quality-cause.js";
 
 /**
  * Where a required step that returned no is fixed.
@@ -44,91 +42,165 @@ export function shipNoSignature(tail: string): string {
 /** What the heal decided. The runner does not keep its own list of failures. */
 export type HealVerdict = "edit" | "wait" | "login";
 
-/** `edit`, `wait`, or `login` from `{ "heal": ... }`. Any other text is not a decision. */
-export function healVerdict(text: string): HealVerdict | null {
-  const heal = readJsonRecord(text)?.heal;
-  if (heal === "wait" || heal === "login" || heal === "edit") return heal;
-  return null;
+export type HealChoice =
+  | { heal: "wait" }
+  | { heal: "login" }
+  | { heal: "edit"; cause: string; owner: string };
+
+export type HealDiagnosis = { cause: string; owner: string };
+
+export type OwnerChangeKind = "changed" | "missing" | "new-file" | "comment-only" | "test-only";
+
+export const HEAL_DECISION_JSON =
+  '{ "heal": "edit", "cause": "<line copied from the failure>", "owner": "<repo>/<path>" } or { "heal": "wait" } or { "heal": "login" }';
+
+export const HEAL_EDIT_RULE = [
+  "Read the failure.",
+  "Quote one line from it as `cause`.",
+  "Name the file that already owns that behavior as `owner`.",
+  "Change that file.",
+  "A new file, a comment-only diff, or a test that only accepts the failure does not count.",
+  "If that file cannot hold the rule, change the file that does.",
+  "Do not add a second implementation beside it.",
+  "When this failure was already healed, quote a different line from this failure or name a different existing file, and change that file.",
+  "A reworded cause is not a new edit.",
+].join(" ");
+
+export const UNCHANGED_APPROACH =
+  "The edit did not quote a new line from this failure and change the file that owns it, so the check is not run again. The next page heals again.";
+
+function collapseSpace(value: string): string {
+  return value.replace(/\s+/g, " ").trim();
 }
 
-export type OwnerRepairCandidate = {
-  repoUrl: string;
-  branch: string;
-  head: string;
-};
+export function quotedCause(cause: string, failure: string): string | null {
+  const line = collapseSpace(cause);
+  if (line.length < 12) return null;
+  if (!collapseSpace(failure).includes(line)) return null;
+  return line;
+}
 
-export type OwnerHealOutcome =
-  | { verdict: "wait" | "login" }
-  | { verdict: "edit"; candidate: OwnerRepairCandidate };
+export function parseHealOwner(
+  owner: string,
+  repoNames: readonly string[],
+): { repo: string; path: string } | null {
+  const trimmed = owner.trim();
+  const slash = trimmed.indexOf("/");
+  if (slash <= 0) return null;
+  const repo = trimmed.slice(0, slash);
+  const path = trimmed.slice(slash + 1);
+  if (!path || path.startsWith("/") || path.split("/").some((part) => !part || part === "." || part === "..")) return null;
+  if (repo !== "runner" && !repoNames.includes(repo)) return null;
+  return { repo, path };
+}
 
-/**
- * A transport may return text, but only an exact committed candidate can
- * authorize an edit. Text alone never proves that the owner changed.
- */
-export function ownerHealOutcome(value: unknown, repoUrl: string): OwnerHealOutcome {
-  assert(value !== null && value !== undefined, "Owner heal returned no outcome");
-  if (typeof value === "string") {
-    const verdict = healVerdict(value);
-    assert(verdict && verdict !== "edit", "An edit verdict requires a committed owner candidate");
-    return { verdict };
+export function healChoice(text: string, failure: string, repoNames: readonly string[]): HealChoice | null {
+  const record = readJsonRecord(text);
+  const heal = record?.heal;
+  if (heal === "wait" || heal === "login") return { heal };
+  if (heal !== "edit" || !record) return null;
+  if (typeof record.cause !== "string" || typeof record.owner !== "string") return null;
+  const cause = quotedCause(record.cause, failure);
+  const parsed = parseHealOwner(record.owner, repoNames);
+  if (!cause || !parsed) return null;
+  return { heal: "edit", cause, owner: `${parsed.repo}/${parsed.path}` };
+}
+
+export function recordedDiagnosis(
+  markers: readonly { kind: string; body: string }[],
+  key: string,
+): HealDiagnosis | null {
+  let diagnosis: HealDiagnosis | null = null;
+  for (const marker of markers) {
+    if (marker.kind !== "owner-heal") continue;
+    const body = readJsonRecord(marker.body);
+    if (!body || body.key !== key) continue;
+    const cause = typeof body.cause === "string" ? collapseSpace(body.cause) : "";
+    const owner = typeof body.owner === "string" ? body.owner.trim() : "";
+    diagnosis = cause && owner ? { cause, owner } : null;
   }
-  assert(typeof value === "object", "Invalid owner heal outcome");
-  const row = value as Record<string, unknown>;
-  assert(row.status === undefined || row.status === "finished", "Owner worker has not finished");
-  assert(row.branches === undefined || Array.isArray(row.branches), "Invalid owner branch list");
-  const fromText = typeof row.text === "string" ? healVerdict(row.text) : null;
-  if (typeof row.text === "string" && !fromText) {
-    assert.equal(row.verdict, undefined, "Owner heal text is not a decision");
+  return diagnosis;
+}
+
+export function differentFailureLine(stored: string, next: string): boolean {
+  if (sameHypothesis(stored, next)) return false;
+  const previous = collapseSpace(stored).toLowerCase();
+  const line = collapseSpace(next).toLowerCase();
+  if (!previous || !line) return false;
+  if (previous.includes(line) || line.includes(previous)) return false;
+  return true;
+}
+
+export function editCounts(prior: HealDiagnosis | null, next: HealDiagnosis, diff: OwnerChangeKind): boolean {
+  if (diff !== "changed") return false;
+  if (!prior) return true;
+  if (prior.owner.trim() === next.owner.trim() && !differentFailureLine(prior.cause, next.cause)) return false;
+  return differentFailureLine(prior.cause, next.cause) || prior.owner.trim() !== next.owner.trim();
+}
+
+export function isTestPath(path: string): boolean {
+  const normalized = path.replace(/\\/g, "/");
+  const base = normalized.split("/").pop() ?? normalized;
+  if (
+    normalized.includes("/test/") || normalized.startsWith("test/")
+    || normalized.includes("/tests/") || normalized.startsWith("tests/")
+    || normalized.includes("/__tests__/") || normalized.startsWith("__tests__/")
+  ) return true;
+  if (normalized.endsWith(".test.ts") || normalized.endsWith(".spec.ts") || normalized.endsWith("_test.go")) return true;
+  return /^test_.*\.py$/.test(base);
+}
+
+function isCommentOrBlank(content: string): boolean {
+  const text = content.trim();
+  if (!text) return true;
+  return text.startsWith("//")
+    || text.startsWith("#")
+    || text.startsWith("/*")
+    || text.startsWith("*/")
+    || text.startsWith("*")
+    || text.startsWith("--");
+}
+
+function isDiffMeta(raw: string): boolean {
+  return raw.startsWith("diff --git ")
+    || raw.startsWith("index ")
+    || raw.startsWith("@@")
+    || raw.startsWith("--- a/")
+    || raw.startsWith("+++ b/")
+    || raw.startsWith("--- /dev/null")
+    || raw.startsWith("+++ /dev/null");
+}
+
+function changedDiffLines(patch: string): string[] {
+  const lines: string[] = [];
+  for (const raw of patch.split("\n")) {
+    if (isDiffMeta(raw)) continue;
+    if (raw.startsWith("+") || raw.startsWith("-")) lines.push(raw.slice(1));
   }
-  const verdict = fromText ?? row.verdict;
-  assert(
-    (verdict === "wait" || verdict === "login" || verdict === "edit") &&
-      (row.verdict === undefined || row.verdict === verdict),
-    "Conflicting owner heal verdicts",
-  );
-  if (verdict !== "edit") {
-    assert(row.candidate === undefined, "A non-edit outcome cannot carry an owner candidate");
-    return { verdict };
+  return lines;
+}
+
+export function classifyOwnerDiff(input: {
+  path: string;
+  patch: string | null;
+  existedOnParent: boolean;
+  changedPaths: readonly string[];
+}): OwnerChangeKind {
+  if (isTestPath(input.path)) return "test-only";
+  const listed = input.changedPaths.includes(input.path);
+  const patch = input.patch ?? "";
+  const lines = changedDiffLines(patch);
+  if (!listed && lines.length === 0) {
+    if (input.changedPaths.length > 0 && input.changedPaths.every((item) => isTestPath(item))) return "test-only";
+    return "missing";
   }
-  const raw = row.candidate ?? { repoUrl, branch: row.branch, head: row.head };
-  assert(raw && typeof raw === "object" && !Array.isArray(raw), "Owner edit requires a candidate");
-  const candidate = raw as Record<string, unknown>;
-  assert(candidate.repoUrl === repoUrl, "Owner repair changed repositories");
-  assert(
-    typeof candidate.branch === "string" &&
-      /^[\w./-]+$/.test(candidate.branch) &&
-      !candidate.branch.startsWith("-") &&
-      !candidate.branch.startsWith("refs/") &&
-      !candidate.branch.includes(".."),
-    "Invalid owner repair branch",
-  );
-  assert(
-    typeof candidate.head === "string" && /^[a-f0-9]{40}$/.test(candidate.head),
-    "An edit verdict requires an exact committed owner head",
-  );
-  assert(row.head === undefined || row.head === candidate.head, "Conflicting owner heads");
-  assert(row.branch === undefined || row.branch === candidate.branch, "Conflicting owner branches");
-  if (Array.isArray(row.branches)) {
-    const reported = row.branches[0] as Record<string, unknown> | undefined;
-    assert(
-      row.branches.length === 1 &&
-        reported?.repoUrl === repoUrl &&
-        reported?.branch === candidate.branch,
-      "Owner repair has ambiguous repositories",
-    );
-  }
-  return {
-    verdict: "edit",
-    candidate: {
-      repoUrl,
-      branch: candidate.branch,
-      head: candidate.head,
-    },
-  };
+  if (!input.existedOnParent) return "new-file";
+  if (lines.length > 0 && lines.every((line) => isCommentOrBlank(line))) return "comment-only";
+  return "changed";
 }
 
 /**
- * Failure types the runner caps. The key prefix is the source of the type.
+ * Failure type stored on an owner-heal marker. The key prefix is the source of the type.
  * `other` is a heal key that matches none of those prefixes.
  */
 export const HEAL_FAILURE_TYPES = [
@@ -144,13 +216,7 @@ export const HEAL_FAILURE_TYPES = [
 
 export type HealFailureType = (typeof HEAL_FAILURE_TYPES)[number];
 
-/** Recorded attempts of one failure type. The count does not take the ticket out of the loop. */
-export const DEFAULT_HEAL_CAP = 3;
-
-export const HEAL_EXHAUSTED_LABEL = "heal-exhausted";
-
-
-/** The durable failure type for a heal key. Signature stays in the key. The cap is this type. */
+/** The failure type recorded for a heal key. The signature stays in the key. */
 export function failureTypeForHealKey(key: string): HealFailureType {
   if (key.startsWith("heal:quality:")) return "quality-red";
   if (key.startsWith("heal:merge:")) return "merge-conflict";
@@ -162,66 +228,19 @@ export function failureTypeForHealKey(key: string): HealFailureType {
   return "other";
 }
 
-export function healCapFor(
-  heal: { maxAttempts?: number; caps?: Record<string, number> } | undefined,
-  type: string,
-): number {
-  const named = heal?.caps?.[type];
-  if (typeof named === "number" && Number.isFinite(named) && named >= 0) return Math.floor(named);
-  const fallback = heal?.maxAttempts;
-  if (typeof fallback === "number" && Number.isFinite(fallback) && fallback >= 0) {
-    return Math.floor(fallback);
-  }
-  return DEFAULT_HEAL_CAP;
-}
-
-/** The failure type already stopped on this ticket. A label or the delivery-state marker is enough. */
-export function exhaustedFailureType(input: {
-  labels?: readonly string[];
-  markers?: readonly { kind: string; body: string }[];
-}): HealFailureType | "heal-exhausted" | null {
-  const labels = (input.labels ?? []).map((label) => label.toLowerCase());
-  if (labels.includes(HEAL_EXHAUSTED_LABEL)) {
-    return HEAL_FAILURE_TYPES.find((type) => labels.includes(type)) ?? "heal-exhausted";
-  }
-  const body = input.markers?.find((marker) => marker.kind === "heal-exhausted")?.body.trim().toLowerCase();
-  if (!body) return null;
-  return HEAL_FAILURE_TYPES.find((type) => type === body) ?? "heal-exhausted";
-}
-
-/** One tracker comment. The first sentence of the reason, without a pasted diff. */
-export function healExhaustedNotice(type: string, reason: string): string {
-  const compact = reason.replace(/\s+/g, " ").trim();
-  const cut = compact.split(" Terraform change for infra")[0]?.trim() ?? "";
-  const why = cut.slice(0, 400);
-  return `**Stopped.** ${type} reached its heal cap.${why ? ` ${why}` : ""} Another page will not start.`;
-}
-
-/** The tracker may forbid label creation. The delivery-state marker still records the cap. */
-export function labelWriteRefused(error: unknown): boolean {
-  const text = error instanceof Error ? error.message : String(error);
-  return /not allowed to take action/i.test(text);
-}
-
-export class HealExhaustedError extends Error {
-  readonly failureType: string;
-
-  constructor(failureType: string) {
-    super(`heal exhausted: ${failureType}`);
-    this.name = "HealExhaustedError";
-    this.failureType = failureType;
-  }
-}
-
 export function ownerHealPrompt(input: {
   reason: string;
   tokenEnv?: string;
   issue?: string;
   releaseTags?: readonly string[];
+  previousCause?: string | null;
+  previousOwner?: string | null;
 }): string {
   const token = input.tokenEnv?.trim();
   const branch = input.issue?.trim() ? `engine-heal/${input.issue.trim()}` : "engine-heal/<ticket>";
   const bumped = engineHealBumpInstruction(input.releaseTags);
+  const previousCause = input.previousCause?.trim() || "";
+  const previousOwner = input.previousOwner?.trim() || "";
   const where = [
     "Edit the owner of the behavior that returned no.",
     "That owner may be the ticket branch, this checkout, a repo the command ships, or the package that executes this loop.",
@@ -237,16 +256,24 @@ export function ownerHealPrompt(input: {
       : "Push the runner package with the commit-actor token. Do not use GITHUB_TOKEN. An installation token must not merge that package.",
   ].join(" ");
   const decide = [
-    "End with one JSON object { \"heal\": \"edit\" | \"wait\" | \"login\" }. One fence is accepted. Any other text is not a decision.",
-    "edit changes the owner above. Land that trunk, unless the owner is the package that executes this loop. That edit opens the engine-heal pull request and does not merge to main.",
+    `End with one JSON object ${HEAL_DECISION_JSON}. One fence is accepted. Any other text is not a decision.`,
+    HEAL_EDIT_RULE,
+    "wait and login stay as they are, with no cause and no owner.",
+    "edit lands that trunk, unless the owner is the package that executes this loop. That edit opens the engine-heal pull request and does not merge to main.",
+    "A cause that is not a line from this failure, or an owner that is not one repo and path, is not a decision.",
+    "The same cause and the same owner do not run the check again, and the next page heals again.",
     "wait means the step is not broken. Do not edit. The step runs again.",
     "login means the login was rejected. Do not edit. The login is replaced and the step runs again.",
   ].join(" ");
+  const quoted = previousCause && previousOwner
+    ? `The previous edit quoted "${previousCause}" in \`${previousOwner}\`.`
+    : "";
   return [
     "A required step returned no. Fix that owner so this no cannot happen again. One heal decides. There is no list of failure phrases.",
     input.reason,
     where,
+    quoted,
     decide,
     "One code path. A note, a watcher, or a ticket exception is not the fix.",
-  ].join("\n\n");
+  ].filter((part) => part.trim()).join("\n\n");
 }

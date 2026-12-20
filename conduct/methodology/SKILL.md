@@ -76,15 +76,30 @@ A run stamps its delivery lease with the host and process id that hold it. A lat
 
 ### Owner repairs
 
-Owner landing honors the install's declared landing route. A pull-request-only
-owner cannot be directly fast-forwarded by the repair hook. Its review and release
-workflow remains required; an open pull request is not an edit checkpoint.
+An edit quotes one line from the failure as `cause` and names the existing file
+that owns that behavior as `owner` (`<repo>/<path>`, or `runner/<path>` for this
+package). Those are stored on the `owner-heal` marker beside the key, the
+failure type, and the reason. The diff has to change that existing file. A new
+file, a comment-only diff, or a test that only accepts the failure does not
+count. The next page loads that trunk and runs the check. When this failure was
+already healed, the edit has to quote a different line from this failure or name
+a different existing file, and change that file. A reworded cause is not a new
+edit. The same cause and the same owner do not run the check again, and the next
+page heals again. There is no attempt count. Nothing takes the ticket out of the
+loop for repeating a step.
 
-The engine reserves a durable, capped owner-heal attempt before dispatch. Empty, unknown, conflicting, or interrupted replies do not bypass that budget. A reply must name exactly one `edit`, `wait`, or `login`; there is no default edit. Plain and bold named verdicts share the same validated contract. Wait and login cannot carry changed owner code.
-
-An edit requires a finished worker's exact repository, published branch, and full committed SHA. The worker proposes that candidate; it does not land the owner trunk. The engine validates current criteria, unchanged candidate and base heads, any client policy hook, and uncached quality in its own clean exact-SHA checkout before an expected-head/base fast-forward. An optional native `ownerHeal` hook returns the candidate, not an assertion that it landed. Clients may veto through `validateOwnerRepair`; they do not replace landing or patch the engine's cached state.
-
-Only verified trunk landing produces an edited-owner checkpoint. The engine rebinds its own cached landed and resume markers to that exact owner SHA, preserving unrelated repositories, receipt text, history, and stage receipts. Preserved receipts are not proof for the changed release: promotion and every applicable acceptance check must pass again at the new identity. A durable `owner-repair-pending` candidate can be reused without another model dispatch; it is retired only after the checked landing and state handoff. The existing heal cap is never reset by installing a new version.
+The worker proposes an exact repository, published branch, and full committed
+SHA. The engine classifies that candidate's diff against the named owner file
+before it lands, validates current criteria, unchanged candidate and base heads,
+any client policy hook, and uncached quality in its own clean exact-SHA
+checkout. Only a candidate whose diff changes the named existing file is landed,
+and only verified trunk landing produces an edited-owner checkpoint. The engine
+rebinds its own cached landed and resume markers to that exact owner SHA,
+preserving unrelated repositories, receipt text, history, and stage receipts.
+Preserved receipts are not proof for the changed release: promotion and every
+applicable acceptance check must pass again at the new identity. An installation
+that supplies its own `ownerChange` proof owns landing; the engine then only
+verifies that the named file changed.
 
 Every tracker adapter provides a v2 `stateStore` for `DeliveryState { schemaVersion: 2, markers, stageReceipts }`. Linear and GitHub persist it as a hidden `delivery-loop-state:v2` base64url JSON comment; Jira uses the `delivery-loop.state.v2` issue property. V1 run-state comments and markers are not read or migrated by the engine. Drain or explicitly abandon active v1 runs before upgrading.
 
@@ -117,20 +132,7 @@ A ship stage opens a heal only when its command returns outcome `broken`. `parke
 
 When the owner is this package, the edit opens a pull request on `engine-heal/<ticket>` with the `engine-heal` label. Routine heals use the next patch after the highest `v*` tag; `engineHealBumpVersion` remains patch-only. The planned v2.0.0 release is the separately authorized greater-version bump over main's current package version, not output from the routine helper. The opener commits `package.json` and `package-lock.json` and pushes with the commit-actor token. The `pull_request` quality check gates that head. Only the engine-heal workflow squash-merges and writes the tag and GitHub release. A pull request without a greater version gets a comment and stops. Clients pin the tag when they need the change.
 
-Each failure type has a cap. The default is 3. `heal.maxAttempts` changes the default. `heal.caps.<type>` overrides one type. The count is the `OWNER_HEAL` comments of that type on the ticket, so it survives the next run. At the cap the engine writes the labels and the exhausted comment and stops. A failed write of the `OWNER_HEAL` comment fails the heal. The attempt is not counted, so the cap cannot be skipped by ignoring that error.
-
-```yaml
-heal:
-  maxAttempts: 3
-  caps:
-    quality-red: 3
-    merge-conflict: 3
-    promote-failed: 3
-    ship-failed: 3
-    quality-pending: 3
-    quality-unscheduled: 3
-    runner-blocked: 3
-```
+An edit follows the owner-repair contract above: it quotes a line from this failure, names the existing file that owns it, and changes that file. There is no attempt count.
 
 ## Worker receipt
 

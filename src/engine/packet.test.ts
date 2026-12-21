@@ -148,8 +148,9 @@ describe("journey evidence", () => {
       d.journeyProofs = [{ kind: "recording", url: "https://example.test/walk.png" }];
     });
     assert.equal(journeyEvidenceProven(handoff((d) => { d.journeyEvidence = "not-applicable"; }), "", () => false), true);
-    assert.equal(journeyEvidenceProven(declared, declared, () => false), true);
-    assert.equal(journeyEvidenceProven(declared, "walked the journey", () => false), false);
+    assert.equal(journeyEvidenceProven(declared, declared, () => false, undefined, true), true);
+    assert.equal(journeyEvidenceProven(declared, declared, () => false), false);
+    assert.equal(journeyEvidenceProven(declared, "walked the journey", () => false, undefined, true), false);
   });
 
   it("keeps the stronger journey evidence when ground and the build receipt disagree", () => {
@@ -162,10 +163,10 @@ describe("journey evidence", () => {
     assert.equal(journeyRequiresProof(`${skip}\n${raised}`), true);
     assert.equal(journeyRequiresProof(`${raised}\n${skip}`), true);
     assert.equal(journeyRequiresProof(`${skip}\n${blocked}`), true);
-    assert.equal(journeyEvidenceProven(skip, raised, () => false), true);
-    assert.equal(journeyEvidenceProven(skip, blocked, () => false), false);
-    assert.equal(journeyEvidenceProven(raised, skip, () => false), false);
-    assert.equal(journeyEvidenceProven(`${skip}\n${raised}`, raised, () => false), true);
+    assert.equal(journeyEvidenceProven(skip, raised, () => false, undefined, true), true);
+    assert.equal(journeyEvidenceProven(skip, blocked, () => false, undefined, true), false);
+    assert.equal(journeyEvidenceProven(raised, skip, () => false, undefined, true), false);
+    assert.equal(journeyEvidenceProven(`${skip}\n${raised}`, raised, () => false, undefined, true), true);
   });
 
   it("accepts a route test only when the file is on the commit", () => {
@@ -178,10 +179,20 @@ describe("journey evidence", () => {
         declared,
         "",
         (repo, path) => repo === "api" && path === "integration_test/signup_route_test.dart",
+        undefined,
+        true,
       ),
       true,
     );
-    assert.equal(journeyEvidenceProven(declared, declared, () => false), false);
+    assert.equal(journeyEvidenceProven(declared, declared, () => false, undefined, true), false);
+    assert.equal(
+      journeyEvidenceProven(
+        declared,
+        "",
+        (repo, path) => repo === "api" && path === "integration_test/signup_route_test.dart",
+      ),
+      false,
+    );
   });
 
   it("accepts a blocked line when the route test is on the commit", () => {
@@ -201,10 +212,11 @@ describe("journey evidence", () => {
         (repo, path) =>
           repo === "operator-app" && path === "test/e2e/create_booking_client_name_lookup_journey_test.dart",
         spec,
+        true,
       ),
       true,
     );
-    assert.equal(journeyEvidenceProven(declared, declared, () => false, spec), false);
+    assert.equal(journeyEvidenceProven(declared, declared, () => false, spec, true), false);
   });
 
   it("keeps blocked journey evidence when a pretty-printed ground is joined to a build receipt", () => {
@@ -226,10 +238,11 @@ describe("journey evidence", () => {
         `${receipt}\n${stdout}`,
         (repo, path) => repo === "api" && path === "test/e2e/storefront-name-save.spec.ts",
         spec,
+        true,
       ),
       true,
     );
-    assert.equal(journeyEvidenceProven(declared, `${receipt}\n${stdout}`, () => false, spec), false);
+    assert.equal(journeyEvidenceProven(declared, `${receipt}\n${stdout}`, () => false, spec, true), false);
   });
 
   it("reads journey evidence from each fence when a receipt repeats the ground", () => {
@@ -255,10 +268,11 @@ describe("journey evidence", () => {
         `${receipt}\n${stdout}`,
         (repo, path) => repo === "operator-app" && path === "integration_test/choose_navigation_app_sheet_test.dart",
         spec,
+        true,
       ),
       true,
     );
-    assert.equal(journeyEvidenceProven(joined, `${receipt}\n${stdout}`, () => false, spec), false);
+    assert.equal(journeyEvidenceProven(joined, `${receipt}\n${stdout}`, () => false, spec, true), false);
   });
 
   it("accepts a journey spec and leaves an api unit spec out", () => {
@@ -273,13 +287,13 @@ describe("journey evidence", () => {
       d.journeyEvidence = "recorded";
       d.journeyProofs = [{ kind: "route-test", repo: "api", path: "test/pay.spec.ts" }];
     });
-    assert.equal(journeyEvidenceProven(unit, unit, () => true), false);
+    assert.equal(journeyEvidenceProven(unit, unit, () => true, undefined, true), false);
     const journey = handoff((d) => {
       d.journeyEvidence = "recorded";
       d.journeyProofs = [{ kind: "route-test", repo: "api", path: "e2e/signup.spec.ts" }];
     });
     assert.equal(
-      journeyEvidenceProven(journey, "", (repo, path) => repo === "api" && path === "e2e/signup.spec.ts"),
+      journeyEvidenceProven(journey, "", (repo, path) => repo === "api" && path === "e2e/signup.spec.ts", undefined, true),
       true,
     );
   });

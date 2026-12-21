@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { chmodSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawnSync } from "node:child_process";
 import { describe, it } from "node:test";
 
 import {
@@ -206,16 +209,51 @@ describe("engine heal release", () => {
     assert.equal(closed.action, "skip");
   });
 
-  it("does not push a commit", () => {
-    const script = readFileSync(new URL("../../scripts/engine-heal.ts", import.meta.url), "utf8");
-    const workflow = readFileSync(new URL("../../.github/workflows/engine-heal.yml", import.meta.url), "utf8");
-    assert.equal(script.includes("HEAD:main"), false);
-    assert.equal(script.includes("npm version"), false);
-    assert.equal(script.includes("workflow_dispatch"), false);
-    assert.equal(workflow.includes("workflow_dispatch"), false);
-    assert.match(script, /refs\/tags\//);
-    assert.match(script, /pr", "comment"/);
-    assert.match(script, /event === "pull_request"/);
+  it("comments on a missing bump and does not push a commit", () => {
+    const dir = mkdtempSync(join(tmpdir(), "engine-heal-"));
+    const log = join(dir, "commands.log");
+    writeFileSync(join(dir, "gh"), `#!/bin/sh
+echo "gh $@" >> "${log}"
+case "$1 $2" in
+  "pr list") echo '[{"number":41,"state":"OPEN","headRefName":"engine-heal/APP-1","labels":[{"name":"engine-heal"}]}]' ;;
+  "run list") echo '[{"databaseId":9,"status":"completed","conclusion":"success","event":"pull_request","headSha":"abc111"}]' ;;
+  "pr comment") echo commented ;;
+  *) echo "unexpected gh $@" >&2; exit 1 ;;
+esac
+`);
+    writeFileSync(join(dir, "git"), `#!/bin/sh
+echo "git $@" >> "${log}"
+case "$1" in
+  fetch) exit 0 ;;
+  rev-parse) echo abc111 ;;
+  show) echo '{"version":"1.0.0"}' ;;
+  ls-remote) exit 0 ;;
+  push) echo pushed >> "${log}"; exit 1 ;;
+  *) exit 0 ;;
+esac
+`);
+    chmodSync(join(dir, "gh"), 0o755);
+    chmodSync(join(dir, "git"), 0o755);
+    const result = spawnSync(process.execPath, ["--import", "tsx", "scripts/engine-heal.ts"], {
+      cwd: join(import.meta.dirname, "../.."),
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        PATH: `${dir}:${process.env.PATH ?? ""}`,
+        HEAL_EVENT: "pull_request",
+        HEAL_CONCLUSION: "success",
+        HEAL_BRANCH: "engine-heal/APP-1",
+        HEAL_HEAD_REPO: "Madmaxme/delivery-loop",
+        HEAL_BASE_REPO: "Madmaxme/delivery-loop",
+        HEAL_SHA: "abc111",
+      },
+    });
+    const commands = readFileSync(log, "utf8");
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stdout, /does not bump package.json/);
+    assert.match(commands, /gh pr comment 41/);
+    assert.equal(commands.includes("git push"), false);
+    assert.equal(commands.includes("gh pr merge"), false);
   });
 
   it("reads the quality check on the tip", () => {

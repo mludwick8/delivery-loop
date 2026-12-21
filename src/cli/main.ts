@@ -63,6 +63,7 @@ const managedSkillMarker = "delivery-loop-managed-skill:v2\n";
 const canonicalSkills = [
   { name: "delivery-loop", source: "conduct/methodology" },
   { name: "delivery-loop-conduct", source: "conduct/conduct" },
+  { name: "delivery-loop-design", source: "conduct/design" },
 ] as const;
 // The v1 installer had no ownership marker; only its exact copied files may be removed safely.
 const legacySkillHashes = {
@@ -892,11 +893,25 @@ if (isCli) {
   else if (command === "connector" && argv[1] === "add") {
     installConnector(arg("--dir", argv) ?? process.cwd(), argv[2]);
     console.log(`Added connector ${argv[2]}`);
+  }   else if (command === "design-check") {
+    const catalog = arg("--catalog", argv);
+    const root = arg("--dir", argv) ?? process.cwd();
+    if (!catalog) {
+      console.error("Usage: delivery-loop design-check --catalog <file> [--dir <repo>]");
+      process.exit(1);
+    }
+    const { runDesignCheck } = await import("../design/check.ts");
+    const hits = runDesignCheck(root, catalog.startsWith("/") ? catalog : `${root}/${catalog}`);
+    if (hits.length) {
+      for (const hit of hits) console.error(`${hit.file}:${hit.line}: ${hit.kind} ${hit.value}`);
+      process.exit(1);
+    }
+    console.log("design-check ok");
   } else if (command === "sweep" || command === "audit" || command === "deliver" || command === "ground" || command === "ship") {
     dispatchOrRun(command === "deliver" ? "pipeline" : command, argv.slice(1));
   } else {
     console.error(
-      "Usage: delivery-loop init|update|connector add <name>|audit|sweep|deliver <id>|ground <id>|ship [continue] <id>|ship sweep",
+      "Usage: delivery-loop init|update|connector add <name>|design-check --catalog <file>|audit|sweep|deliver <id>|ground <id>|ship [continue] <id>|ship sweep",
     );
     process.exit(command ? 1 : 0);
   }

@@ -19,6 +19,7 @@ import {
 import {
   interpretQualityActions,
   qualityRunUnscheduled,
+  qualityWorkflowSwallowsFailure,
   type QualityRunLite,
 } from "../engine/policy.js";
 import {
@@ -385,6 +386,33 @@ export function githubForge(opts: {
     return 0;
   }
 
+  async function readQualityWorkflow(
+    owner: string,
+    repo: string,
+    workflow: string,
+    headSha: string,
+  ): Promise<string | null> {
+    for (const ext of ["yml", "yaml"]) {
+      const response = await callGithub(
+        `/repos/${owner}/${repo}/contents/.github/workflows/${filePath(workflow)}.${ext}?ref=${encodeURIComponent(headSha)}`,
+      );
+      if (response.status === 404) {
+        await response.text().catch(() => undefined);
+        continue;
+      }
+      if (!response.ok) {
+        await response.text().catch(() => undefined);
+        return null;
+      }
+      const json = (await response.json()) as { encoding?: string; content?: string };
+      if (json.encoding === "base64" && typeof json.content === "string") {
+        return Buffer.from(json.content.replace(/\s+/g, ""), "base64").toString("utf8");
+      }
+      return typeof json.content === "string" ? json.content : null;
+    }
+    return null;
+  }
+
   async function api(path: string, init?: RequestInit): Promise<Response> {
     const response = await callGithub(path, init);
     if (!response.ok) {
@@ -605,6 +633,17 @@ export function githubForge(opts: {
         run.name === input.workflow ? { ...run, name: "quality" } : run,
       );
       const interpreted = interpretQualityActions(named, input.headSha);
+      if (interpreted.state === "success") {
+        const workflow = await readQualityWorkflow(owner, repo, input.workflow, input.headSha);
+        if (!workflow) {
+          return { state: "failure", detail: `quality workflow missing ${input.workflow}` };
+        }
+        const swallowed = qualityWorkflowSwallowsFailure(workflow);
+        if (swallowed) {
+          return { state: "failure", detail: `quality workflow swallows failure: ${swallowed}` };
+        }
+        return interpreted;
+      }
       if (!qualityRunUnscheduled(interpreted.detail)) return interpreted;
       const commit = await readCommit(callGithub, owner, repo, input.headSha);
       return commit?.committedAt

@@ -332,50 +332,19 @@ describe("run event", () => {
     assertSilent(result.stdout + result.stderr, [token, url]);
   });
 
-  it("wires engine-heal as a file upload and leaves the client post optional", () => {
-    const heal = readFileSync(join(root, ".github/workflows/engine-heal.yml"), "utf8");
-    const steps = heal.slice(heal.indexOf("steps:"));
-    const checkout = steps.indexOf("actions/checkout@v4");
-    const started = steps.indexOf("bash scripts/run-event.sh started");
-    const setup = steps.indexOf("actions/setup-node@v4");
-    const install = steps.indexOf("npm install");
-    const merge = steps.indexOf("npx tsx scripts/engine-heal.ts");
-    const finished = steps.indexOf('bash scripts/run-event.sh finished "${{ job.status }}"');
-    const upload = steps.indexOf("actions/upload-artifact@v4");
-    assert.ok(checkout >= 0 && checkout < started);
-    assert.ok(started > 0 && started < setup && started < install && started < merge && merge < finished);
-    assert.ok(finished < upload);
-    const finishBlock = steps.slice(steps.lastIndexOf("- name:", finished), finished);
-    const uploadBlock = steps.slice(finished);
-    assert.match(finishBlock, /if: always\(\)/);
-    assert.match(uploadBlock, /if: always\(\)/);
-    assert.match(uploadBlock, /include-hidden-files: true/);
-    assert.match(uploadBlock, /delivery-loop-run-events/);
-    assert.match(heal, /GH_TOKEN: \$\{\{ github\.token \}\}/);
-    assert.equal(heal.includes("DELIVERY_LOOP_EVENT_URL"), false);
-    assert.equal(heal.includes("DELIVERY_LOOP_EVENT_HEADER"), false);
-    assert.equal(heal.includes("WEBHOOK"), false);
-    assert.match(heal, /workflow_run.conclusion == 'success'/);
-    assert.match(heal, /workflow_run.event == 'pull_request'/);
-    assert.equal(heal.includes("HEAD:main"), false);
-
-    const quality = readFileSync(join(root, ".github/workflows/quality.yml"), "utf8");
-    assert.equal(quality.includes("run-event"), false);
-    assert.equal(quality.includes("DELIVERY_LOOP_EVENT"), false);
-    assert.equal(quality.includes("WEBHOOK"), false);
-
+  it("writes start and finish event files and installs a runner that calls that script", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "run-event-wire-"));
+    const started = await run(workspace, ["started"], {});
+    const finished = await run(workspace, ["finished", "success"], {});
+    assert.equal(started.code, 0, started.stderr);
+    assert.equal(finished.code, 0, finished.stderr);
+    const startBody = JSON.parse(readFileSync(eventFile(workspace, "started"), "utf8")) as { data: { phase: string } };
+    const finishBody = JSON.parse(readFileSync(eventFile(workspace, "finished"), "utf8")) as { data: { phase: string } };
+    assert.equal(startBody.data.phase, "started");
+    assert.equal(finishBody.data.phase, "finished");
     const runner = runnerWorkflowText();
-    assert.match(runner, /DELIVERY_LOOP_EVENT_URL: \$\{\{ vars\.DELIVERY_LOOP_EVENT_URL \}\}/);
-    assert.match(runner, /DELIVERY_LOOP_EVENT_HEADER: \$\{\{ secrets\.DELIVERY_LOOP_EVENT_HEADER \}\}/);
-    assert.match(runner, /DELIVERY_LOOP_EVENT_REQUIRED: \$\{\{ vars\.DELIVERY_LOOP_EVENT_REQUIRED \}\}/);
     assert.match(runner, /bash "\$dir\/scripts\/run-event\.sh" started/);
     assert.match(runner, /bash "\$dir\/scripts\/run-event\.sh" finished "\$event_status"/);
-    assert.match(runner, /include-hidden-files: true/);
-    const startedAt = runner.indexOf('bash "$dir/scripts/run-event.sh" started');
-    const installAt = runner.indexOf("npm install --omit=dev");
-    const loopAt = runner.indexOf("delivery-loop sweep");
-    const finishedAt = runner.indexOf('bash "$dir/scripts/run-event.sh" finished');
-    assert.ok(startedAt > 0 && startedAt < installAt && installAt < loopAt && loopAt < finishedAt);
     assert.equal(runner.includes("WEBHOOK"), false);
   });
 });

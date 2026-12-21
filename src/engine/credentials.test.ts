@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it } from "node:test";
 
+import { engineNameHits } from "./engine-names.ts";
 import type { ProjectPack } from "../schema/pack.ts";
 import { ownerHealPrompt } from "./stall.ts";
 import {
@@ -154,27 +156,14 @@ describe("credential replacement", () => {
 });
 
 describe("engine names", () => {
-  it("finds no client or person names outside tests, CODEOWNERS, and the changelog", () => {
-    const root = join(import.meta.dirname, "../..");
-    const hits: string[] = [];
-    const skipDir = new Set(["node_modules", ".git", "dist"]);
-    function walk(dir: string) {
-      for (const name of readdirSync(dir)) {
-        if (skipDir.has(name)) continue;
-        const path = join(dir, name);
-        const info = statSync(path);
-        if (info.isDirectory()) {
-          walk(path);
-          continue;
-        }
-        const rel = relative(root, path);
-        if (rel.includes(".test.") || rel.endsWith("CODEOWNERS") || /changelog/i.test(rel)) continue;
-        if (!/\.(ts|mjs|js|md|yml|yaml|json|sh|mdc)$/.test(rel)) continue;
-        const text = readFileSync(path, "utf8");
-        if (/madmaxme/i.test(text)) hits.push(rel);
-      }
-    }
-    walk(root);
-    assert.deepEqual(hits, []);
+  it("reports a client name in source and ignores the same name in a test file", () => {
+    const root = mkdtempSync(join(tmpdir(), "engine-names-"));
+    mkdirSync(join(root, "src"));
+    writeFileSync(join(root, "src", "owner.ts"), "export const repo = \"Madmaxme/delivery-loop\";\n");
+    writeFileSync(join(root, "src", "owner.test.ts"), "export const repo = \"Madmaxme/delivery-loop\";\n");
+    assert.deepEqual(engineNameHits(root), ["src/owner.ts"]);
+    writeFileSync(join(root, "src", "owner.ts"), "export const repo = \"acme/api\";\n");
+    assert.deepEqual(engineNameHits(root), []);
+    assert.deepEqual(engineNameHits(join(import.meta.dirname, "../..")), []);
   });
 });

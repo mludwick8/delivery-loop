@@ -7,6 +7,7 @@ import {
   evaluateGraphReady,
   formatGroundingCommentSample,
   interpretQualityActions,
+  qualityWorkflowSwallowsFailure,
   landingShaNeedsRebuild,
   latestDeliveryLeaseStamp,
   unscheduledQualityDue,
@@ -87,6 +88,33 @@ describe("ported policy", () => {
     );
     assert.equal(result.state, "pending");
     assert.match(result.detail, /no quality run/);
+  });
+
+  it("names a quality workflow that continues after a failed command", () => {
+    assert.equal(qualityWorkflowSwallowsFailure("steps:\n  - run: npm test\n"), null);
+    assert.equal(qualityWorkflowSwallowsFailure("continue-on-error: true\n"), "continue-on-error");
+    assert.equal(qualityWorkflowSwallowsFailure("npm test || echo \"::warning::failed\"\n"), "warning after failure");
+    assert.equal(qualityWorkflowSwallowsFailure("npm test || true\n"), "true after failure");
+    assert.equal(qualityWorkflowSwallowsFailure("npm test || exit 0\n"), "exit 0 after failure");
+  });
+
+  it("treats skipped and neutral quality conclusions as failures", () => {
+    for (const conclusion of ["skipped", "neutral"]) {
+      const result = interpretQualityActions(
+        [
+          {
+            name: "quality",
+            status: "completed",
+            conclusion,
+            headSha: "abc",
+            url: "https://example.test/quality",
+            createdAt: "2026-01-01T00:00:00Z",
+          },
+        ],
+        "abc",
+      );
+      assert.equal(result.state, "failure");
+    }
   });
 
   it("keeps a red landing for the fix loop and requests a stale missing run", () => {

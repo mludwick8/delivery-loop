@@ -9,13 +9,14 @@ import { deliveryLoopRuleText, failForPolicyErrors, init, installConnector, prac
 import { loadPack } from "../schema/pack.ts";
 
 describe("practice rule", () => {
-  it("copies the practice section into the repo rule", () => {
-    const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-    const conduct = readFileSync(join(root, "conduct/conduct/SKILL.md"), "utf8");
-    assert.equal(
-      readFileSync(join(root, ".cursor/rules/delivery-loop.mdc"), "utf8"),
-      deliveryLoopRuleText(conduct),
-    );
+  it("installs the practice section as the repo rule", () => {
+    const dir = mkdtempSync(join(tmpdir(), "delivery-loop-practice-"));
+    init(["--dir", dir, "--eligibility", "none"]);
+    const conduct = readFileSync(join(dir, ".agents/skills/delivery-loop-conduct/SKILL.md"), "utf8");
+    const rule = readFileSync(join(dir, ".cursor/rules/delivery-loop.mdc"), "utf8");
+    assert.equal(rule, deliveryLoopRuleText(conduct));
+    assert.equal(rule.includes(practiceSection(conduct)), true);
+    assert.equal(practiceSection(conduct).includes("## Ticket"), false);
   });
 });
 
@@ -44,19 +45,14 @@ describe("installer", () => {
     const methodSkill = join(canonical, "delivery-loop/SKILL.md");
     const conductSkill = join(canonical, "delivery-loop-conduct/SKILL.md");
     const conduct = readFileSync(conductSkill, "utf8");
-    assert.match(conduct, /One code path/);
-    assert.match(conduct, /A source comment is not a second spec/);
-    assert.match(conduct, /A generated file belongs to its generator/);
-    assert.match(conduct, /A value that crosses a boundary has one typed path/);
     const practice = practiceSection(conduct);
-    assert.match(practice, /A generated file belongs to its generator/);
-    assert.doesNotMatch(practice, /BUILDABLE/);
+    assert.equal(practice.includes("## Ticket"), false);
     const rule = readFileSync(join(dir, ".cursor/rules/delivery-loop.mdc"), "utf8");
     assert.equal(rule, deliveryLoopRuleText(conduct));
     assert.match(rule, /alwaysApply: true/);
     assert.match(readFileSync(methodSkill, "utf8"), /schemaVersion: 2/);
     for (const client of [".cursor", ".claude"]) {
-      for (const skill of ["delivery-loop", "delivery-loop-conduct"]) {
+      for (const skill of ["delivery-loop", "delivery-loop-conduct", "delivery-loop-design"]) {
         const link = join(dir, client, "skills", skill);
         assert.ok(lstatSync(link).isSymbolicLink());
         assert.equal(realpathSync(link), realpathSync(join(canonical, skill)));

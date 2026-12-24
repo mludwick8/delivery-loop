@@ -893,7 +893,120 @@ if (isCli) {
   else if (command === "connector" && argv[1] === "add") {
     installConnector(arg("--dir", argv) ?? process.cwd(), argv[2]);
     console.log(`Added connector ${argv[2]}`);
-  }   else if (command === "design-check") {
+  }   else if (command === "claim-emit") {
+    const adapter = arg("--adapter", argv);
+    const repo = arg("--repo", argv);
+    const route = arg("--route", argv) ?? "/";
+    const locator = arg("--locator", argv) ?? "";
+    const out = arg("--out", argv);
+    if (!adapter || !repo || !out || !["frame", "text", "packet", "primitives"].includes(adapter)) {
+      console.error("Usage: delivery-loop claim-emit --adapter frame|text|packet|primitives --repo <repo> --out <file> [--route <route>] [--locator <id>] [--catalog <file>] [--source <file>] [--frame <file>]");
+      process.exit(1);
+    }
+    const { emitClaims, writeClaimDocument } = await import("../quality/claim-emit.ts");
+    const framePath = arg("--frame", argv);
+    const frameLocator = locator || arg("--source", argv) || "";
+    let frame: unknown = framePath ? JSON.parse(readFileSync(framePath, "utf8")) : undefined;
+    if (adapter === "frame" && frame === undefined && /figma\.com\//i.test(frameLocator)) {
+      const { fetchFigmaFrameJson } = await import("../quality/claim-adapters.ts");
+      frame = await fetchFigmaFrameJson(frameLocator, process.env.FIGMA_ACCESS_TOKEN ?? "");
+    }
+    const document = emitClaims({
+      adapter: adapter as "frame" | "text" | "packet" | "primitives",
+      repo,
+      route,
+      locator: locator || arg("--source", argv) || arg("--catalog", argv) || repo,
+      catalogPath: arg("--catalog", argv),
+      sourcePath: arg("--source", argv),
+      frame,
+    });
+    writeFileSync(out, writeClaimDocument(document));
+    console.log(`claim-emit ${document.claims.length}`);
+  } else if (command === "design-compare") {
+    const repo = arg("--repo", argv);
+    const sha = arg("--sha", argv);
+    const claims = arg("--claims", argv);
+    const captures = arg("--captures", argv);
+    const traceOut = arg("--trace", argv);
+    if (!repo || !sha || !claims || !captures || !traceOut) {
+      console.error("Usage: delivery-loop design-compare --repo <repo> --sha <sha> --claims <file> --captures <file> --trace <file>");
+      process.exit(1);
+    }
+    const { runDesignCompare } = await import("../quality/design-compare.ts");
+    const captureRows = JSON.parse(readFileSync(captures, "utf8")) as { route: string; png: string; sha: string; painted: boolean; text?: string }[];
+    const sourceAdapter = arg("--adapter", argv);
+    const sourcePath = arg("--source", argv);
+    const catalogPath = arg("--catalog", argv);
+    if (sourceAdapter && ["frame", "text", "packet", "primitives"].includes(sourceAdapter)) {
+      const { emitClaims, emitDrift } = await import("../quality/claim-emit.ts");
+      const { writeFailureTrace, failureTrace } = await import("../quality/failure-trace.ts");
+      try {
+        const locator = arg("--locator", argv) ?? sourcePath ?? catalogPath ?? repo;
+        let frame: unknown;
+        if (sourceAdapter === "frame") {
+          if (sourcePath) frame = JSON.parse(readFileSync(sourcePath, "utf8"));
+          else if (/figma\.com\//i.test(locator)) {
+            const { fetchFigmaFrameJson } = await import("../quality/claim-adapters.ts");
+            frame = await fetchFigmaFrameJson(locator, process.env.FIGMA_ACCESS_TOKEN ?? "");
+          }
+        }
+        const regenerated = emitClaims({
+          adapter: sourceAdapter as "frame" | "text" | "packet" | "primitives",
+          repo,
+          route: arg("--route", argv) ?? "/",
+          locator,
+          catalogPath,
+          sourcePath: sourceAdapter === "frame" ? undefined : sourcePath,
+          frame,
+        });
+        if (emitDrift(claims, regenerated)) {
+          const trace = [failureTrace("design-compare", sourceAdapter as "frame" | "text" | "packet" | "primitives", "contract-drift", "design-claims", "committed emit", "regenerated emit", sha, repo)];
+          writeFileSync(traceOut, writeFailureTrace(trace));
+          console.error("contract-drift design-claims");
+          process.exit(1);
+        }
+      } catch (error) {
+        const trace = [failureTrace("design-compare", sourceAdapter as "frame" | "text" | "packet" | "primitives", "source-unreadable", "design-claims", "claim source", error instanceof Error ? error.message : "unreadable", sha, repo)];
+        writeFileSync(traceOut, writeFailureTrace(trace));
+        console.error(error instanceof Error ? error.message : "claim source unreadable");
+        process.exit(1);
+      }
+    }
+    const result = runDesignCompare({ repo, sha, claimsPath: claims, captures: captureRows });
+    writeFileSync(traceOut, result.text);
+    if (!result.ok) {
+      for (const row of result.trace) console.error(`${row.reasonCode} ${row.claim}: expected ${row.expected}; actual ${row.actual}`);
+      process.exit(1);
+    }
+    console.log("design-compare ok");
+  } else if (command === "quality-trace") {
+    const file = arg("--file", argv);
+    if (!file) {
+      console.error("Usage: delivery-loop quality-trace --file <file> [--empty] [--write --gate <gate> --adapter <adapter> --reason <code> --claim <claim> --expected <text> --actual <text> --sha <sha> --repo <repo>]");
+      process.exit(1);
+    }
+    const { failureTrace, parseFailureTraceText, writeFailureTrace } = await import("../quality/failure-trace.ts");
+    if (argv.includes("--empty")) {
+      writeFileSync(file, writeFailureTrace([]));
+      console.log("[]");
+    } else if (argv.includes("--write")) {
+      const record = failureTrace(
+        arg("--gate", argv) as "openapi-drift",
+        arg("--adapter", argv) as "openapi-emit",
+        arg("--reason", argv) as "contract-drift",
+        arg("--claim", argv) ?? "",
+        arg("--expected", argv) ?? "",
+        arg("--actual", argv) ?? "",
+        arg("--sha", argv) ?? "",
+        arg("--repo", argv) ?? "",
+      );
+      writeFileSync(file, writeFailureTrace([record]));
+      console.log(JSON.stringify([record]));
+    } else {
+      const records = parseFailureTraceText(readFileSync(file, "utf8"));
+      console.log(JSON.stringify(records));
+    }
+  } else if (command === "design-check") {
     const catalog = arg("--catalog", argv);
     const root = arg("--dir", argv) ?? process.cwd();
     if (!catalog) {
@@ -902,6 +1015,14 @@ if (isCli) {
     }
     const { runDesignCheck } = await import("../design/check.ts");
     const hits = runDesignCheck(root, catalog.startsWith("/") ? catalog : `${root}/${catalog}`);
+    const traceOut = arg("--trace", argv);
+    if (traceOut) {
+      const { failureTrace, writeFailureTrace } = await import("../quality/failure-trace.ts");
+      const sha = arg("--sha", argv) ?? "";
+      const repo = arg("--repo", argv) ?? "";
+      const records = hits.map((hit) => failureTrace("ui-primitives", "design-catalog", "claim-mismatch", `${hit.file}:${hit.line}`, "catalog", `${hit.kind} ${hit.value}`, sha, repo));
+      writeFileSync(traceOut, writeFailureTrace(records));
+    }
     if (hits.length) {
       for (const hit of hits) console.error(`${hit.file}:${hit.line}: ${hit.kind} ${hit.value}`);
       process.exit(1);
@@ -911,7 +1032,7 @@ if (isCli) {
     dispatchOrRun(command === "deliver" ? "pipeline" : command, argv.slice(1));
   } else {
     console.error(
-      "Usage: delivery-loop init|update|connector add <name>|design-check --catalog <file>|audit|sweep|deliver <id>|ground <id>|ship [continue] <id>|ship sweep",
+      "Usage: delivery-loop init|update|connector add <name>|design-check --catalog <file>|claim-emit|design-compare|quality-trace|audit|sweep|deliver <id>|ground <id>|ship [continue] <id>|ship sweep",
     );
     process.exit(command ? 1 : 0);
   }

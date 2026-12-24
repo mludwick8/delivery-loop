@@ -287,7 +287,12 @@ export function linearTracker(opts: {
         identifier: rel.issue!.identifier,
         stateName: rel.issue!.state?.name ?? "",
       }));
-    const attachments: TicketAttachment[] = [];
+    const attachments: TicketAttachment[] = (issue.attachments?.nodes ?? []).flatMap((attachment, index) => {
+      if (!attachment.url) return [];
+      const filename = (attachment.title ?? "").trim() || attachment.url.split("/").pop() || `attachment-${index + 1}`;
+      const mimeType = filename.toLowerCase().endsWith(".zip") ? "application/zip" : "application/octet-stream";
+      return [{ id: attachment.url, filename, mimeType, sourceUrl: attachment.url }];
+    });
     const fieldValues: Record<string, JsonValue> = {};
     const urls = [
       ...figmaUrlsFromText(body),

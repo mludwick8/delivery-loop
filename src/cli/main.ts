@@ -933,7 +933,7 @@ if (isCli) {
       process.exit(1);
     }
     const { runDesignCompare } = await import("../quality/design-compare.ts");
-    const captureRows = JSON.parse(readFileSync(captures, "utf8")) as { route: string; png: string; sha: string; painted: boolean; text?: string }[];
+    const captureRows = JSON.parse(readFileSync(captures, "utf8")) as { route: string; png: string; sha: string; painted: boolean; verdict?: "ok" | "fail"; saw?: string; text?: string }[];
     const sourceAdapter = arg("--adapter", argv);
     const sourcePath = arg("--source", argv);
     const catalogPath = arg("--catalog", argv);

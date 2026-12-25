@@ -90,16 +90,24 @@ describe("design-compare", () => {
       repo: "customer-web",
       sha: "aaa111",
       claimsPath,
-      captures: [{ route: "/book", png, sha: "aaa111", painted: true, text: "Continue" }],
+      captures: [{ route: "/book", png, sha: "aaa111", painted: true, verdict: "fail", saw: "Continue" }],
     });
     assert.equal(result.ok, false);
     assert.equal(result.trace[0]?.reasonCode, "claim-mismatch");
     assert.equal(result.trace[0]?.actual, "Continue");
+    const missing = runDesignCompare({
+      repo: "customer-web",
+      sha: "aaa111",
+      claimsPath,
+      captures: [{ route: "/book", png, sha: "aaa111", painted: true, text: "Book a wash" }],
+    });
+    assert.equal(missing.ok, false);
+    assert.equal(missing.trace[0]?.actual, "no agent verdict");
     const passed = runDesignCompare({
       repo: "customer-web",
       sha: "bbb222",
       claimsPath,
-      captures: [{ route: "/book", png, sha: "bbb222", painted: true, text: "Book a wash" }],
+      captures: [{ route: "/book", png, sha: "bbb222", painted: true, verdict: "ok", saw: "Book a wash" }],
     });
     assert.equal(passed.ok, true);
     assert.equal(passed.trace.length, 0);

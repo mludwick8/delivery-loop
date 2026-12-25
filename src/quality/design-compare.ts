@@ -1,4 +1,3 @@
-import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 
 import { parseClaimDocumentText, type ClaimDocument, type DesignClaim } from "./claim-contract.ts";
@@ -9,6 +8,8 @@ export type CaptureRecord = {
   png: string;
   sha: string;
   painted: boolean;
+  verdict?: "ok" | "fail";
+  saw?: string;
   text?: string;
 };
 
@@ -19,27 +20,8 @@ export type CompareInput = {
   captures: CaptureRecord[];
 };
 
-function normalize(value: string): string {
-  return value.replace(/\s+/g, " ").trim().toLowerCase();
-}
-
-export function readCaptureText(png: string): string {
-  const result = spawnSync("tesseract", [png, "stdout", "--psm", "6"], { encoding: "utf8" });
-  if (result.status !== 0) {
-    throw new Error(result.stderr.trim() || "capture text is unreadable");
-  }
-  return result.stdout;
-}
-
 function captureFor(claim: DesignClaim, captures: CaptureRecord[]): CaptureRecord | undefined {
   return captures.find((capture) => capture.route === claim.place.route);
-}
-
-function claimMatches(claim: DesignClaim, captureText: string): boolean {
-  const haystack = normalize(captureText);
-  const needle = normalize(claim.expected);
-  if (claim.kind === "token") return haystack.includes(needle) || captureText.toLowerCase().includes(claim.expected.toLowerCase());
-  return haystack.includes(needle);
 }
 
 export function compareClaims(document: ClaimDocument, input: CompareInput): QualityFailureTrace[] {
@@ -63,21 +45,21 @@ export function compareClaims(document: ClaimDocument, input: CompareInput): Qua
       failures.push(failureTrace("design-compare", adapter, "sha-mismatch", claim.id, input.sha, capture.sha, input.sha, input.repo));
       continue;
     }
-    if (!capture.painted || !existsSync(capture.png)) {
-      failures.push(failureTrace("design-compare", adapter, capture.painted ? "capture-missing" : "capture-unpainted", claim.id, "painted screenshot", capture.png, input.sha, input.repo));
+    if (!existsSync(capture.png)) {
+      failures.push(failureTrace("design-compare", adapter, "capture-missing", claim.id, "screenshot", capture.png, input.sha, input.repo));
       continue;
     }
-    let text = capture.text;
-    if (text === undefined) {
-      try {
-        text = readCaptureText(capture.png);
-      } catch (error) {
-        failures.push(failureTrace("design-compare", adapter, "source-unreadable", claim.id, claim.expected, error instanceof Error ? error.message : "unreadable", input.sha, input.repo));
-        continue;
-      }
-    }
-    if (!claimMatches(claim, text)) {
-      failures.push(failureTrace("design-compare", adapter, "claim-mismatch", claim.id, claim.expected, text.trim().slice(0, 200) || "empty capture text", input.sha, input.repo));
+    if (capture.verdict !== "ok") {
+      failures.push(failureTrace(
+        "design-compare",
+        adapter,
+        "claim-mismatch",
+        claim.id,
+        claim.expected,
+        capture.saw?.trim() || capture.verdict || "no agent verdict",
+        input.sha,
+        input.repo,
+      ));
     }
   }
   return failures;

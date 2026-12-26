@@ -297,6 +297,7 @@ describe("design gate", () => {
                 head_sha: HEAD,
                 html_url: "https://example.test/run",
                 created_at: "2026-01-01T00:00:00Z",
+                path: ".github/workflows/quality.yml",
               },
             ],
           });

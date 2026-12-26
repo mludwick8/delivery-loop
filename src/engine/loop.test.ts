@@ -4181,6 +4181,39 @@ describe("loop", () => {
     assert.equal(checks, 2);
   });
 
+  it("says nothing about a failure trace when the install produces none", async () => {
+    const env = harness(BUILDABLE, { quality: "failure" });
+    let prompt = "";
+    env.deps.ownerHeal = async (input) => {
+      prompt = input.prompt;
+      return JSON.stringify({ heal: "edit", cause: "quality failure", owner: "api/src/owner.ts" });
+    };
+    await runTicket(env.deps, ticket());
+    assert.match(prompt, /Quality returned no/);
+    assert.doesNotMatch(prompt, /failure trace/i);
+  });
+
+  it("names the claim emit only for a repo that commits one", async () => {
+    const groundPrompt = async (cwd: string) => {
+      const env = harness(BUILDABLE);
+      const prompts: string[] = [];
+      const start = env.deps.worker.start.bind(env.deps.worker);
+      env.deps.worker.start = async (input) => {
+        prompts.push(input.prompt);
+        return start(input);
+      };
+      await runTicket({ ...env.deps, cwd }, ticket());
+      return prompts[0] ?? "";
+    };
+    const root = mkdtempSync(join(tmpdir(), "claim-emit-"));
+    assert.doesNotMatch(await groundPrompt(root), /design-claims\.json/);
+    for (const repo of pack.repos) {
+      mkdirSync(join(root, repo.name, "tools/quality"), { recursive: true });
+      writeFileSync(join(root, repo.name, "tools/quality/design-claims.json"), "{}");
+    }
+    assert.match(await groundPrompt(root), /design-claims\.json/);
+  });
+
   it("accepts a cause quoted from the client failure report", async () => {
     const env = harness(BUILDABLE, { quality: "failure" });
     const report = "Element /titles did not render the season column.";

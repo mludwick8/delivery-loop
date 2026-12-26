@@ -6,8 +6,6 @@ import {
   parksFromMilestoneCopy,
   evaluateGraphReady,
   formatGroundingCommentSample,
-  interpretQualityActions,
-  qualityWorkflowSwallowsFailure,
   landingShaNeedsRebuild,
   latestDeliveryLeaseStamp,
   unscheduledQualityDue,
@@ -16,6 +14,7 @@ import {
   pageBudgetRemainingMs,
   isSweepIntakeState,
 } from "./policy.ts";
+import { interpretQualityActions, qualityWorkflowSwallowsFailure } from "./linear-harness-policy.ts";
 import { isAgentCapacityRefusal } from "../adapters/cursor-runtime.ts";
 
 describe("ported policy", () => {

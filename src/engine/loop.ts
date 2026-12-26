@@ -676,8 +676,12 @@ function designPromptLines(ticket: Ticket, deps: LoopDeps): string {
   const lines = [
     "When a Figma frame is listed below, designSource is that URL. The runner stops when the field is missing.",
     "When no Figma frame is listed and a land repo is a UI repo, workOrder.validation includes that repo's UI check command. The runner reads the check on the pull request head and stops when it is missing or red.",
-    "Ground and build read the committed claim emit at tools/quality/design-claims.json. They do not parse a Figma node, a ticket spec, or a zip in a feature file. A wrong claim is fixed in the adapter or the design source, then the emit is regenerated.",
   ];
+  const emitsClaims = deps.pack.repos.some((repo) =>
+    existsSync(join(repoCheckoutDir(deps.cwd ?? process.cwd(), repo, deps.pack), "tools/quality/design-claims.json")));
+  if (emitsClaims) {
+    lines.push("Ground and build read the committed claim emit at tools/quality/design-claims.json. They do not parse a Figma node, a ticket spec, or a zip in a feature file. A wrong claim is fixed in the adapter or the design source, then the emit is regenerated.");
+  }
   if (repos.length > 0) {
     lines.push(repos.map((repo) => `${repo.name}: \`${repo.check}\` (check \`${repo.checkName}\`)`).join("\n"));
   }
@@ -4706,7 +4710,7 @@ function readQualityFailureTrace(deps: LoopDeps, pr: OpenPull): string {
     try {
       const repo = githubRepoFromUrl(pr.repo.url);
       mkdirSync(downloadedDir, { recursive: true });
-      const listed = spawnSync("gh", ["run", "list", "--repo", `${repo.owner}/${repo.repo}`, "--commit", pr.headSha, "--workflow", "quality", "--json", "databaseId,conclusion", "--limit", "5"], { encoding: "utf8" });
+      const listed = spawnSync("gh", ["run", "list", "--repo", `${repo.owner}/${repo.repo}`, "--commit", pr.headSha, "--workflow", deps.pack.qualityWorkflow, "--json", "databaseId,conclusion", "--limit", "5"], { encoding: "utf8" });
       const runs = JSON.parse(listed.stdout || "[]") as { databaseId?: number; conclusion?: string }[];
       const failed = runs.find((run) => run.conclusion === "failure" && run.databaseId);
       if (failed?.databaseId) {
@@ -4723,7 +4727,7 @@ function readQualityFailureTrace(deps: LoopDeps, pr: OpenPull): string {
       : "";
   const path = existsSync(local) ? local : downloadedTrace;
   if (!path) {
-    return "Quality failure trace is missing. Heal reads that trace and does not invent the reason from log prose.";
+    return "";
   }
   try {
     const records = parseFailureTraceText(readFileSync(path, "utf8")).filter((record) => record.sha === pr.headSha);
@@ -4764,6 +4768,8 @@ async function landPull(
         continue;
       }
       const repair = await repairContext(deps, ticket, current);
+      const trace = readQualityFailureTrace(deps, current);
+      const failed = `Quality returned no on \`${current.repo.name}\` branch \`${current.branch}\`.\n${trace ? `${trace}\n` : ""}${quality.detail}${repair}`;
       const limit = ciFixLimit(deps);
       if (runnerPublished(deps) && deps.pack.landingStrategy === "pull-request") {
         const spent = await spendFix(
@@ -4779,7 +4785,7 @@ async function landPull(
             current,
             qualityFixes + 1,
             limit,
-            `Quality returned no on \`${current.repo.name}\` branch \`${current.branch}\`.\n${quality.detail}${repair}`,
+            failed,
           ),
           qualityHypothesis,
         );
@@ -4795,7 +4801,7 @@ async function landPull(
           ticket,
           current,
           qualityKey,
-          `Quality returned no on \`${current.repo.name}\` branch \`${current.branch}\`.\n${quality.detail}${repair}`,
+          failed,
           sleep,
           tries,
         );

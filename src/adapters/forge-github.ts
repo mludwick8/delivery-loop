@@ -21,7 +21,7 @@ import {
   qualityRunUnscheduled,
   qualityWorkflowSwallowsFailure,
   type QualityRunLite,
-} from "../engine/policy.js";
+} from "../engine/linear-harness-policy.js";
 import {
   assertCommitActor,
   commitActorLogin,
@@ -389,28 +389,21 @@ export function githubForge(opts: {
   async function readQualityWorkflow(
     owner: string,
     repo: string,
-    workflow: string,
+    path: string,
     headSha: string,
   ): Promise<string | null> {
-    for (const ext of ["yml", "yaml"]) {
-      const response = await callGithub(
-        `/repos/${owner}/${repo}/contents/.github/workflows/${filePath(workflow)}.${ext}?ref=${encodeURIComponent(headSha)}`,
-      );
-      if (response.status === 404) {
-        await response.text().catch(() => undefined);
-        continue;
-      }
-      if (!response.ok) {
-        await response.text().catch(() => undefined);
-        return null;
-      }
-      const json = (await response.json()) as { encoding?: string; content?: string };
-      if (json.encoding === "base64" && typeof json.content === "string") {
-        return Buffer.from(json.content.replace(/\s+/g, ""), "base64").toString("utf8");
-      }
-      return typeof json.content === "string" ? json.content : null;
+    const response = await callGithub(
+      `/repos/${owner}/${repo}/contents/${filePath(path)}?ref=${encodeURIComponent(headSha)}`,
+    );
+    if (!response.ok) {
+      await response.text().catch(() => undefined);
+      return null;
     }
-    return null;
+    const json = (await response.json()) as { encoding?: string; content?: string };
+    if (json.encoding === "base64" && typeof json.content === "string") {
+      return Buffer.from(json.content.replace(/\s+/g, ""), "base64").toString("utf8");
+    }
+    return typeof json.content === "string" ? json.content : null;
   }
 
   async function api(path: string, init?: RequestInit): Promise<Response> {
@@ -619,6 +612,7 @@ export function githubForge(opts: {
           head_sha: string;
           html_url: string;
           created_at: string;
+          path?: string;
         }[];
       };
       const runs: QualityRunLite[] = (json.workflow_runs ?? []).map((run) => ({
@@ -634,7 +628,11 @@ export function githubForge(opts: {
       );
       const interpreted = interpretQualityActions(named, input.headSha);
       if (interpreted.state === "success") {
-        const workflow = await readQualityWorkflow(owner, repo, input.workflow, input.headSha);
+        // A workflow's display name need not match its file name; the run names the file.
+        const path = (json.workflow_runs ?? [])
+          .find((run) => run.name === input.workflow && run.head_sha === input.headSha)
+          ?.path?.split("@")[0];
+        const workflow = path ? await readQualityWorkflow(owner, repo, path, input.headSha) : null;
         if (!workflow) {
           return { state: "failure", detail: `quality workflow missing ${input.workflow}` };
         }

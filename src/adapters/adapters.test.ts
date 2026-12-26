@@ -168,6 +168,7 @@ describe("adapters", () => {
                 head_sha: "abc",
                 html_url: "https://example.test/run",
                 created_at: "2026-01-01T00:00:00Z",
+                path: ".github/workflows/quality.yml",
               },
             ],
           });
@@ -225,6 +226,33 @@ describe("adapters", () => {
     assert.ok(calls.some((c) => c.includes("/contents/.github/workflows/quality.yml")));
   });
 
+  it("reads the workflow file the run names, not one built from its display name", async () => {
+    const forge = githubForge({
+      token: "t",
+      fetch: async (url) => {
+        if (String(url).includes("/actions/runs")) {
+          return jsonResponse({
+            workflow_runs: [{
+              name: "CI",
+              status: "completed",
+              conclusion: "success",
+              head_sha: "abc",
+              html_url: "https://example.test/run",
+              created_at: "2026-01-01T00:00:00Z",
+              path: ".github/workflows/ci.yml",
+            }],
+          });
+        }
+        if (String(url).includes("/contents/.github/workflows/ci.yml?")) {
+          return jsonResponse({ encoding: "base64", content: Buffer.from("steps:\n  - run: npm test\n").toString("base64") });
+        }
+        return jsonResponse({ message: "missing" }, 404);
+      },
+    });
+    const probe = await forge.quality({ repoUrl: "https://github.com/acme/api", headSha: "abc", workflow: "CI" });
+    assert.equal(probe.state, "success");
+  });
+
   it("fails a green quality run when the workflow swallows the command or the file is missing", async () => {
     const workflow = (text: string | null) => githubForge({
       token: "t",
@@ -238,6 +266,7 @@ describe("adapters", () => {
               head_sha: "abc",
               html_url: "https://example.test/run",
               created_at: "2026-01-01T00:00:00Z",
+              path: ".github/workflows/quality.yml",
             }],
           });
         }
@@ -274,6 +303,7 @@ describe("adapters", () => {
               head_sha: "abc",
               html_url: "https://example.test/run",
               created_at: "2026-01-01T00:00:00Z",
+              path: ".github/workflows/quality.yml",
             }],
           });
         }

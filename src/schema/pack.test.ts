@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import { loadPack } from "./pack.ts";
+import { referencedCredentialEnvs } from "../engine/credentials.ts";
 
 function write(body: string): string {
   const dir = mkdtempSync(join(tmpdir(), "pack-"));
@@ -603,7 +604,7 @@ ${approval}`;
     assert.throws(() => loadPack(write(base.replace("promotionStages: []", deliver))), /approval is only valid on a ship stage/);
   });
 
-  it("keeps the design block and defaults the Figma token env name", () => {
+  it("keeps the design block and requires no Figma token the install did not name", () => {
     const pack = loadPack(
       write(`${base}
 design:
@@ -614,7 +615,7 @@ design:
       tokenFile: src/tokens.scss
 `),
     );
-    assert.equal(pack.design?.figmaTokenEnv, "FIGMA_ACCESS_TOKEN");
+    assert.deepEqual(referencedCredentialEnvs(pack).filter((name) => /figma/i.test(name)), []);
     assert.equal(pack.design?.repos[0]?.checkName, "ui-primitives");
     assert.equal(pack.design?.repos[0]?.tokenFile, "src/tokens.scss");
   });

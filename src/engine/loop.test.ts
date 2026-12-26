@@ -1433,6 +1433,32 @@ describe("loop", () => {
     assert.equal(env.state(), "Dev Complete");
   });
 
+  it("does not complete a recorded journey when the quality check on that commit failed", async () => {
+    const url = "https://example.test/artifacts/signup.mp4";
+    const ground = revise(BUILDABLE, (draft) => {
+      draft.journeyEvidence = "recorded";
+      draft.journeyProofs = [{ kind: "recording", url }];
+    });
+    const env = harness(ground);
+    let joins = 0;
+    env.deps.worker.join = async () => {
+      joins += 1;
+      const text = joins === 1 ? ground : url;
+      return { status: "finished", branch: "delivery/api-1", head: "abc", text };
+    };
+    let probes = 0;
+    env.deps.forge.quality = async () => {
+      probes += 1;
+      if (probes === 1) return { state: "success", detail: "quality success" };
+      return { state: "failure", detail: "quality failure" };
+    };
+    env.deps.ownerHeal = async () => '{"heal":"wait"}';
+    const result = await runTicket(env.deps, ticket());
+    assert.notEqual(result.outcome, "landed");
+    assert.notEqual(env.state(), "Dev Complete");
+    assert.equal(probes > 1, true);
+  });
+
   it("leaves a recorded journey in intake when the build receipt omits the recording URL", async () => {
     const url = "https://example.test/artifacts/signup.mp4";
     const ground = revise(BUILDABLE, (draft) => {
@@ -4155,6 +4181,39 @@ describe("loop", () => {
     assert.equal(checks, 2);
   });
 
+  it("says nothing about a failure trace when the install produces none", async () => {
+    const env = harness(BUILDABLE, { quality: "failure" });
+    let prompt = "";
+    env.deps.ownerHeal = async (input) => {
+      prompt = input.prompt;
+      return JSON.stringify({ heal: "edit", cause: "quality failure", owner: "api/src/owner.ts" });
+    };
+    await runTicket(env.deps, ticket());
+    assert.match(prompt, /Quality returned no/);
+    assert.doesNotMatch(prompt, /failure trace/i);
+  });
+
+  it("names the claim emit only for a repo that commits one", async () => {
+    const groundPrompt = async (cwd: string) => {
+      const env = harness(BUILDABLE);
+      const prompts: string[] = [];
+      const start = env.deps.worker.start.bind(env.deps.worker);
+      env.deps.worker.start = async (input) => {
+        prompts.push(input.prompt);
+        return start(input);
+      };
+      await runTicket({ ...env.deps, cwd }, ticket());
+      return prompts[0] ?? "";
+    };
+    const root = mkdtempSync(join(tmpdir(), "claim-emit-"));
+    assert.doesNotMatch(await groundPrompt(root), /design-claims\.json/);
+    for (const repo of pack.repos) {
+      mkdirSync(join(root, repo.name, "tools/quality"), { recursive: true });
+      writeFileSync(join(root, repo.name, "tools/quality/design-claims.json"), "{}");
+    }
+    assert.match(await groundPrompt(root), /design-claims\.json/);
+  });
+
   it("accepts a cause quoted from the client failure report", async () => {
     const env = harness(BUILDABLE, { quality: "failure" });
     const report = "Element /titles did not render the season column.";
@@ -5136,9 +5195,119 @@ describe("loop", () => {
     }
   });
 
-  it("does not sleep for 30 seconds in the ship path", () => {
-    const source = readFileSync(new URL("./loop.ts", import.meta.url), "utf8");
-    assert.equal(source.includes("sleep(30_000)"), false);
+  it("does not sleep for 30 seconds in the ship path", async () => {
+    const env = harness(BUILDABLE);
+    const stage: PromotionStage = {
+      id: "manual-record",
+      target: "completion-record",
+      authorization: "ship",
+      promoteCommand: "promote",
+      repos: ["api"],
+      verifyCommand: "verify",
+      parkSuccess: false,
+      writeStatus: false,
+      approval: { source: "list", issues: ["API-1"] },
+    };
+    env.deps.pack = {
+      ...pack,
+      status: { intake: "Todo", complete: "Delivery Complete" },
+      promotionStages: [stage],
+    };
+    assert.equal((await runTicket(env.deps, ticket())).outcome, "landed");
+    const slept: number[] = [];
+    env.deps.sleep = async (ms) => { slept.push(ms); };
+    env.deps.runPackCommand = (command, _cwd, stdin) => {
+      const planned = shipPlan(stdin);
+      if (planned) return planned;
+      if (command !== "verify") return { status: 0, stdout: "" };
+      const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
+      return { status: 0, stdout: receiptFor({ stageId: input.stageId, target: input.target, criteriaRevision: input.criteriaRevision ?? "", deployed: input.landedShas ?? [] }) };
+    };
+    const result = await ship(env.deps, "API-1");
+    assert.equal(result.exitCode, 0);
+    assert.equal(slept.includes(30_000), false);
+  });
+
+  it("renews an expired AWS session before a ship stage command copies it", async () => {
+    const { createServer } = await import("node:http");
+    const { chmodSync } = await import("node:fs");
+    const env = harness(BUILDABLE);
+    const stage: PromotionStage = {
+      id: "manual-record",
+      target: "completion-record",
+      authorization: "ship",
+      promoteCommand: "promote",
+      repos: ["api"],
+      verifyCommand: "verify",
+      parkSuccess: false,
+      writeStatus: false,
+      approval: { source: "list", issues: ["API-1"] },
+    };
+    env.deps.pack = {
+      ...pack,
+      status: { intake: "Todo", complete: "Delivery Complete" },
+      promotionStages: [stage],
+    };
+    assert.equal((await runTicket(env.deps, ticket())).outcome, "landed");
+    const bin = mkdtempSync(join(tmpdir(), "aws-stage-"));
+    const log = join(bin, "aws.log");
+    const seen = join(bin, "seen-key");
+    writeFileSync(join(bin, "aws"), `#!/bin/sh
+echo "$@" >> "${log}"
+case "$*" in
+  *get-caller-identity*) echo "An error occurred (ExpiredTokenException) when calling the GetCallerIdentity operation: The security token included in the request is expired" >&2; exit 255 ;;
+  *assume-role-with-web-identity*) echo '{"Credentials":{"AccessKeyId":"ASIANEW","SecretAccessKey":"new-secret","SessionToken":"new-session"}}' ;;
+  *) exit 1 ;;
+esac
+`);
+    chmodSync(join(bin, "aws"), 0o755);
+    const oidc = createServer((_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ value: "oidc-jwt" }));
+    });
+    await new Promise<void>((resolve) => oidc.listen(0, "127.0.0.1", resolve));
+    const address = oidc.address();
+    const port = typeof address === "object" && address ? address.port : 0;
+    const previous = {
+      PATH: process.env.PATH,
+      AWS_ACCESS_KEY_ID: process.env.AWS_ACCESS_KEY_ID,
+      AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY,
+      AWS_SESSION_TOKEN: process.env.AWS_SESSION_TOKEN,
+      AWS_ROLE_ARN: process.env.AWS_ROLE_ARN,
+      ACTIONS_ID_TOKEN_REQUEST_URL: process.env.ACTIONS_ID_TOKEN_REQUEST_URL,
+      ACTIONS_ID_TOKEN_REQUEST_TOKEN: process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN,
+    };
+    process.env.PATH = `${bin}:${previous.PATH ?? ""}`;
+    process.env.AWS_ACCESS_KEY_ID = "ASIAOLD";
+    process.env.AWS_SECRET_ACCESS_KEY = "old-secret";
+    process.env.AWS_SESSION_TOKEN = "old-session";
+    process.env.AWS_ROLE_ARN = "arn:aws:iam::123456789012:role/qws-gha-workspace";
+    process.env.ACTIONS_ID_TOKEN_REQUEST_URL = `http://127.0.0.1:${port}/token`;
+    process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN = "request-token";
+    const order: string[] = [];
+    env.deps.runPackCommand = (command, _cwd, stdin) => {
+      order.push(`${command}:${process.env.AWS_ACCESS_KEY_ID ?? ""}`);
+      const planned = shipPlan(stdin);
+      if (planned) return planned;
+      if (command === "promote") writeFileSync(seen, process.env.AWS_ACCESS_KEY_ID ?? "");
+      if (command !== "verify") return { status: 0, stdout: "" };
+      const input = JSON.parse(stdin) as { stageId: string; target: string; criteriaRevision?: string; landedShas?: { repo: string; sha: string }[] };
+      return { status: 0, stdout: receiptFor({ stageId: input.stageId, target: input.target, criteriaRevision: input.criteriaRevision ?? "", deployed: input.landedShas ?? [] }) };
+    };
+    try {
+      const result = await ship(env.deps, "API-1");
+      assert.equal(result.exitCode, 0);
+      assert.equal(readFileSync(seen, "utf8"), "ASIANEW");
+      assert.match(readFileSync(log, "utf8"), /get-caller-identity/);
+      assert.match(readFileSync(log, "utf8"), /assume-role-with-web-identity/);
+      assert.equal(order.some((row) => row.startsWith("promote:ASIANEW")), true);
+    } finally {
+      for (const [name, value] of Object.entries(previous)) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      await new Promise<void>((resolve, reject) => oidc.close((error) => error ? reject(error) : resolve()));
+    }
   });
 
   it("does not write shipped when every ship stage disables writeStatus", async () => {

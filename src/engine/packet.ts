@@ -734,17 +734,21 @@ function journeyEvidenceIn(text: string): JourneyEvidence | null {
 }
 
 /**
- * `recorded` and `blocked` are proven when every cited proof is real.
- * A recording URL is in the build receipt. A route test is on the commit and matches `journeySpec`.
+ * `recorded` and `blocked` are proven when the quality check passed on that
+ * commit and every cited proof is real. A recording URL is in the build receipt.
+ * A route test is on the commit and matches `journeySpec`. File presence or a
+ * URL in the receipt is not proof when the quality check did not pass.
  */
 export function journeyEvidenceProven(
   declared: string,
   receipt: string,
   fileOnCommit: (repo: string, path: string) => boolean,
   journeySpec?: string,
+  qualityPassed = false,
 ): boolean {
   const evidence = journeyEvidenceIn(`${declared}\n${receipt}`);
   if (evidence === "not-applicable") return true;
+  if (!qualityPassed) return false;
   if (evidence !== "recorded" && evidence !== "blocked") return false;
   const proofs = parseJourneyProofs(`${declared}\n${receipt}`, journeySpec);
   if (proofs.length === 0) return false;

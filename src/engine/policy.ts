@@ -176,63 +176,6 @@ export function sprawlLabelsPresent(
   });
 }
 
-export type QualityRunLite = {
-  name: string;
-  status: string;
-  conclusion: string | null;
-  headSha: string;
-  url: string;
-  createdAt: string;
-};
-
-/**
- * Interpret hosted CI runs for a PR/tip SHA.
- * Only a workflow named `quality` counts. Another green workflow on the same
- * SHA is not this gate. No quality run yet → pending. Completed non-success → failure.
- */
-export function interpretQualityActions(
-  runs: QualityRunLite[],
-  headSha: string,
-): { state: "success" | "failure" | "pending"; detail: string } {
-  const forSha = runs.filter((r) => r.headSha === headSha);
-  const quality = forSha.filter(
-    (r) => r.name === "quality" || /quality/i.test(r.name),
-  );
-  if (!quality.length) {
-    const short = headSha.slice(0, 7);
-    return {
-      state: "pending",
-      detail: forSha.length
-        ? `no quality run for ${short} (${forSha.length} other run(s))`
-        : `no Actions runs yet for ${short}`,
-    };
-  }
-  quality.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-  const active = quality.find((r) => r.status !== "completed");
-  if (active) {
-    return {
-      state: "pending",
-      detail: `${active.name} ${active.status} ${active.url}`,
-    };
-  }
-  const latest = quality[0];
-  const conclusion = (latest.conclusion ?? "").toLowerCase();
-  if (
-    conclusion === "success" ||
-    conclusion === "skipped" ||
-    conclusion === "neutral"
-  ) {
-    return {
-      state: "success",
-      detail: `${latest.name} ${conclusion || "ok"} ${latest.url}`,
-    };
-  }
-  return {
-    state: "failure",
-    detail: `${latest.name} ${conclusion || "failed"} ${latest.url}`,
-  };
-}
-
 /**
  * A pending quality probe that will never start. Polling the same SHA cannot
  * create a quality run. Distinct from a timeout, a token error, or red CI.

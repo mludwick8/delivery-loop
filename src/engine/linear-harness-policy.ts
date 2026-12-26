@@ -287,9 +287,22 @@ export type QualityRunLite = {
 };
 
 /**
+ * A quality workflow swallows a failure when a step continues after a non-zero
+ * exit, or when the workflow sets continue-on-error. That result is not a pass.
+ */
+export function qualityWorkflowSwallowsFailure(workflow: string): string | null {
+  if (/continue-on-error:\s*true/.test(workflow)) return "continue-on-error";
+  if (/\|\|\s*echo\s+"::warning::/.test(workflow)) return "warning after failure";
+  if (/\|\|\s*true\b/.test(workflow)) return "true after failure";
+  if (/\|\|\s*exit\s+0\b/.test(workflow)) return "exit 0 after failure";
+  return null;
+}
+
+/**
  * Interpret Forge Actions runs for a PR/tip SHA.
  * Only a workflow named `quality` counts. Another green workflow on the same
- * SHA is not this gate. No quality run yet → pending. Completed non-success → failure.
+ * SHA is not this gate. No quality run yet → pending. Only conclusion success
+ * is a pass. Skipped and neutral are failures.
  */
 export function interpretQualityActions(
   runs: QualityRunLite[],
@@ -318,14 +331,10 @@ export function interpretQualityActions(
   }
   const latest = quality[0];
   const conclusion = (latest.conclusion ?? "").toLowerCase();
-  if (
-    conclusion === "success" ||
-    conclusion === "skipped" ||
-    conclusion === "neutral"
-  ) {
+  if (conclusion === "success") {
     return {
       state: "success",
-      detail: `${latest.name} ${conclusion || "ok"} ${latest.url}`,
+      detail: `${latest.name} ${conclusion} ${latest.url}`,
     };
   }
   return {

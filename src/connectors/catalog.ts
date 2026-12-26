@@ -26,8 +26,8 @@ export const CONNECTORS: Connector[] = [
   },
   {
     name: "figma",
-    summary: "Read design structure and copy when a ticket names a frame.",
-    skill: "Use the Figma connector for structure and copy. Paint comes from the project, not from the file.",
+    summary: "Read a provided frame for the places it covers.",
+    skill: "Read the frame for the places it covers. The design framework decides the source: the provided design for those places, and the install's primitives where the design does not cover the place.",
     mcp: { url: "https://mcp.figma.com/mcp" },
   },
   {

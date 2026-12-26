@@ -1,12 +1,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { DEFAULT_JOURNEY_SPEC, matchesJourneySpec } from "../../scripts/journey-proof.mjs";
 import { interpretMintOutput, runMintCommand } from "../adapters/github-mint.ts";
+import { retryKey } from "./retry.ts";
 import { ensureAwsSession } from "./aws-session.ts";
 import { assertReferencedCredentials, stageAskpassEnv, stageGitPassword } from "./credentials.ts";
 import { noteMint } from "./credential-log.ts";
@@ -22,6 +23,7 @@ import {
   ticketFigmaUrls,
 } from "./design-gate.ts";
 import { releaseVersionFromTag } from "./engine-heal.ts";
+import { parseFailureTraceText } from "../quality/failure-trace.ts";
 import { selectIntakeStarts, type IntakeCandidate } from "./intake-parallel.ts";
 import { isGithubActionsRunActive } from "./github-run-status.js";
 import {
@@ -675,6 +677,11 @@ function designPromptLines(ticket: Ticket, deps: LoopDeps): string {
     "When a Figma frame is listed below, designSource is that URL. The runner stops when the field is missing.",
     "When no Figma frame is listed and a land repo is a UI repo, workOrder.validation includes that repo's UI check command. The runner reads the check on the pull request head and stops when it is missing or red.",
   ];
+  const emitsClaims = deps.pack.repos.some((repo) =>
+    existsSync(join(repoCheckoutDir(deps.cwd ?? process.cwd(), repo, deps.pack), "tools/quality/design-claims.json")));
+  if (emitsClaims) {
+    lines.push("Ground and build read the committed claim emit at tools/quality/design-claims.json. They do not parse a Figma node, a ticket spec, or a zip in a feature file. A wrong claim is fixed in the adapter or the design source, then the emit is regenerated.");
+  }
   if (repos.length > 0) {
     lines.push(repos.map((repo) => `${repo.name}: \`${repo.check}\` (check \`${repo.checkName}\`)`).join("\n"));
   }
@@ -2890,12 +2897,40 @@ async function journeyEvidenceOnRefs(
     const found = await journeyFileState(deps, proof.repo, ref, proof.path);
     present.set(`${proof.repo}\n${ref}\n${proof.path}`, found.state === "present");
   }
+  const qualityPassed = await qualityPassedOnRefs(deps, proofs, refFor);
   return journeyEvidenceProven(
     text,
     text,
     (repo, path) => present.get(`${repo}\n${refFor(repo)}\n${path}`) === true,
     deps.pack.journeySpec,
+    qualityPassed,
   );
+}
+
+async function qualityPassedOnRefs(
+  deps: LoopDeps,
+  proofs: ReturnType<typeof parseJourneyProofs>,
+  refFor: (repo: string) => string,
+): Promise<boolean> {
+  const repos = new Set(proofs.flatMap((proof) => proof.kind === "route-test" ? [proof.repo] : []));
+  if (repos.size === 0) {
+    for (const repo of deps.pack.repos) repos.add(repo.name);
+  }
+  for (const name of repos) {
+    const repo = repoByName(deps.pack, name);
+    const ref = refFor(name);
+    if (!repo || !ref) return false;
+    const dir = repoCheckoutDir(deps.cwd ?? process.cwd(), repo, deps.pack);
+    const resolved = spawnSync("git", ["-C", dir, "rev-parse", ref], { encoding: "utf8" });
+    const headSha = resolved.status === 0 ? resolved.stdout.trim() : ref;
+    const probe = await deps.forge.quality({
+      repoUrl: repo.url,
+      headSha,
+      workflow: deps.pack.qualityWorkflow,
+    });
+    if (probe.state !== "success") return false;
+  }
+  return repos.size > 0;
 }
 
 type JourneyFileLookup = {
@@ -2969,8 +3004,43 @@ function proofSatisfies(
   evidence: string,
   receipt: string,
   fileOnCommit: (repo: string, path: string) => boolean,
+  qualityPassed: boolean,
 ): boolean {
-  return journeyEvidenceProven(evidence, receipt, fileOnCommit, deps.pack.journeySpec);
+  return journeyEvidenceProven(evidence, receipt, fileOnCommit, deps.pack.journeySpec, qualityPassed);
+}
+
+async function landedQualityPassed(
+  deps: LoopDeps,
+  rows: { repo: RepoSpec; sha: string }[],
+): Promise<boolean> {
+  if (rows.length === 0) return false;
+  for (const row of rows) {
+    const probe = await deps.forge.quality({
+      repoUrl: row.repo.url,
+      headSha: row.sha,
+      workflow: deps.pack.qualityWorkflow,
+    });
+    if (probe.state !== "success") return false;
+  }
+  return landedDesignPassed(deps, rows);
+}
+
+async function landedDesignPassed(
+  deps: LoopDeps,
+  rows: { repo: RepoSpec; sha: string }[],
+): Promise<boolean> {
+  for (const row of rows) {
+    const spec = designRepo(deps.pack.design, row.repo.name);
+    if (!spec) continue;
+    if (!deps.forge.designCheck) return false;
+    const probe = await deps.forge.designCheck({
+      repoUrl: row.repo.url,
+      headSha: row.sha,
+      name: spec.checkName,
+    });
+    if (probe.state !== "success" || probe.headSha !== row.sha) return false;
+  }
+  return true;
 }
 
 /**
@@ -3136,9 +3206,10 @@ async function citedRouteSatisfies(
 ): Promise<boolean> {
   const recorded = `${declared}\n${cited}`;
   const files = await journeyFileLookup(deps, recorded, rows);
+  const qualityPassed = await landedQualityPassed(deps, rows);
   return (
-    proofSatisfies(deps, recorded, cited, files.onMerge) ||
-    proofSatisfies(deps, recorded, cited, files.onTargets)
+    proofSatisfies(deps, recorded, cited, files.onMerge, qualityPassed) ||
+    proofSatisfies(deps, recorded, cited, files.onTargets, qualityPassed)
   );
 }
 
@@ -3154,15 +3225,16 @@ async function applyRecordedProof(
   const evidence = `${declared}\n${receipt}`;
   const existing = publishedProofReceipt(deps, ticket);
   let files = await journeyFileLookup(deps, `${evidence}\n${existing ?? ""}`, rows);
+  const qualityPassed = await landedQualityPassed(deps, rows);
   if (
     existing &&
-    (proofSatisfies(deps, `${evidence}\n${existing}`, existing, files.onMerge) ||
-      proofSatisfies(deps, `${evidence}\n${existing}`, existing, files.onTargets))
+    (proofSatisfies(deps, `${evidence}\n${existing}`, existing, files.onMerge, qualityPassed) ||
+      proofSatisfies(deps, `${evidence}\n${existing}`, existing, files.onTargets, qualityPassed))
   ) {
     noteEngine(deps, "proof ok");
     return { ok: true, recorded: true, proofReceipt: existing };
   }
-  if (proofSatisfies(deps, evidence, receipt, files.onMerge) || proofSatisfies(deps, evidence, receipt, files.onTargets)) {
+  if (proofSatisfies(deps, evidence, receipt, files.onMerge, qualityPassed) || proofSatisfies(deps, evidence, receipt, files.onTargets, qualityPassed)) {
     noteEngine(deps, "proof ok");
     return { ok: true, recorded: true, proofReceipt: receipt.trim() ? receipt : declared };
   }
@@ -3197,8 +3269,8 @@ async function applyRecordedProof(
   const provenText = `${declared}\n${proofReceipt}`;
   if (printed.stdout.trim()) files = await journeyFileLookup(deps, `${provenText}\n${existing ?? ""}`, rows);
   const proven =
-    proofSatisfies(deps, provenText, proofReceipt, files.onMerge) ||
-    proofSatisfies(deps, provenText, proofReceipt, files.onTargets);
+    proofSatisfies(deps, provenText, proofReceipt, files.onMerge, qualityPassed) ||
+    proofSatisfies(deps, provenText, proofReceipt, files.onTargets, qualityPassed);
   const note = proven ? "" : journeyMissComment(deps, ticket.identifier, provenText, proofReceipt, files.unavailable);
   if (!proven) {
     const cited = await proofFromLandedCommit(deps, ticket, rows);
@@ -4541,13 +4613,12 @@ async function repairContext(deps: LoopDeps, ticket: Ticket, pr: OpenPull): Prom
   return text ? `\n${text}` : "";
 }
 
-/** UI check on this head when the ticket has no Figma frame. Null means the check does not apply. */
+/** UI check on this head. A Figma frame does not skip it. Null means the repo is not a design repo. */
 async function readDesignCheck(
   deps: LoopDeps,
   ticket: Ticket,
   pr: OpenPull,
 ): Promise<DesignCheckProbe | null> {
-  if (ticketFigmaUrls(ticket).length > 0) return null;
   const spec = designRepo(deps.pack.design, pr.repo.name);
   if (!spec) return null;
   if (!deps.forge.designCheck) {
@@ -4630,6 +4701,45 @@ async function commitLand(
   return paused;
 }
 
+function readQualityFailureTrace(deps: LoopDeps, pr: OpenPull): string {
+  const dir = repoCheckoutDir(deps.cwd ?? process.cwd(), pr.repo, deps.pack);
+  const local = join(dir, "tools/quality/quality-failure-trace.json");
+  const downloadedDir = join(tmpdir(), "quality-failure-trace", pr.repo.name, pr.headSha);
+  const downloaded = join(downloadedDir, "quality-failure-trace.json");
+  if (!existsSync(local) && !existsSync(downloaded)) {
+    try {
+      const repo = githubRepoFromUrl(pr.repo.url);
+      mkdirSync(downloadedDir, { recursive: true });
+      const listed = spawnSync("gh", ["run", "list", "--repo", `${repo.owner}/${repo.repo}`, "--commit", pr.headSha, "--workflow", deps.pack.qualityWorkflow, "--json", "databaseId,conclusion", "--limit", "5"], { encoding: "utf8" });
+      const runs = JSON.parse(listed.stdout || "[]") as { databaseId?: number; conclusion?: string }[];
+      const failed = runs.find((run) => run.conclusion === "failure" && run.databaseId);
+      if (failed?.databaseId) {
+        spawnSync("gh", ["run", "download", String(failed.databaseId), "--repo", `${repo.owner}/${repo.repo}`, "--dir", downloadedDir], { encoding: "utf8" });
+      }
+    } catch {
+      // The missing-trace message below is the heal reason when the artifact cannot be read.
+    }
+  }
+  const downloadedTrace = existsSync(downloaded)
+    ? downloaded
+    : existsSync(downloadedDir)
+      ? readdirSync(downloadedDir, { recursive: true }).map((name) => join(downloadedDir, String(name))).find((name) => name.endsWith("quality-failure-trace.json")) ?? ""
+      : "";
+  const path = existsSync(local) ? local : downloadedTrace;
+  if (!path) {
+    return "";
+  }
+  try {
+    const records = parseFailureTraceText(readFileSync(path, "utf8")).filter((record) => record.sha === pr.headSha);
+    if (records.length === 0) {
+      return `Quality failure trace has no record for ${pr.headSha}.`;
+    }
+    return `Quality failure trace:\n${JSON.stringify(records)}`;
+  } catch (error) {
+    return `Quality failure trace is unreadable: ${error instanceof Error ? error.message : "invalid"}`;
+  }
+}
+
 async function landPull(
   deps: LoopDeps,
   ticket: Ticket,
@@ -4652,12 +4762,14 @@ async function landPull(
     const quality = await waitForQuality(deps, current);
     if (quality.state === "failure") {
       const signature = shipNoSignature(quality.detail) || "quality";
-      const qualityKey = `heal:quality:${current.repo.name}:${signature}`;
+      const qualityKey = retryKey("quality", current.repo.name, signature);
       if (!rechecked.has(qualityKey)) {
         rechecked.add(qualityKey);
         continue;
       }
       const repair = await repairContext(deps, ticket, current);
+      const trace = readQualityFailureTrace(deps, current);
+      const failed = `Quality returned no on \`${current.repo.name}\` branch \`${current.branch}\`.\n${trace ? `${trace}\n` : ""}${quality.detail}${repair}`;
       const limit = ciFixLimit(deps);
       if (runnerPublished(deps) && deps.pack.landingStrategy === "pull-request") {
         const spent = await spendFix(
@@ -4673,7 +4785,7 @@ async function landPull(
             current,
             qualityFixes + 1,
             limit,
-            `Quality returned no on \`${current.repo.name}\` branch \`${current.branch}\`.\n${quality.detail}${repair}`,
+            failed,
           ),
           qualityHypothesis,
         );
@@ -4689,7 +4801,7 @@ async function landPull(
           ticket,
           current,
           qualityKey,
-          `Quality returned no on \`${current.repo.name}\` branch \`${current.branch}\`.\n${quality.detail}${repair}`,
+          failed,
           sleep,
           tries,
         );
@@ -4713,7 +4825,7 @@ async function landPull(
       conflictHidesChecks = peek.state === "conflict";
     }
     if (design && design.state !== "success" && !conflictHidesChecks) {
-      const designKey = `heal:quality:${current.repo.name}:design-${design.state}`;
+      const designKey = retryKey("design", current.repo.name, `design-${design.state}`);
       if (!rechecked.has(designKey)) {
         rechecked.add(designKey);
         continue;
@@ -4756,7 +4868,7 @@ async function landPull(
             deps,
             ticket,
             current,
-            `heal:quality:${current.repo.name}:design-check`,
+            retryKey("design", current.repo.name, "design-check"),
             `Design check returned no on \`${current.repo.name}\` branch \`${current.branch}\`.\n${design.detail}${repair}`,
             sleep,
             tries,

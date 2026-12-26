@@ -218,7 +218,7 @@ export type HealFailureType = (typeof HEAL_FAILURE_TYPES)[number];
 
 /** The failure type recorded for a heal key. The signature stays in the key. */
 export function failureTypeForHealKey(key: string): HealFailureType {
-  if (key.startsWith("heal:quality:")) return "quality-red";
+  if (key.startsWith("heal:quality:") || key.startsWith("heal:design:")) return "quality-red";
   if (key.startsWith("heal:merge:")) return "merge-conflict";
   if (key.startsWith("heal:promote:")) return "promote-failed";
   if (key.startsWith("install:")) return "ship-failed";

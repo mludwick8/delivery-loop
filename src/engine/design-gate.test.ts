@@ -6,9 +6,10 @@ import { describe, it } from "node:test";
 
 import { githubForge } from "../adapters/forge-github.ts";
 import { linearTracker } from "../adapters/trackers.ts";
-import type { ForgeAdapter, Ticket, TrackerAdapter, WorkerAdapter } from "../adapters/types.ts";
+import type { DeliveryState, ForgeAdapter, Ticket, TrackerAdapter, WorkerAdapter } from "../adapters/types.ts";
 import type { ProjectPack } from "../schema/pack.ts";
-import { figmaUrlsFromText, parseFigmaTarget, readFigmaFrame } from "./design-gate.ts";
+import { figmaUrlsFromText, interpretDesignChecks, parseFigmaTarget, readFigmaFrame } from "./design-gate.ts";
+import { retryKey } from "./retry.ts";
 import { runTicket } from "./loop.ts";
 import { handoffText } from "./packet.ts";
 
@@ -84,6 +85,7 @@ function harness(text: string) {
   const prompts: string[] = [];
   let starts = 0;
   let merged = false;
+  let deliveryState: DeliveryState = { schemaVersion: 2, markers: [], stageReceipts: [] };
   const tracker: TrackerAdapter = {
     kind: "linear",
     async listIntake() {
@@ -100,9 +102,11 @@ function harness(text: string) {
     async removeLabel() {},
     stateStore: {
       async readDeliveryState() {
-        return { schemaVersion: 2, markers: [], stageReceipts: [] };
+        return deliveryState;
       },
-      async writeDeliveryState() {},
+      async writeDeliveryState(_id, next) {
+        deliveryState = next;
+      },
     },
   };
   const worker: WorkerAdapter = {
@@ -155,6 +159,7 @@ function harness(text: string) {
     prompts,
     starts: () => starts,
     merged: () => merged,
+    deliveryState: () => deliveryState,
     deps: {
       pack,
       tracker,
@@ -240,11 +245,20 @@ describe("design gate", () => {
       detail: "ui-primitives failure",
       headSha: HEAD,
     });
+    const healPrompts: string[] = [];
+    env.deps.ownerHeal = async (input) => {
+      healPrompts.push(input.prompt);
+      return '{"heal":"wait"}';
+    };
     const result = await runTicket(env.deps, ticket());
     assert.equal(env.merged(), false);
     assert.notEqual(result.outcome, "landed");
-    assert.match(env.prompts.join("\n"), /\$brand: #ff6600/);
-    assert.match(env.prompts.join("\n"), new RegExp(TOKEN_FILE));
+    assert.match(healPrompts.join("\n"), /ui-primitives failure/);
+    assert.match(healPrompts.join("\n"), /\$brand: #ff6600/);
+    assert.match(healPrompts.join("\n"), new RegExp(TOKEN_FILE));
+    const heal = env.deliveryState().markers.find((marker) => marker.kind === "owner-heal");
+    const body = JSON.parse(heal?.body ?? "{}") as { key?: string };
+    assert.equal(body.key, retryKey("design", "admin-web", "design-check"));
   });
 
   it("ignores a green UI check recorded on a different sha", async () => {
@@ -283,8 +297,15 @@ describe("design gate", () => {
                 head_sha: HEAD,
                 html_url: "https://example.test/run",
                 created_at: "2026-01-01T00:00:00Z",
+                path: ".github/workflows/quality.yml",
               },
             ],
+          });
+        }
+        if (href.includes("/contents/.github/workflows/quality.yml")) {
+          return Response.json({
+            encoding: "base64",
+            content: Buffer.from("name: quality\njobs:\n  quality:\n    steps:\n      - run: npm test\n").toString("base64"),
           });
         }
         if (href.includes("/compare/")) return Response.json({ status: "ahead" });
@@ -299,9 +320,26 @@ describe("design gate", () => {
       },
     });
     env.deps.forge = forge;
+    const healPrompts: string[] = [];
+    env.deps.ownerHeal = async (input) => {
+      healPrompts.push(input.prompt);
+      return '{"heal":"wait"}';
+    };
     const result = await runTicket(env.deps, ticket());
     assert.equal(merged, false);
     assert.notEqual(result.outcome, "landed");
+    assert.match(healPrompts.join("\n"), /stale design check ui-primitives/);
+  });
+
+  it("treats a design check on another sha as missing", () => {
+    const probe = interpretDesignChecks(
+      [{ name: "ui-primitives", status: "completed", conclusion: "success", headSha: "b".repeat(40) }],
+      HEAD,
+      "ui-primitives",
+    );
+    assert.equal(probe.state, "missing");
+    assert.match(probe.detail, /stale design check ui-primitives/);
+    assert.equal(probe.headSha, null);
   });
 
   it("stops before ground when a Figma frame is present and the token is absent", async () => {

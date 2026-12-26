@@ -19,8 +19,9 @@ import {
 import {
   interpretQualityActions,
   qualityRunUnscheduled,
+  qualityWorkflowSwallowsFailure,
   type QualityRunLite,
-} from "../engine/policy.js";
+} from "../engine/linear-harness-policy.js";
 import {
   assertCommitActor,
   commitActorLogin,
@@ -385,6 +386,26 @@ export function githubForge(opts: {
     return 0;
   }
 
+  async function readQualityWorkflow(
+    owner: string,
+    repo: string,
+    path: string,
+    headSha: string,
+  ): Promise<string | null> {
+    const response = await callGithub(
+      `/repos/${owner}/${repo}/contents/${filePath(path)}?ref=${encodeURIComponent(headSha)}`,
+    );
+    if (!response.ok) {
+      await response.text().catch(() => undefined);
+      return null;
+    }
+    const json = (await response.json()) as { encoding?: string; content?: string };
+    if (json.encoding === "base64" && typeof json.content === "string") {
+      return Buffer.from(json.content.replace(/\s+/g, ""), "base64").toString("utf8");
+    }
+    return typeof json.content === "string" ? json.content : null;
+  }
+
   async function api(path: string, init?: RequestInit): Promise<Response> {
     const response = await callGithub(path, init);
     if (!response.ok) {
@@ -591,6 +612,7 @@ export function githubForge(opts: {
           head_sha: string;
           html_url: string;
           created_at: string;
+          path?: string;
         }[];
       };
       const runs: QualityRunLite[] = (json.workflow_runs ?? []).map((run) => ({
@@ -605,6 +627,21 @@ export function githubForge(opts: {
         run.name === input.workflow ? { ...run, name: "quality" } : run,
       );
       const interpreted = interpretQualityActions(named, input.headSha);
+      if (interpreted.state === "success") {
+        // A workflow's display name need not match its file name; the run names the file.
+        const path = (json.workflow_runs ?? [])
+          .find((run) => run.name === input.workflow && run.head_sha === input.headSha)
+          ?.path?.split("@")[0];
+        const workflow = path ? await readQualityWorkflow(owner, repo, path, input.headSha) : null;
+        if (!workflow) {
+          return { state: "failure", detail: `quality workflow missing ${input.workflow}` };
+        }
+        const swallowed = qualityWorkflowSwallowsFailure(workflow);
+        if (swallowed) {
+          return { state: "failure", detail: `quality workflow swallows failure: ${swallowed}` };
+        }
+        return interpreted;
+      }
       if (!qualityRunUnscheduled(interpreted.detail)) return interpreted;
       const commit = await readCommit(callGithub, owner, repo, input.headSha);
       return commit?.committedAt

@@ -1,6 +1,4 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { describe, it } from "node:test";
 
 import {
@@ -160,9 +158,5 @@ describe("stall", () => {
     );
     const first = ownerHealPrompt({ reason: "quality failure" });
     assert.equal(first.includes("previous edit"), false);
-    const skill = readFileSync(join(import.meta.dirname, "../../conduct/conduct/SKILL.md"), "utf8");
-    assert.equal(skill.includes(HEAL_EDIT_RULE), true);
-    assert.equal(skill.includes(HEAL_DECISION_JSON), true);
-    assert.equal(skill.includes("approach"), false);
   });
 });

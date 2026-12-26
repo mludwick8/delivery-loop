@@ -92,11 +92,25 @@ export function designHits(root: string, catalog: DesignCatalog): DesignHit[] {
   return hits;
 }
 
+/** One baseline line, spelled the way `hitsOutsideBaseline` reads it. */
+export function baselineLine(hit: DesignHit): string {
+  return `${hit.file}\t${hit.kind}\t${hit.value}\t${hit.text}`;
+}
+
+/** Each baseline line excuses one hit, so a repeat of an excused line still fails. */
 export function hitsOutsideBaseline(hits: DesignHit[], baselineText: string): DesignHit[] {
-  const baseline = new Set(
-    baselineText.split("\n").map((line) => line.trim()).filter(Boolean),
-  );
-  return hits.filter((hit) => !baseline.has(`${hit.file}\t${hit.kind}\t${hit.value.toLowerCase()}\t${hit.text}`) && !baseline.has(`${hit.file}\t${hit.kind}\t${hit.value}\t${hit.text}`));
+  const allowance = new Map<string, number>();
+  for (const line of baselineText.split("\n")) {
+    const key = line.trim();
+    if (key) allowance.set(key, (allowance.get(key) ?? 0) + 1);
+  }
+  return hits.filter((hit) => {
+    const key = baselineLine(hit);
+    const left = allowance.get(key) ?? 0;
+    if (left === 0) return true;
+    allowance.set(key, left - 1);
+    return false;
+  });
 }
 
 export function runDesignCheck(root: string, catalogPath: string): DesignHit[] {

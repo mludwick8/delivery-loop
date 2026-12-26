@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
 
-import { runDesignCheck } from "./check.ts";
+import { hitsOutsideBaseline, runDesignCheck } from "./check.ts";
 
 describe("design check", () => {
   it("fails a raw token color and passes the same color inside the token file", () => {
@@ -26,6 +26,14 @@ describe("design check", () => {
     const hits = runDesignCheck(root, catalog);
     assert.equal(hits.length, 1);
     assert.equal(hits[0]?.file, "src/screen.css");
+  });
+
+  it("excuses a baseline line once, so a copy of it still fails", () => {
+    const hit = { file: "src/a.tsx", line: 1, kind: "raw-control", value: "<button", text: "<button" };
+    const copy = { ...hit, line: 9 };
+    const listed = "src/a.tsx\traw-control\t<button\t<button\n";
+    assert.deepEqual(hitsOutsideBaseline([hit, copy], listed), [copy]);
+    assert.deepEqual(hitsOutsideBaseline([hit, copy], listed + listed), []);
   });
 
   it("fails when the catalog is missing", () => {

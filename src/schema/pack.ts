@@ -35,10 +35,11 @@ export type DesignRepo = {
 
 /**
  * UI repos and the Figma token env name.
- * The token value is never stored here. `figmaTokenEnv` defaults to FIGMA_ACCESS_TOKEN.
+ * The token value is never stored here. Naming `figmaTokenEnv` makes it required before a run;
+ * an install without it needs FIGMA_ACCESS_TOKEN only for a ticket that names a frame.
  */
 export type DesignSpec = {
-  figmaTokenEnv: string;
+  figmaTokenEnv?: string;
   repos: DesignRepo[];
 };
 
@@ -1034,7 +1035,7 @@ function ignoreBots(raw: object, packFile: string): void {
 
 function loadDesign(design: DesignSpec | undefined, path: string): DesignSpec | undefined {
   if (!design) return undefined;
-  const figmaTokenEnv = design.figmaTokenEnv?.trim() || "FIGMA_ACCESS_TOKEN";
+  const figmaTokenEnv = design.figmaTokenEnv?.trim();
   if (!Array.isArray(design.repos)) throw new Error(`${path} design.repos must be a list`);
   const repos = design.repos.map((repo) => {
     const name = repo?.name?.trim();
@@ -1047,7 +1048,7 @@ function loadDesign(design: DesignSpec | undefined, path: string): DesignSpec | 
     const catalog = repo?.catalog?.trim();
     return catalog ? { name, check, checkName, tokenFile, catalog } : { name, check, checkName, tokenFile };
   });
-  return { figmaTokenEnv, repos };
+  return figmaTokenEnv ? { figmaTokenEnv, repos } : { repos };
 }
 
 export function unblockingStates(pack: ProjectPack): string[] {

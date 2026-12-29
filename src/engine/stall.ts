@@ -185,13 +185,16 @@ export function classifyOwnerDiff(input: {
   patch: string | null;
   existedOnParent: boolean;
   changedPaths: readonly string[];
+  /** A test may own the failure when the client independently reviews changes to tests. */
+  testsMayOwn?: boolean;
 }): OwnerChangeKind {
-  if (isTestPath(input.path)) return "test-only";
+  const testOnly = (path: string) => !input.testsMayOwn && isTestPath(path);
+  if (testOnly(input.path)) return "test-only";
   const listed = input.changedPaths.includes(input.path);
   const patch = input.patch ?? "";
   const lines = changedDiffLines(patch);
   if (!listed && lines.length === 0) {
-    if (input.changedPaths.length > 0 && input.changedPaths.every((item) => isTestPath(item))) return "test-only";
+    if (input.changedPaths.length > 0 && input.changedPaths.every(testOnly)) return "test-only";
     return "missing";
   }
   if (!input.existedOnParent) return "new-file";

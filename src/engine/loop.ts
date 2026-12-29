@@ -162,6 +162,11 @@ export type LoopDeps = {
     base: string;
   }) => Promise<void>;
   /**
+   * Set only when `validateOwnerRepair` independently rejects a test change that
+   * proves less. A test file can then be the owner of a failure.
+   */
+  checkRepairsReviewed?: boolean;
+  /**
    * Whether the named owner file changed on the landed commit.
    * Tests pass this. The default reads git and returns `missing` when it cannot.
    */
@@ -4151,6 +4156,7 @@ function candidateOwnerChange(
     patch: patch.stdout,
     existedOnParent: parent?.status === 0,
     changedPaths,
+    testsMayOwn: Boolean(deps.checkRepairsReviewed && deps.validateOwnerRepair),
   });
 }
 

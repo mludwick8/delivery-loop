@@ -113,6 +113,7 @@ describe("stall", () => {
     assert.deepEqual(recordedDiagnosis(markers.slice(0, 1), "heal:quality:api:red"), { cause: "quality failure", owner: "api/src/owner.ts" });
     assert.equal(classifyOwnerDiff({ path: "src/owner.ts", patch: null, existedOnParent: true, changedPaths: ["src/owner.test.ts"] }), "test-only");
     assert.equal(classifyOwnerDiff({ path: "src/owner.test.ts", patch: "+real\n", existedOnParent: true, changedPaths: ["src/owner.test.ts"] }), "test-only");
+    assert.equal(classifyOwnerDiff({ path: "src/owner.test.ts", patch: "+real\n", existedOnParent: true, changedPaths: ["src/owner.test.ts"], testsMayOwn: true }), "changed");
     assert.equal(classifyOwnerDiff({ path: "src/owner.ts", patch: null, existedOnParent: true, changedPaths: [] }), "missing");
     assert.equal(classifyOwnerDiff({ path: "src/new.ts", patch: "+real\n", existedOnParent: false, changedPaths: ["src/new.ts"] }), "new-file");
     assert.equal(
